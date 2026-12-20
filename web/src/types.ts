@@ -350,6 +350,8 @@ export interface SourceDiversityReport {
   created_at: string;
   updated_at: string;
   photo_count: number;
+  video_count: number;
+  video_filenames: string[];
   video_frames_extracted: number;
   accepted_count: number;
   yaw_coverage: number;

@@ -305,6 +305,8 @@ class SourceDiversityReport(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     photo_count: int = 0
+    video_count: int = 0
+    video_filenames: list[str] = Field(default_factory=list)
     video_frames_extracted: int = 0
     accepted_count: int = 0
     yaw_coverage: float = Field(default=0.0, ge=0.0, le=1.0)

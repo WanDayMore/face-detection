@@ -27,7 +27,7 @@ def _encode_jpg_bytes(tint: tuple[int, int, int]) -> bytes:
     return buf.tobytes()
 
 
-def _wait_for_job(client: TestClient, job_id: str, timeout_sec: float = 45.0) -> dict:
+def _wait_for_job(client: TestClient, job_id: str, timeout_sec: float = 90.0) -> dict:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         r = client.get(f"/api/jobs/{job_id}")
@@ -254,3 +254,57 @@ def test_full_v2_api_source_audit_train_extend_and_merge_preview(
     r_cmp_img = client.get(f"/api/projects/{proj.project_id}/media/file/{first_cmp}")
     assert r_cmp_img.status_code == 200
     assert len(r_cmp_img.content) > 500
+
+
+def test_multi_video_source_dataset_upload_and_append_media(
+    synthetic_video: Path,
+    tmp_path: Path,
+):
+    ws = WorkspaceManager(tmp_path / "ws_multi_api")
+    meta = probe_video(synthetic_video, relative_path="source/target.mp4")
+    proj = ws.create_project("MultiVideoApi", meta)
+    shutil.copy2(synthetic_video, ws.source_dir(proj.project_id) / "target.mp4")
+
+    app = create_app(workspace_root=ws.root, detector_factory=lambda _reg: _StubDetector())
+    client = TestClient(app)
+    vid_bytes = synthetic_video.read_bytes()
+
+    # 1. Create source dataset with 1 photo + 2 reference training videos
+    r_create = client.post(
+        f"/api/projects/{proj.project_id}/source-datasets",
+        data={"name": "Actor Multi-Clip", "analyze": "true"},
+        files=[
+            ("files", ("headshot_1.jpg", _encode_jpg_bytes((120, 140, 165)), "image/jpeg")),
+            ("files", ("ref_clip_1.mp4", vid_bytes, "video/mp4")),
+            ("files", ("ref_clip_2.mp4", vid_bytes, "video/mp4")),
+        ],
+    )
+    assert r_create.status_code == 201
+    body1 = r_create.json()
+    ds_id = body1["dataset_id"]
+    assert body1["photo_count"] == 1
+    assert body1["video_count"] == 2
+    assert len(body1["video_filenames"]) == 2
+    assert body1["video_frames_extracted"] >= 100  # 60 frames from each clip (both preserved)
+
+    # Plant a stale dense cache dir to verify append invalidates it
+    stale_dense = ws.dense_facesets_dir(proj.project_id) / f"src_{ds_id}_256"
+    stale_dense.mkdir(parents=True, exist_ok=True)
+    (stale_dense / "dense_meta.json").write_text("{}", encoding="utf-8")
+
+    # 2. Append a 3rd reference training video + 1 more photo
+    r_append = client.post(
+        f"/api/projects/{proj.project_id}/source-datasets/{ds_id}/media",
+        data={"analyze": "true"},
+        files=[
+            ("files", ("headshot_2.jpg", _encode_jpg_bytes((155, 130, 120)), "image/jpeg")),
+            ("files", ("ref_clip_3.mp4", vid_bytes, "video/mp4")),
+        ],
+    )
+    assert r_append.status_code == 200
+    body2 = r_append.json()
+    assert body2["photo_count"] == 2
+    assert body2["video_count"] == 3
+    assert len(body2["video_filenames"]) == 3
+    assert body2["video_frames_extracted"] > body1["video_frames_extracted"]
+    assert not stale_dense.exists()

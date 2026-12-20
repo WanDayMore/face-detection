@@ -232,6 +232,18 @@ export const api = {
     );
   },
 
+  appendSourceDatasetMedia: (projectId: string, datasetId: string, files: File[], analyze = true) => {
+    const form = new FormData();
+    form.append("analyze", String(analyze));
+    for (const f of files) {
+      form.append("files", f);
+    }
+    return requestJson<SourceDiversityReport>(
+      `/api/projects/${encodeURIComponent(projectId)}/source-datasets/${encodeURIComponent(datasetId)}/media`,
+      { method: "POST", body: form },
+    );
+  },
+
   listTrainingRuns: (projectId: string) =>
     requestJson<{ runs: TrainingRunMeta[] }>(
       `/api/projects/${encodeURIComponent(projectId)}/training/runs`,

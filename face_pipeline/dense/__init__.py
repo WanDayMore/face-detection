@@ -3,6 +3,7 @@
 from .dataset_builder import (
     analyze_source_dataset,
     compute_diversity_metrics,
+    ensure_source_video_frames_extracted,
     extract_dense_source_faceset,
     extract_dense_target_faceset,
     validate_v2_duration_or_trim,
@@ -34,6 +35,7 @@ __all__ = [
     "analyze_source_dataset",
     "build_eye_mouth_priority_mask",
     "compute_diversity_metrics",
+    "ensure_source_video_frames_extracted",
     "estimate_euler_from_478",
     "extract_dense_source_faceset",
     "extract_dense_target_faceset",

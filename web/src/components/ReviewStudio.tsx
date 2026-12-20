@@ -207,6 +207,13 @@ export function ReviewStudio({
     return created;
   };
 
+  const handleAppendSourceDatasetMedia = async (datasetId: string, files: File[]) => {
+    const updated = await api.appendSourceDatasetMedia(project.project_id, datasetId, files, true);
+    const res = await api.listSourceDatasets(project.project_id);
+    setSourceDatasets(res.datasets);
+    return updated;
+  };
+
   const handleRefreshRuns = async () => {
     const res = await api.listTrainingRuns(project.project_id);
     setTrainingRuns(res.runs);
@@ -425,6 +432,7 @@ export function ReviewStudio({
                 selectedDatasetId={selectedDatasetId}
                 onSelectDataset={setSelectedDatasetId}
                 onUploadSourceDataset={handleUploadSourceDataset}
+                onAppendSourceDatasetMedia={handleAppendSourceDatasetMedia}
               />
               <TrainingStudioPanel
                 project={project}

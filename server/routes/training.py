@@ -139,47 +139,21 @@ def get_source_dataset(
     return report.model_dump()
 
 
-@router.post("/source-datasets", status_code=201)
-def create_source_dataset(
+def _run_optional_diversity_audit(
+    state: AppState,
     project_id: str,
-    files: Annotated[list[UploadFile], File(...)],
-    state: Annotated[AppState, Depends(get_state)],
-    name: Annotated[str, Form()] = "Source Identity",
-    analyze: Annotated[bool, Form()] = True,
-) -> dict:
-    """Upload 20–50+ source photos (and optional short source video clip) and run Diversity Audit."""
-    _load_project_or_404(state, project_id)
-    if not files:
-        raise HTTPException(status_code=400, detail="Upload at least one source photo or video clip.")
+    ds_dir: Path,
+    dataset_id: str,
+    name: str,
+    analyze: bool,
+) -> SourceDiversityReport:
+    photo_files = sorted(
+        p for p in ds_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+    )
+    video_files = sorted(
+        p for p in ds_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
+    )
 
-    dataset_id = f"src_{uuid.uuid4().hex[:8]}"
-    ds_dir = state.ws.source_dataset_dir(project_id, dataset_id)
-    ds_dir.mkdir(parents=True, exist_ok=True)
-
-    saved_photos = 0
-    saved_videos = 0
-    allowed = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
-    for idx, up in enumerate(files):
-        raw_name = _sanitize_name(up.filename or f"sample_{idx:03d}.jpg", f"sample_{idx:03d}.jpg")
-        ext = Path(raw_name).suffix.lower()
-        if ext not in allowed:
-            continue
-        dest = ds_dir / f"{idx:03d}_{raw_name}"
-        with open(dest, "wb") as out_fh:
-            shutil.copyfileobj(up.file, out_fh)
-        if ext in VIDEO_EXTENSIONS:
-            saved_videos += 1
-        else:
-            saved_photos += 1
-
-    if saved_photos == 0 and saved_videos == 0:
-        shutil.rmtree(ds_dir, ignore_errors=True)
-        raise HTTPException(
-            status_code=400,
-            detail="No supported image (.jpg/.png/.webp) or video (.mp4/.mov/.mkv) files were uploaded.",
-        )
-
-    clean_name = name.strip() or dataset_id
     report: SourceDiversityReport | None = None
     if analyze:
         try:
@@ -190,7 +164,7 @@ def create_source_dataset(
             report = analyze_source_dataset(
                 ds_dir,
                 dataset_id,
-                clean_name,
+                name,
                 det,
                 landmarker=lm,
                 project_root=state.ws.project_dir(project_id),
@@ -201,16 +175,110 @@ def create_source_dataset(
     if report is None:
         report = SourceDiversityReport(
             dataset_id=dataset_id,
-            name=clean_name,
-            photo_count=saved_photos,
+            name=name,
+            photo_count=len(photo_files),
+            video_count=len(video_files),
+            video_filenames=[vp.name for vp in video_files],
             accepted_count=0,
             readiness="insufficient",
             missing_tips=[
-                "Source media uploaded; run Dense Extraction or Training on Colab Pro to complete full 478-pt audit."
+                "Source media uploaded; run Dense Extraction or Training on Colab Pro to extract all reference videos & complete full 478-pt audit."
             ],
         )
 
     state.ws.save_source_dataset(project_id, report)
+    return report
+
+
+def _save_uploaded_source_media(
+    ds_dir: Path,
+    files: list[UploadFile],
+) -> tuple[int, int]:
+    saved_photos = 0
+    saved_videos = 0
+    allowed = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+    existing_count = sum(1 for p in ds_dir.iterdir() if p.is_file() and p.suffix.lower() in allowed)
+    for idx, up in enumerate(files):
+        raw_name = _sanitize_name(up.filename or f"sample_{idx:03d}.jpg", f"sample_{idx:03d}.jpg")
+        ext = Path(raw_name).suffix.lower()
+        if ext not in allowed:
+            continue
+        dest = ds_dir / f"{existing_count + idx:03d}_{raw_name}"
+        with open(dest, "wb") as out_fh:
+            shutil.copyfileobj(up.file, out_fh)
+        if ext in VIDEO_EXTENSIONS:
+            saved_videos += 1
+        else:
+            saved_photos += 1
+    return saved_photos, saved_videos
+
+
+@router.post("/source-datasets", status_code=201)
+def create_source_dataset(
+    project_id: str,
+    files: Annotated[list[UploadFile], File(...)],
+    state: Annotated[AppState, Depends(get_state)],
+    name: Annotated[str, Form()] = "Source Identity",
+    analyze: Annotated[bool, Form()] = True,
+) -> dict:
+    """Upload source photos and/or multiple reference training videos and run Diversity Audit."""
+    _load_project_or_404(state, project_id)
+    if not files:
+        raise HTTPException(status_code=400, detail="Upload at least one source photo or reference video.")
+
+    dataset_id = f"src_{uuid.uuid4().hex[:8]}"
+    ds_dir = state.ws.source_dataset_dir(project_id, dataset_id)
+    ds_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_photos, saved_videos = _save_uploaded_source_media(ds_dir, files)
+    if saved_photos == 0 and saved_videos == 0:
+        shutil.rmtree(ds_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=400,
+            detail="No supported image (.jpg/.png/.webp) or video (.mp4/.mov/.mkv) files were uploaded.",
+        )
+
+    clean_name = name.strip() or dataset_id
+    report = _run_optional_diversity_audit(state, project_id, ds_dir, dataset_id, clean_name, analyze)
+    return report.model_dump()
+
+
+@router.post("/source-datasets/{dataset_id}/media", status_code=200)
+def append_source_dataset_media(
+    project_id: str,
+    dataset_id: str,
+    files: Annotated[list[UploadFile], File(...)],
+    state: Annotated[AppState, Depends(get_state)],
+    analyze: Annotated[bool, Form()] = True,
+) -> dict:
+    """Append additional source photos and/or reference training videos to an existing Source Identity dataset."""
+    _load_project_or_404(state, project_id)
+    try:
+        existing = state.ws.load_source_dataset(project_id, dataset_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Source dataset not found: {dataset_id}") from exc
+
+    if not files:
+        raise HTTPException(status_code=400, detail="Upload at least one photo or reference video to append.")
+
+    ds_dir = state.ws.source_dataset_dir(project_id, dataset_id)
+    ds_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_photos, saved_videos = _save_uploaded_source_media(ds_dir, files)
+    if saved_photos == 0 and saved_videos == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="No supported image (.jpg/.png/.webp) or video (.mp4/.mov/.mkv) files were uploaded.",
+        )
+
+    # Invalidate cached dense source facesets for this dataset so next training/extend batch uses all new media
+    dense_root = state.ws.dense_facesets_dir(project_id)
+    if dense_root.is_dir():
+        for stale_dir in dense_root.glob(f"src_{dataset_id}_*"):
+            if stale_dir.is_dir():
+                shutil.rmtree(stale_dir, ignore_errors=True)
+
+    report = _run_optional_diversity_audit(state, project_id, ds_dir, dataset_id, existing.name, analyze)
     return report.model_dump()
 
 

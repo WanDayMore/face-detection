@@ -1,4 +1,4 @@
-# Implementation Progress Tracker (SDLC)
+  # Implementation Progress Tracker (SDLC)
 
 > **Methodology**: Traditional SDLC with strict per-subphase quality gates. Every subphase must complete **Implementation → Unit Tests → Smoke Test → Integration Test** before being marked complete (`[x]`).
 >
@@ -297,54 +297,54 @@
 ## Phase 10: V2 FastAPI Training / Diversity / Merge-Tuner APIs & Colab Pro Worker Upgrade (`server/`, `notebooks/`)
 
 ### Subphase 10.1 — Worker Dispatch & CLI Commands for Dense Extraction, Training & Merge Preview (`worker.py`, `cli.py`)
-- [x] Wire `EXTRACT_DENSE_FACESET`, `TRAIN_LIAE_MODEL`, and `RENDER_MERGE_PREVIEW` into `PipelineWorker.execute_job()` and `AppState._run_local_job()`
-- [x] Add Typer CLI commands: `face-pipeline extract-dense`, `face-pipeline train`, and `face-pipeline merge-preview`
-- [x] **Unit Tests** (`tests/test_v2_worker_cli.py`): CLI `--help` & flag validation for new V2 commands, worker job dispatch routing
-- [x] **Smoke Test**: Run `face-pipeline train --help` and `face-pipeline extract-dense --help` inside `.venv`
-- [x] **Integration Test**: Enqueue `TRAIN_LIAE_MODEL` micro-job and run `PipelineWorker.run_once()` end-to-end
+- [ ] Wire `EXTRACT_DENSE_FACESET`, `TRAIN_LIAE_MODEL`, and `RENDER_MERGE_PREVIEW` into `PipelineWorker.execute_job()` and `AppState._run_local_job()`
+- [ ] Add Typer CLI commands: `face-pipeline extract-dense`, `face-pipeline train`, and `face-pipeline merge-preview`
+- [ ] **Unit Tests** (`tests/test_v2_worker_cli.py`): CLI `--help` & flag validation for new V2 commands, worker job dispatch routing
+- [ ] **Smoke Test**: Run `face-pipeline train --help` and `face-pipeline extract-dense --help` inside `.venv`
+- [ ] **Integration Test**: Enqueue `TRAIN_LIAE_MODEL` micro-job and run `PipelineWorker.run_once()` end-to-end
 
 ### Subphase 10.2 — FastAPI V2 Training, Source Diversity, Extend/Retrain & Merge Tuner Routes (`server/routes/training.py`)
-- [x] Implement `server/routes/training.py`:
+- [ ] Implement `server/routes/training.py`:
   - `POST /api/projects/{id}/source-datasets` (multi-photo + optional short source video upload + `SourceDiversityReport`)
   - `GET/POST /api/projects/{id}/training/runs` & `POST /api/projects/{id}/training/runs/{run_id}/extend` (enforces ≤ 5-min duration/trim window, serves `metrics.jsonl` + live preview grid PNGs)
   - `POST /api/projects/{id}/merge-preview` (renders 6 tuned before/after sample frames with `VFXBlendConfig`)
-- [x] Wire `training_router` into `server/app.py`
-- [x] **Unit Tests** (`tests/test_api_v2_training.py`): 5-minute cap HTTP `400` enforcement (rejects >300s without trim, accepts valid ≤300s trim), diversity report response schema, extend-batch payload validation
-- [x] **Smoke Test**: Hit `/api/projects/{id}/training/runs` and `/api/projects/{id}/source-datasets` via FastAPI TestClient
-- [x] **Integration Test**: Full API flow: upload source dataset → inspect diversity audit → enqueue training run → extend/retrain batch → generate sample-frame merge previews
+- [ ] Wire `training_router` into `server/app.py`
+- [ ] **Unit Tests** (`tests/test_api_v2_training.py`): 5-minute cap HTTP `400` enforcement (rejects >300s without trim, accepts valid ≤300s trim), diversity report response schema, extend-batch payload validation
+- [ ] **Smoke Test**: Hit `/api/projects/{id}/training/runs` and `/api/projects/{id}/source-datasets` via FastAPI TestClient
+- [ ] **Integration Test**: Full API flow: upload source dataset → inspect diversity audit → enqueue training run → extend/retrain batch → generate sample-frame merge previews
 
 ### Subphase 10.3 — Google Colab Pro PyTorch + MediaPipe + BiSeNet Notebook Upgrade (`notebooks/colab_worker.ipynb`)
-- [x] Update `notebooks/colab_worker.ipynb` Cell 2 & Cell 3 to verify CUDA PyTorch (`torch.cuda.is_available()`), `mediapipe`, `onnxruntime-gpu`, `ml_dtypes.float4_e2m1fn`, and pre-warm `face_landmarker` + `bisenet_resnet_34` in Drive `models_cache/`
-- [x] **Unit Tests** (`tests/test_colab_notebook.py`): Update notebook AST & capability assertions for PyTorch CUDA, MediaPipe, and BiSeNet verification
-- [x] **Smoke Test**: Validate notebook JSON (`nbformat` 4) and dry-run worker CLI `--once --device cpu`
-- [x] **Integration Test**: Verify Colab heartbeat + V2 capability check against FastAPI `/api/workspace`
+- [ ] Update `notebooks/colab_worker.ipynb` Cell 2 & Cell 3 to verify CUDA PyTorch (`torch.cuda.is_available()`), `mediapipe`, `onnxruntime-gpu`, `ml_dtypes.float4_e2m1fn`, and pre-warm `face_landmarker` + `bisenet_resnet_34` in Drive `models_cache/`
+- [ ] **Unit Tests** (`tests/test_colab_notebook.py`): Update notebook AST & capability assertions for PyTorch CUDA, MediaPipe, and BiSeNet verification
+- [ ] **Smoke Test**: Validate notebook JSON (`nbformat` 4) and dry-run worker CLI `--once --device cpu`
+- [ ] **Integration Test**: Verify Colab heartbeat + V2 capability check against FastAPI `/api/workspace`
 
 ---
 
 ## Phase 11: React V2 Neural Studio UI, Full Regression & Release Readiness (`web/`, `docs/`)
 
 ### Subphase 11.1 — Source Dataset Intake & Live Diversity Coverage Meter (`SourceDatasetPanel.tsx`)
-- [x] Implement `web/src/utils/v2Studio.ts` + Vitest tests (trim-window ≤ 300s math, diversity coverage scoring & missing-angle labels, VFX blend defaults)
-- [x] Implement `web/src/components/SourceDatasetPanel.tsx` (upload 20–50+ photos + optional short source clip, live Yaw/Pitch/Expression/Lighting coverage bars & actionable feedback)
-- [x] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
-- [x] **Smoke Test**: `npm run build` succeeds cleanly
-- [x] **Integration Test**: Verify source dataset upload & diversity report rendering contract against FastAPI
+- [ ] Implement `web/src/utils/v2Studio.ts` + Vitest tests (trim-window ≤ 300s math, diversity coverage scoring & missing-angle labels, VFX blend defaults)
+- [ ] Implement `web/src/components/SourceDatasetPanel.tsx` (upload 20–50+ photos + optional short source clip, live Yaw/Pitch/Expression/Lighting coverage bars & actionable feedback)
+- [ ] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
+- [ ] **Smoke Test**: `npm run build` succeeds cleanly
+- [ ] **Integration Test**: Verify source dataset upload & diversity report rendering contract against FastAPI
 
 ### Subphase 11.2 — Neural Training Studio & Live Preview Grid Monitor (`TrainingStudioPanel.tsx`)
-- [x] Implement `web/src/components/TrainingStudioPanel.tsx` (5-min trim window guard, `Quick 192` / `Standard 256` / `Cinema 384` preset cards, SVG loss curve chart, 4-column live preview grid step scrubber, and **Extend / Retrain Batch** button)
-- [x] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
-- [x] **Smoke Test**: `npm run build` succeeds cleanly
-- [x] **Integration Test**: Verify training run creation, live metrics/preview grid polling, and extend/retrain API round-trip
+- [ ] Implement `web/src/components/TrainingStudioPanel.tsx` (5-min trim window guard, `Quick 192` / `Standard 256` / `Cinema 384` preset cards, SVG loss curve chart, 4-column live preview grid step scrubber, and **Extend / Retrain Batch** button)
+- [ ] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
+- [ ] **Smoke Test**: `npm run build` succeeds cleanly
+- [ ] **Integration Test**: Verify training run creation, live metrics/preview grid polling, and extend/retrain API round-trip
 
 ### Subphase 11.3 — Interactive Sample-Frame VFX Merge Tuner & V2 Studio Flow (`MergeTunerPanel.tsx`, `ReviewStudio.tsx`)
-- [x] Implement `web/src/components/MergeTunerPanel.tsx` (6-frame before/after viewer, Blend Mode `Laplacian`/`Poisson`/`Feathered`, Color Transfer `LCT`/`SOT`/`LAB`, Directional Relighting strength, Mask erosion/blur, BiSeNet hair/glasses toggle, Grain Match, subtle CodeFormer slider, and Final Render dispatch)
-- [x] Update `ReviewStudio.tsx` to promote the V2 3-step workflow (`1. Track Repair` → `2. Source & Train (V2)` → `3. Merge Tuner & Render`) with `inswapper_128` Fast Draft available as a secondary option
-- [x] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
-- [x] **Smoke Test**: Full `npm run build` succeeds with zero warnings/errors
-- [x] **Integration Test**: Verify live FastAPI serves compiled V2 `web/dist/` alongside all V2 training & merge-tuner endpoints
+- [ ] Implement `web/src/components/MergeTunerPanel.tsx` (6-frame before/after viewer, Blend Mode `Laplacian`/`Poisson`/`Feathered`, Color Transfer `LCT`/`SOT`/`LAB`, Directional Relighting strength, Mask erosion/blur, BiSeNet hair/glasses toggle, Grain Match, subtle CodeFormer slider, and Final Render dispatch)
+- [ ] Update `ReviewStudio.tsx` to promote the V2 3-step workflow (`1. Track Repair` → `2. Source & Train (V2)` → `3. Merge Tuner & Render`) with `inswapper_128` Fast Draft available as a secondary option
+- [ ] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
+- [ ] **Smoke Test**: Full `npm run build` succeeds with zero warnings/errors
+- [ ] **Integration Test**: Verify live FastAPI serves compiled V2 `web/dist/` alongside all V2 training & merge-tuner endpoints
 
 ### Subphase 11.4 — Full V2 Automated Regression, End-to-End Micro-Train + VFX Render & Walkthrough
-- [x] Run full Python regression suite (`pytest -v tests/`) + `ruff check face_pipeline server tests` — 100% pass
-- [x] Run full frontend suite (`vitest run` + `tsc --noEmit` + `vite build`) — 0 errors
-- [x] Run automated V2 E2E verification: multi-shot ≤ 5-min video → Stage 1 → Dense 478-pt faceset → CPU LIAE-UD Stage A→B→C micro-train + Extend batch → Sample-Frame VFX Merge Previews → Final Swapped MP4 with audio preserved
-- [x] Update `docs/PRD.MD`, `docs/Architecture.MD`, `README.md`, and final `walkthrough.md` artifact
+- [ ] Run full Python regression suite (`pytest -v tests/`) + `ruff check face_pipeline server tests` — 100% pass
+- [ ] Run full frontend suite (`vitest run` + `tsc --noEmit` + `vite build`) — 0 errors
+- [ ] Run automated V2 E2E verification: multi-shot ≤ 5-min video → Stage 1 → Dense 478-pt faceset → CPU LIAE-UD Stage A→B→C micro-train + Extend batch → Sample-Frame VFX Merge Previews → Final Swapped MP4 with audio preserved
+- [ ] Update `docs/PRD.MD`, `docs/Architecture.MD`, `README.md`, and final `walkthrough.md` artifact

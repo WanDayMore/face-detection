@@ -177,3 +177,60 @@ def test_source_diversity_audit_and_dense_faceset_extraction(synthetic_video: Pa
     assert dst_meta["end_frame"] == 50
     assert dst_meta["count"] == 20
     assert dst_meta["samples"][0]["used_478_dense"] is True
+
+
+def test_multiple_source_reference_videos_do_not_overwrite_and_auto_extract_on_worker(
+    synthetic_video: Path,
+    tmp_path: Path,
+):
+    ws = WorkspaceManager(tmp_path / "ws_multi_vid")
+    meta = probe_video(synthetic_video, relative_path="source/target.mp4")
+    proj = ws.create_project("MultiRefVid", meta)
+
+    src_dir = ws.source_dataset_dir(proj.project_id, "src_multi")
+    src_dir.mkdir(parents=True, exist_ok=True)
+    # 2 photos + 3 separate reference training videos
+    for i in range(2):
+        img = np.full((240, 240, 3), 120 + i * 20, dtype=np.uint8)
+        cv2.rectangle(img, (60, 60), (180, 180), (240, 220, 200), 2)
+        cv2.imwrite(str(src_dir / f"portrait_{i}.png"), img)
+    shutil.copy2(synthetic_video, src_dir / "ref_interview.mp4")
+    shutil.copy2(synthetic_video, src_dir / "ref_outdoor.mp4")
+    shutil.copy2(synthetic_video, src_dir / "ref_studio.mp4")
+
+    stub_det = _StubDetector()
+    stub_lm = _StubDenseLandmarker()
+
+    # 1. Worker-side extract_dense_source_faceset WITHOUT prior local analyze_source_dataset
+    #    must automatically extract frames from ALL 3 videos without filename collisions!
+    src_out = extract_dense_source_faceset(
+        ws,
+        proj.project_id,
+        "src_multi",
+        detector=stub_det,
+        resolution=192,
+        landmarker=stub_lm,
+    )
+    src_meta = json.loads((src_out / "dense_meta.json").read_text(encoding="utf-8"))
+    assert src_meta["video_count"] == 3
+    assert len(src_meta["video_filenames"]) == 3
+    extracted_files = sorted((src_dir / "extracted_video_frames").glob("*.jpg"))
+    assert any(f.name.startswith("vid_00_ref_interview_f") for f in extracted_files)
+    assert any(f.name.startswith("vid_01_ref_outdoor_f") for f in extracted_files)
+    assert any(f.name.startswith("vid_02_ref_studio_f") for f in extracted_files)
+    assert src_meta["count"] == 2 + len(extracted_files)
+
+    # 2. Diversity audit with max_video_frames=10 extracts 10 frames per video = 30 total (no overwrites)
+    report = analyze_source_dataset(
+        src_dir,
+        dataset_id="src_multi",
+        name="Multi-Video Lead",
+        detector=stub_det,
+        landmarker=stub_lm,
+        project_root=ws.project_dir(proj.project_id),
+        max_video_frames=10,
+    )
+    assert report.photo_count == 2
+    assert report.video_count == 3
+    assert len(report.video_filenames) == 3
+    assert report.video_frames_extracted == 30

@@ -189,26 +189,82 @@ def _fallback_pose_from_5pt(kps: np.ndarray) -> tuple[float, float, float]:
     return round(yaw, 2), round(pitch, 2), round(roll, 2)
 
 
+def _safe_video_stem(video_path: Path) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in video_path.stem)
+    return (cleaned.strip("_") or "clip")[:40]
+
+
 def _extract_source_video_frames(
     dataset_dir: Path,
     video_path: Path,
+    *,
+    video_idx: int = 0,
     max_frames: int = 120,
 ) -> list[Path]:
-    """Sample evenly spaced frames from an optional 15–60s source reference video clip."""
+    """Sample evenly spaced frames from a source reference video with collision-free naming."""
     meta = probe_video(video_path)
     step = max(1, meta.frame_count // max(1, max_frames))
     out_dir = dataset_dir / "extracted_video_frames"
     out_dir.mkdir(parents=True, exist_ok=True)
+    prefix = f"vid_{video_idx:02d}_{_safe_video_stem(video_path)}"
     saved: list[Path] = []
     for df in iter_video_frames(video_path, fps_hint=meta.fps):
         if df.frame_idx % step != 0:
             continue
         if len(saved) >= max_frames:
             break
-        fp = out_dir / f"vid_{df.frame_idx:05d}.jpg"
+        fp = out_dir / f"{prefix}_f{df.frame_idx:06d}.jpg"
         cv2.imwrite(str(fp), df.bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         saved.append(fp)
     return saved
+
+
+def ensure_source_video_frames_extracted(
+    dataset_dir: Path,
+    *,
+    max_frames_per_video: int = 120,
+    max_total_video_frames: int = 600,
+    force_reextract: bool = False,
+) -> tuple[list[Path], list[Path]]:
+    """Extract evenly spaced frames from ALL source reference videos in `dataset_dir`.
+
+    Returns `(video_paths, extracted_frame_paths)` with collision-free filenames across multiple videos.
+    """
+    video_paths = sorted(
+        p for p in dataset_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
+    )
+    out_dir = dataset_dir / "extracted_video_frames"
+    if not video_paths:
+        existing = (
+            sorted(p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+            if out_dir.is_dir()
+            else []
+        )
+        return [], existing
+
+    per_video_cap = max(
+        10,
+        min(max_frames_per_video, max_total_video_frames // max(1, len(video_paths))),
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if force_reextract:
+        for old_jpg in out_dir.glob("*.jpg"):
+            old_jpg.unlink(missing_ok=True)
+
+    all_frames: list[Path] = []
+    for vidx, vp in enumerate(video_paths):
+        prefix = f"vid_{vidx:02d}_{_safe_video_stem(vp)}_f"
+        existing_for_vid = sorted(out_dir.glob(f"{prefix}*.jpg"))
+        if existing_for_vid and not force_reextract:
+            all_frames.extend(existing_for_vid)
+        else:
+            all_frames.extend(
+                _extract_source_video_frames(
+                    dataset_dir, vp, video_idx=vidx, max_frames=per_video_cap
+                )
+            )
+    return video_paths, all_frames
 
 
 def analyze_source_dataset(
@@ -222,18 +278,18 @@ def analyze_source_dataset(
     min_det_score: float = 0.50,
     min_sharpness: float = 15.0,
     max_video_frames: int = 120,
+    max_total_video_frames: int = 600,
 ) -> SourceDiversityReport:
-    """Analyze 20–50+ source photos (and optional source clip) and produce a SourceDiversityReport."""
+    """Analyze source photos and one or more source reference videos into a SourceDiversityReport."""
     photo_paths = sorted(
         p for p in dataset_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
     )
-    video_paths = sorted(
-        p for p in dataset_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
+    video_paths, extracted_frames = ensure_source_video_frames_extracted(
+        dataset_dir,
+        max_frames_per_video=max_video_frames,
+        max_total_video_frames=max_total_video_frames,
+        force_reextract=True,
     )
-
-    extracted_frames: list[Path] = []
-    for vp in video_paths:
-        extracted_frames.extend(_extract_source_video_frames(dataset_dir, vp, max_frames=max_video_frames))
 
     all_inputs: list[tuple[Path, Literal["photo", "video_frame"]]] = [
         *((p, "photo") for p in photo_paths),
@@ -328,6 +384,8 @@ def analyze_source_dataset(
         dataset_id=dataset_id,
         name=name,
         photo_count=len(photo_paths),
+        video_count=len(video_paths),
+        video_filenames=[vp.name for vp in video_paths],
         video_frames_extracted=len(extracted_frames),
         accepted_count=sum(1 for r in reports if r.accepted),
         yaw_coverage=yaw_c,
@@ -455,15 +513,12 @@ def extract_dense_source_faceset(
     out_dir = workspace.dense_facesets_dir(project_id) / f"src_{source_dataset_id}_{resolution}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Collect photos + any previously extracted video frames
+    # Collect photos + extract frames from ALL source reference videos (even if local audit was skipped)
     candidate_imgs = sorted(
         p for p in sdir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
     )
-    vid_frames_dir = sdir / "extracted_video_frames"
-    if vid_frames_dir.is_dir():
-        candidate_imgs.extend(
-            sorted(p for p in vid_frames_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
-        )
+    video_paths, vid_frames = ensure_source_video_frames_extracted(sdir)
+    candidate_imgs.extend(vid_frames)
 
     samples: list[dict] = []
     cluster_counts: dict[int, int] = defaultdict(int)
@@ -500,6 +555,8 @@ def extract_dense_source_faceset(
             "source_dataset_id": source_dataset_id,
             "resolution": resolution,
             "eye_mouth_weight": eye_mouth_weight,
+            "video_count": len(video_paths),
+            "video_filenames": [vp.name for vp in video_paths],
             "count": len(samples),
             "cluster_counts": {str(k): v for k, v in sorted(cluster_counts.items())},
             "samples": samples,

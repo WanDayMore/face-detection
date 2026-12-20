@@ -49,6 +49,8 @@ describe("v2Studio utilities", () => {
       created_at: "",
       updated_at: "",
       photo_count: 35,
+      video_count: 2,
+      video_filenames: ["clip_a.mp4", "clip_b.mov"],
       video_frames_extracted: 40,
       accepted_count: 60,
       yaw_coverage: 0.9,
