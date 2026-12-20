@@ -1,0 +1,468 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  Film,
+  Sliders,
+  Sparkles,
+  Zap,
+} from "lucide-react";
+import { api } from "../api/client";
+import type {
+  JobTarget,
+  MergePreviewItem,
+  ProjectManifest,
+  TracksIndex,
+  TrackSwapAssignment,
+  TrainingRunMeta,
+  TrimWindow,
+  VFXBlendConfig,
+} from "../types";
+import { DEFAULT_VFX_CONFIG, validateTrimWindow } from "../utils/v2Studio";
+
+interface MergeTunerPanelProps {
+  project: ProjectManifest;
+  index: TracksIndex | null;
+  runs: TrainingRunMeta[];
+  trimWindow: TrimWindow | null;
+  colabOnline: boolean;
+  onQueueFinalRender: (
+    target: JobTarget,
+    assignments: TrackSwapAssignment[],
+    vfxConfig: VFXBlendConfig,
+    trimWindow: TrimWindow | null,
+  ) => Promise<void>;
+  onOpenJobs: () => void;
+}
+
+export function MergeTunerPanel({
+  project,
+  index,
+  runs,
+  trimWindow,
+  colabOnline,
+  onQueueFinalRender,
+  onOpenJobs,
+}: MergeTunerPanelProps) {
+  const readyRuns = useMemo(
+    () => runs.filter((r) => Boolean(r.inference_rel_path)),
+    [runs],
+  );
+  const activeTracks = useMemo(
+    () => (index?.tracks ?? []).filter((t) => !t.ignored),
+    [index],
+  );
+
+  const [selectedRunId, setSelectedRunId] = useState<string>(readyRuns[0]?.run_id ?? "");
+  const [trackId, setTrackId] = useState<number>(
+    readyRuns[0]?.track_id ?? activeTracks[0]?.track_id ?? 1,
+  );
+  const [vfx, setVfx] = useState<VFXBlendConfig>({ ...DEFAULT_VFX_CONFIG });
+  const [target, setTarget] = useState<JobTarget>(colabOnline ? "colab" : "local");
+  const [previews, setPreviews] = useState<MergePreviewItem[]>([]);
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [renderBusy, setRenderBusy] = useState(false);
+  const [cacheBust, setCacheBust] = useState(0);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (readyRuns.length > 0 && !readyRuns.some((r) => r.run_id === selectedRunId)) {
+      setSelectedRunId(readyRuns[0].run_id);
+      setTrackId(readyRuns[0].track_id);
+    }
+  }, [readyRuns, selectedRunId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .listMergePreviews(project.project_id)
+      .then((res) => {
+        if (!cancelled) {
+          setPreviews(res.previews);
+          setActiveIdx(0);
+        }
+      })
+      .catch(() => {
+        // Ignore if none exist yet
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [project.project_id]);
+
+  const activeRun = readyRuns.find((r) => r.run_id === selectedRunId) ?? null;
+  const trimCheck = validateTrimWindow(project.video.duration_sec, trimWindow);
+
+  const buildAssignments = (): TrackSwapAssignment[] => {
+    if (!activeRun?.inference_rel_path) return [];
+    return [
+      {
+        track_id: trackId,
+        enabled: true,
+        mode: "trained_model",
+        ref_set_id: null,
+        trained_backend: "liae_ud",
+        trained_model_path: activeRun.inference_rel_path,
+      },
+    ];
+  };
+
+  const handleRenderSamples = async (runOnColab: boolean) => {
+    const assigns = buildAssignments();
+    if (assigns.length === 0) {
+      setError("Complete at least one LIAE-UD training run in Step 2 first.");
+      return;
+    }
+    setPreviewBusy(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const res = await api.renderMergePreview(project.project_id, {
+        assignments: assigns,
+        vfx_config: vfx,
+        trim_window: trimWindow,
+        num_samples: 6,
+        target: runOnColab ? "colab" : "local",
+        sync: !runOnColab,
+      });
+      if (res.mode === "sync" && res.previews) {
+        setPreviews(res.previews);
+        setActiveIdx(0);
+        setCacheBust((v) => v + 1);
+        setStatusMsg(`Rendered ${res.previews.length} tuned VFX sample frame(s).`);
+      } else {
+        setStatusMsg("Queued sample preview render on Colab Pro — refresh previews when job finishes.");
+        onOpenJobs();
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const handleFinalRender = async () => {
+    const assigns = buildAssignments();
+    if (assigns.length === 0) {
+      setError("Select a trained LIAE-UD model run first.");
+      return;
+    }
+    if (!trimCheck.valid) {
+      setError(trimCheck.error ?? "Trim window exceeds 5:00 cap.");
+      return;
+    }
+    setRenderBusy(true);
+    setError(null);
+    try {
+      await onQueueFinalRender(target, assigns, vfx, trimWindow);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRenderBusy(false);
+    }
+  };
+
+  const currentPreview = previews[activeIdx] ?? null;
+
+  return (
+    <div className="space-y-3">
+      {/* Model Selector */}
+      <section className="bg-studio-card border border-studio-border rounded-lg p-3 space-y-2.5">
+        <div className="flex items-center gap-1.5">
+          <Sparkles className="w-4 h-4 text-emerald-400" />
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-200">
+            Trained LIAE-UD Model Selection
+          </h3>
+        </div>
+
+        {readyRuns.length === 0 ? (
+          <p className="text-xs text-amber-300/90 bg-amber-950/30 border border-amber-500/30 rounded-md p-2.5">
+            No exported `inference.pt` model yet. Train a subject in Step 2 (Source &amp; Train), or switch
+            to Fast Draft below for quick previews.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 gap-2">
+            <label className="text-[11px] text-slate-400 space-y-1">
+              <span>Trained Model Run</span>
+              <select
+                value={selectedRunId}
+                onChange={(e) => {
+                  const rid = e.target.value;
+                  setSelectedRunId(rid);
+                  const found = readyRuns.find((r) => r.run_id === rid);
+                  if (found) setTrackId(found.track_id);
+                }}
+                className="w-full bg-studio-bg border border-studio-border rounded px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                {readyRuns.map((r) => (
+                  <option key={r.run_id} value={r.run_id}>
+                    {r.run_id} — {r.config.preset} ({r.current_step.toLocaleString()} steps · Track #{r.track_id})
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
+      </section>
+
+      {/* 6-Frame Before/After Sample Viewer */}
+      <section className="bg-studio-card border border-studio-border rounded-lg p-3 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Eye className="w-4 h-4 text-sky-400" />
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-200">
+              Sample-Frame Merge Viewer ({previews.length} frames)
+            </h3>
+          </div>
+          {previews.length > 1 && (
+            <div className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setActiveIdx((i) => (i - 1 + previews.length) % previews.length)}
+                className="p-1 rounded bg-studio-bg hover:bg-slate-800 border border-studio-border text-slate-200"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <span className="text-[11px] font-mono text-slate-300 px-1">
+                {activeIdx + 1}/{previews.length}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveIdx((i) => (i + 1) % previews.length)}
+                className="p-1 rounded bg-studio-bg hover:bg-slate-800 border border-studio-border text-slate-200"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {currentPreview ? (
+          <div className="space-y-1.5">
+            <img
+              src={`${api.assetUrl(project.project_id, currentPreview.compare_rel_path)}?v=${cacheBust}`}
+              alt={`Merge preview frame ${currentPreview.frame_idx}`}
+              className="w-full rounded-md border border-studio-border bg-black"
+            />
+            <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
+              <span>Frame #{currentPreview.frame_idx}</span>
+              {currentPreview.pts_sec !== undefined && <span>{currentPreview.pts_sec.toFixed(2)}s</span>}
+            </div>
+          </div>
+        ) : (
+          <div className="h-28 rounded-md border border-dashed border-studio-border flex items-center justify-center text-xs text-slate-400 px-4 text-center">
+            Adjust VFX sliders below and click &quot;Preview 6 Frames&quot; to inspect lighting &amp; seam quality before full export.
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            disabled={previewBusy || !activeRun}
+            onClick={() => handleRenderSamples(false)}
+            className="py-1.5 px-2.5 rounded-md bg-sky-500 hover:bg-sky-400 disabled:opacity-45 text-slate-950 font-semibold text-xs inline-flex items-center justify-center gap-1"
+          >
+            <Eye className="w-3.5 h-3.5" />
+            {previewBusy ? "Rendering..." : "Preview 6 Frames (Local)"}
+          </button>
+          <button
+            type="button"
+            disabled={previewBusy || !activeRun}
+            onClick={() => handleRenderSamples(true)}
+            className="py-1.5 px-2.5 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-45 border border-studio-border text-slate-100 font-medium text-xs inline-flex items-center justify-center gap-1"
+          >
+            <Zap className="w-3.5 h-3.5 text-amber-400" />
+            Preview on Colab GPU
+          </button>
+        </div>
+      </section>
+
+      {/* VFX Relighting & Compositing Sliders */}
+      <section className="bg-studio-card border border-studio-border rounded-lg p-3 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-1.5">
+            <Sliders className="w-4 h-4 text-emerald-400" />
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-200">
+              Cinema VFX Relighting &amp; Blend Tuner
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={() => setVfx({ ...DEFAULT_VFX_CONFIG })}
+            className="text-[11px] text-slate-400 hover:text-slate-200"
+          >
+            Reset Defaults
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 text-xs">
+          <label className="space-y-1">
+            <span className="text-[11px] text-slate-400">Blend Mode</span>
+            <select
+              value={vfx.blend_mode}
+              onChange={(e) =>
+                setVfx((p) => ({ ...p, blend_mode: e.target.value as VFXBlendConfig["blend_mode"] }))
+              }
+              className="w-full bg-studio-bg border border-studio-border rounded px-2 py-1 text-xs text-slate-100"
+            >
+              <option value="laplacian">Laplacian Pyramid (5-Lvl)</option>
+              <option value="poisson">Poisson Seamless</option>
+              <option value="feathered">Feathered Alpha</option>
+            </select>
+          </label>
+          <label className="space-y-1">
+            <span className="text-[11px] text-slate-400">Color Transfer</span>
+            <select
+              value={vfx.color_transfer_mode}
+              onChange={(e) =>
+                setVfx((p) => ({
+                  ...p,
+                  color_transfer_mode: e.target.value as VFXBlendConfig["color_transfer_mode"],
+                }))
+              }
+              className="w-full bg-studio-bg border border-studio-border rounded px-2 py-1 text-xs text-slate-100"
+            >
+              <option value="lct">3D LCT (Covariance)</option>
+              <option value="sot">SOT (Optimal Transport)</option>
+              <option value="lab">LAB Basic</option>
+              <option value="none">None</option>
+            </select>
+          </label>
+        </div>
+
+        {/* Sliders */}
+        <div className="space-y-2 text-[11px]">
+          <label className="block space-y-0.5">
+            <div className="flex justify-between text-slate-300">
+              <span>Directional Relighting (Shadows / Key Light)</span>
+              <span className="font-mono">{Math.round(vfx.directional_relight_strength * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={vfx.directional_relight_strength}
+              onChange={(e) => setVfx((p) => ({ ...p, directional_relight_strength: Number(e.target.value) }))}
+              className="w-full accent-emerald-400"
+            />
+          </label>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="block space-y-0.5">
+              <div className="flex justify-between text-slate-300">
+                <span>Mask Erode / Dilate</span>
+                <span className="font-mono">{vfx.mask_erode_px}px</span>
+              </div>
+              <input
+                type="range"
+                min={-20}
+                max={20}
+                step={1}
+                value={vfx.mask_erode_px}
+                onChange={(e) => setVfx((p) => ({ ...p, mask_erode_px: Number(e.target.value) }))}
+                className="w-full accent-sky-400"
+              />
+            </label>
+            <label className="block space-y-0.5">
+              <div className="flex justify-between text-slate-300">
+                <span>Mask Feather Blur</span>
+                <span className="font-mono">{vfx.mask_blur_px}px</span>
+              </div>
+              <input
+                type="range"
+                min={1}
+                max={41}
+                step={2}
+                value={vfx.mask_blur_px}
+                onChange={(e) => setVfx((p) => ({ ...p, mask_blur_px: Number(e.target.value) }))}
+                className="w-full accent-sky-400"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="block space-y-0.5">
+              <div className="flex justify-between text-slate-300">
+                <span>Sensor Grain Match</span>
+                <span className="font-mono">{Math.round(vfx.grain_match_strength * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={vfx.grain_match_strength}
+                onChange={(e) => setVfx((p) => ({ ...p, grain_match_strength: Number(e.target.value) }))}
+                className="w-full accent-emerald-400"
+              />
+            </label>
+            <label className="block space-y-0.5">
+              <div className="flex justify-between text-slate-300">
+                <span>CodeFormer Polish</span>
+                <span className="font-mono">{Math.round(vfx.codeformer_strength * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={0.6}
+                step={0.05}
+                value={vfx.codeformer_strength}
+                onChange={(e) => setVfx((p) => ({ ...p, codeformer_strength: Number(e.target.value) }))}
+                className="w-full accent-amber-400"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap gap-3 pt-1">
+            <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={vfx.use_bisenet_parsing}
+                onChange={(e) => setVfx((p) => ({ ...p, use_bisenet_parsing: e.target.checked }))}
+                className="accent-emerald-400"
+              />
+              <span>BiSeNet Hair &amp; Glasses Exclusion</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={vfx.use_xseg_occluder}
+                onChange={(e) => setVfx((p) => ({ ...p, use_xseg_occluder: e.target.checked }))}
+                className="accent-emerald-400"
+              />
+              <span>XSeg Occlusion</span>
+            </label>
+          </div>
+        </div>
+
+        {/* Final Render Bar */}
+        <div className="border-t border-studio-border pt-2.5 flex items-center gap-2">
+          <select
+            value={target}
+            onChange={(e) => setTarget(e.target.value as JobTarget)}
+            className="bg-studio-bg border border-studio-border rounded px-2 py-2 text-xs text-slate-100"
+          >
+            <option value="colab">Colab Pro GPU</option>
+            <option value="local">Local CPU</option>
+          </select>
+          <button
+            type="button"
+            disabled={renderBusy || !activeRun || !trimCheck.valid}
+            onClick={handleFinalRender}
+            className="flex-1 py-2 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-slate-950 font-semibold text-xs inline-flex items-center justify-center gap-1.5 transition"
+          >
+            <Film className="w-3.5 h-3.5" />
+            {renderBusy ? "Queuing Render..." : "Render Final Cinema MP4"}
+          </button>
+        </div>
+
+        {statusMsg && <p className="text-xs text-emerald-300">{statusMsg}</p>}
+        {error && <p className="text-xs text-rose-400">{error}</p>}
+      </section>
+    </div>
+  );
+}

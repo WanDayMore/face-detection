@@ -12,7 +12,15 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from face_pipeline.config import FacesetExportConfig, Stage1Config, Stage2Config
-from face_pipeline.storage.schemas import JobTarget, JobType, TrackSwapAssignment
+from face_pipeline.dense.dataset_builder import validate_v2_duration_or_trim
+from face_pipeline.storage.schemas import (
+    JobTarget,
+    JobType,
+    TrackSwapAssignment,
+    TrainingConfig,
+    TrimWindow,
+    VFXBlendConfig,
+)
 from server.state import AppState, get_state
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
@@ -26,6 +34,12 @@ class EnqueueJobRequest(BaseModel):
     stage2_config: Stage2Config | None = None
     faceset_config: FacesetExportConfig | None = None
     swap_assignments: list[TrackSwapAssignment] = Field(default_factory=list)
+    training_config: TrainingConfig | None = None
+    training_run_id: str | None = None
+    source_dataset_id: str | None = None
+    track_id: int | None = None
+    trim_window: TrimWindow | None = None
+    vfx_config: VFXBlendConfig | None = None
     auto_run_local: bool = Field(
         default=True,
         description="When target='local', automatically drain pending local jobs in a background thread.",
@@ -99,6 +113,35 @@ def enqueue_job(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"Project not found: {body.project_id}") from exc
 
+    effective_assignments = body.swap_assignments or proj.swap_assignments
+
+    if body.job_type == JobType.STAGE2_SWAP:
+        enabled = [a for a in effective_assignments if a.enabled]
+        if not enabled:
+            raise HTTPException(
+                status_code=400,
+                detail="Enable at least one tracked face before starting Stage 2 face swapping.",
+            )
+        for assign in enabled:
+            if assign.mode == "reference_set":
+                if not assign.ref_set_id:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Track #{assign.track_id} is enabled for Stage 2A swapping but has no Reference Photo Set selected.",
+                    )
+                try:
+                    state.ws.load_reference_set(body.project_id, assign.ref_set_id)
+                except FileNotFoundError as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Reference Photo Set '{assign.ref_set_id}' for Track #{assign.track_id} was not found.",
+                    ) from exc
+            elif not assign.trained_model_path:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Track #{assign.track_id} is set to Trained Model (2B) mode but has no checkpoint path.",
+                )
+
     if body.job_type == JobType.STAGE1_TRACK:
         proj.stage1_status = "queued"
         if body.stage1_config is not None:
@@ -112,6 +155,12 @@ def enqueue_job(
             proj.swap_assignments = body.swap_assignments
         state.ws.save_project(proj)
 
+    if body.trim_window is not None:
+        try:
+            validate_v2_duration_or_trim(proj.video, body.trim_window)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     job = state.queue.create_and_enqueue(
         project_id=body.project_id,
         job_type=body.job_type,
@@ -119,7 +168,13 @@ def enqueue_job(
         stage1_config=body.stage1_config or proj.stage1_config,
         stage2_config=body.stage2_config or proj.stage2_config,
         faceset_config=body.faceset_config,
-        swap_assignments=body.swap_assignments or proj.swap_assignments,
+        swap_assignments=effective_assignments,
+        training_config=body.training_config,
+        training_run_id=body.training_run_id,
+        source_dataset_id=body.source_dataset_id,
+        track_id=body.track_id,
+        trim_window=body.trim_window,
+        vfx_config=body.vfx_config,
     )
 
     if body.target == JobTarget.LOCAL and body.auto_run_local:

@@ -46,6 +46,8 @@ Because Google Drive for Desktop syncs individual files asynchronously, **SQLite
 ├── workspace_config.json
 ├── models_cache/
 │   ├── insightface/models/buffalo_l/
+│   ├── face_landmarker.task              # MediaPipe 478-pt 3D landmarks + 52 ARKit blendshapes
+│   ├── bisenet_resnet_34.onnx            # 19-class semantic face parsing (hair/glasses exclusion)
 │   ├── inswapper_128.onnx
 │   ├── GFPGANv1.4.onnx
 │   ├── codeformer.onnx
@@ -62,9 +64,11 @@ Because Google Drive for Desktop syncs individual files asynchronously, **SQLite
         ├── project.json                  # Video probe metadata, settings, pipeline state
         ├── source/
         │   ├── input.<ext>               # Source video (or external path pointer)
+        │   ├── source_datasets/
+        │   │   └── <dataset_id>/         # V2 20-50+ photos + optional short clip + diversity_report.json
         │   └── references/
         │       └── <ref_set_id>/
-        │           ├── meta.json         # Per-photo face quality & fusion stats
+        │           ├── meta.json         # V1 Fast Draft per-photo face quality & fusion stats
         │           └── *.jpg / *.png
         ├── stage1/
         │   ├── checkpoint.json           # Last completed chunk + serializable tracker state
@@ -78,13 +82,17 @@ Because Google Drive for Desktop syncs individual files asynchronously, **SQLite
         │   └── annotated_qa.mp4          # Final concatenated QA video with original audio
         ├── edits/
         │   └── track_edits.json          # Ordered undoable TrackEditOp list
+        ├── dense_facesets/               # V2 478-pt aligned crops + BiSeNet*XSeg masks + 3x priority maps
+        ├── training_runs/
+        │   └── <run_id>/                 # run.json, checkpoint.pt, inference.pt, metrics.jsonl, previews/
         ├── facesets/
         │   └── track_<id>/               # Stage 2B aligned crops + landmarks.json + masks
         └── stage2/
             ├── checkpoint.json           # Last completed swap chunk
+            ├── merge_previews/           # V2 tuned before/after sample PNGs
             ├── chunks/
             │   └── swap_0000.mp4
-            └── output_swapped.mp4        # Final concatenated swapped video + original audio
+            └── output_swapped.mp4        # Final concatenated swapped video + original (or trimmed) audio
 ```
 
 ---
@@ -169,6 +177,19 @@ Custom models (e.g., `.onnx`, `.dfm`, or PyTorch checkpoints trained on Colab) i
 - `swap_face(frame_bgr, target_bbox, target_kps, identity)` — return swapped aligned crop + affine transform matrix (or full composited frame).
 
 `AlignedFacesetExporter` exports per-Track-ID training datasets (`256×256` or `512×512` aligned PNGs, 5-point landmarks, quality scores, and optional occlusion masks) directly into `projects/<id>/facesets/track_<N>/`.
+
+### 4.5 V2 Cinema Neural Training & VFX Relighting (`face_pipeline/dense/`, `face_pipeline/training/`, `face_pipeline/stage2/vfx_compositor.py`)
+1. **Dense 478-pt Geometry & Semantic Parsing (`face_pipeline/dense/`)**:
+   - `DenseFaceLandmarker` (MediaPipe Tasks) extracts 478 3D landmarks + 52 ARKit expression blendshapes (`mouth_open`, `smile_score`, `eye_blink`) and Euler angles.
+   - `align_face_rigid_skull()` fits a similarity transform to 10 rigid upper-skull anchors (eye corners + nose bridge) eliminating jaw-motion wobble during speech.
+   - `build_eye_mouth_priority_mask()` generates a 3× weight map over eyes, brows, and lips for training losses.
+   - `BiSeNetFaceParser` (19-class semantic parsing) intersects skin/brow/eye/nose/lip classes with XSeg occlusion so hair bangs, glasses, hands, and microphones stay cleanly in front.
+2. **Native PyTorch LIAE-UD 3-Stage Trainer (`face_pipeline/training/`)**:
+   - `LIAEUDModel` (`quick_192`, `standard_256`, `cinema_384`) uses shared `Encoder`, `InterAB` + `InterB` latent split, and residual PixelShuffle `Decoder` predicting dual `(RGB, soft_mask)` outputs, paired with `PatchGANDiscriminator` and `ModelEMA`.
+   - `LIAEUDTrainer` runs automatic **Stage A (elastic warp + synthetic directional relighting + 3× Eye/Mouth MS-SSIM/L1) → Stage B (warp OFF + VGG19 perceptual + Hinge PatchGAN) → Stage C (target-lighting polish)**, saving atomic `checkpoint.pt`, lightweight `inference.pt`, `metrics.jsonl`, and 4-column live preview grids (`Orig | Recon | Swap | Mask`), with unlimited **Extend / Retrain batches**.
+3. **Cinema VFX Compositor & `LIAEUDSwapperPlugin` (`face_pipeline/stage2/`)**:
+   - `LIAEUDSwapperPlugin` (registered as `"liae_ud"`) loads `inference.pt` and outputs high-resolution RGB crops + learned `pred_mask`.
+   - `VFXCompositor` applies **3D LCT** / **SOT** color transfer, edge-preserving **spatial directional relighting**, **camera sensor grain matching**, **5-level Multi-Band Laplacian Pyramid** (with soft outer-envelope guard) or **Poisson seamless blending**, and **temporal EMA mask smoothing** across frames — powering both V2 `liae_ud` and V1 `inswapper_128` Fast Draft.
 
 ---
 

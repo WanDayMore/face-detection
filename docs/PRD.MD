@@ -51,6 +51,13 @@ The platform is engineered for **hybrid compute**:
 - **FR-18 Pluggable Swapper Contract**: Define an abstract `BaseFaceSwapper` interface and `SwapperRegistry` so `.onnx`, `.dfm`, or PyTorch custom-trained swapper checkpoints integrate seamlessly without changing the chunked video pipeline.
 - **FR-19 Aligned Faceset Exporter**: Export per-Track-ID aligned `256×256` or `512×512` PNG face crops, landmark metadata JSON, quality scores, and optional masks ready for Colab training workflows.
 
+### 3.6 V2 Cinema Neural Face Swapping & VFX Relighting Engine
+- **FR-20 Hard 5-Minute Cap & Trim Window**: Enforce a hard maximum of `300s` (5:00) for V2 dense extraction, neural training, and cinema rendering. Videos longer than 5:00 require selecting a `TrimWindow <= 300s`, with synchronized trimmed audio remuxing.
+- **FR-21 Source Identity Diversity Intake**: Accept 20–50+ varied source photos plus an optional 15–60s source reference clip, auditing **Yaw**, **Pitch**, **Expression**, and **Lighting** coverage (`SourceDiversityReport`) with actionable tips for missing angles.
+- **FR-22 478-Point Rigid-Skull Geometry & BiSeNet Parsing**: Use MediaPipe `FaceLandmarker` (478 3D landmarks + 52 ARKit blendshapes) for rigid upper-skull alignment (zero jaw wobble), 3× eye/mouth priority loss masks, and BiSeNet 19-class semantic parsing × XSeg occlusion masks to exclude hair, glasses, hands, and microphones cleanly.
+- **FR-23 Native PyTorch LIAE-UD 3-Stage Trainer & Resumable Retraining**: Train per-subject LIAE-UD autoencoders (`Quick 192`, `Standard 256`, `Cinema 384`) through automatic **Stage A (elastic warp + 3× eye/mouth MS-SSIM/L1) → Stage B (warp OFF + VGG19 + PatchGAN) → Stage C (target-lighting fine-tune)** with synthetic directional relighting augmentation, EMA shadow weights, 4-column live preview grids, atomic `checkpoint.pt`, lightweight `inference.pt`, and unlimited **Extend / Retrain batches**.
+- **FR-24 Cinema VFX Relighting & Interactive Merge Tuner**: Composite swapped faces using edge-preserving spatial directional relighting, 3D LCT / SOT color transfer, camera sensor grain matching, 5-level Multi-Band Laplacian Pyramid or Poisson seamless blending, temporal EMA mask smoothing, and a 6-frame **Interactive Merge Tuner** before final render.
+
 ---
 
 ## 4. Non-Functional Requirements
@@ -67,12 +74,11 @@ The platform is engineered for **hybrid compute**:
 
 ## 5. Phasing & Deliverables
 
-- **Phase 1 (Current Implementation)**:
-  - Complete `docs/PRD.MD` and `docs/Architecture.MD`.
+- **V1 (Phases 0–6 — Complete)**:
   - Shared Python package `face_pipeline` (Drive-safe storage, job queue, model registry, PyAV streaming video engine, Stage 1 SCRFD + ArcFace Re-ID tracker, non-destructive `TrackResolver`, Stage 2A multi-reference `InSwapper` + enhancer + occluder/blender, Stage 2B `BaseFaceSwapper` plugin registry + aligned faceset exporter, CLI, and headless worker).
-  - Local FastAPI control plane + React/Vite/TypeScript QA Review & Timeline Studio.
-  - Turnkey Google Colab Pro headless worker notebook (`notebooks/colab_worker.ipynb`).
-  - Automated unit, API, and end-to-end CPU smoke tests.
-- **Phase 2 (Future Extensions via Stage 2B Plugins)**:
-  - Dedicated Colab training notebooks for custom LoRA / DeepFaceLab (`.dfm`) / subject-specific swapper checkpoints.
-  - Concrete Stage 2B plugin adapters registered against `BaseFaceSwapper`.
+  - Local FastAPI control plane + React/Vite/TypeScript QA Review & Timeline Studio + Google Colab Pro worker notebook.
+- **V2 (Phases 7–11 — Complete)**:
+  - 478-point MediaPipe FaceLandmarker + 52 ARKit blendshapes, BiSeNet 19-class semantic parsing, Source Diversity Audit, and hard 5-minute (`300s`) cap / trim window enforcement.
+  - Native PyTorch `LIAEUDModel`, `PatchGANDiscriminator`, `ModelEMA`, 3-stage progressive `LIAEUDTrainer` (Stages A → B → C), live 4-column preview grids, and unlimited resumable Extend/Retrain batches.
+  - Full Cinema `VFXCompositor` (directional relighting, 3D LCT/SOT, sensor grain, 5-level Laplacian Pyramid & Poisson blending, temporal mask smoothing) and `LIAEUDSwapperPlugin`.
+  - V2 FastAPI routes (`/source-datasets`, `/training/runs`, `/extend`, `/merge-preview`), upgraded Colab Pro PyTorch + MediaPipe + BiSeNet notebook, and 3-step React V2 Neural Studio UI (`1. Repair` → `2. Train (V2)` → `3. Merge Tuner & Render`).

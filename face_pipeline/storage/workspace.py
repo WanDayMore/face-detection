@@ -19,8 +19,10 @@ from .schemas import (
     ChunkCheckpoint,
     ProjectManifest,
     ReferenceSetMeta,
+    SourceDiversityReport,
     TrackEditFile,
     TracksIndex,
+    TrainingRunMeta,
     VideoMetadata,
     utc_now_iso,
 )
@@ -161,6 +163,26 @@ class WorkspaceManager:
     def stage2_checkpoint_path(self, project_id: str) -> Path:
         return self.stage2_dir(project_id) / "checkpoint.json"
 
+    # --- V2 Dense Datasets, Training Runs & Merge Previews ---
+
+    def source_datasets_dir(self, project_id: str) -> Path:
+        return self.source_dir(project_id) / "source_datasets"
+
+    def source_dataset_dir(self, project_id: str, dataset_id: str) -> Path:
+        return self.source_datasets_dir(project_id) / dataset_id
+
+    def dense_facesets_dir(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / "dense_facesets"
+
+    def training_runs_dir(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / "training_runs"
+
+    def training_run_dir(self, project_id: str, run_id: str) -> Path:
+        return self.training_runs_dir(project_id) / run_id
+
+    def merge_previews_dir(self, project_id: str) -> Path:
+        return self.stage2_dir(project_id) / "merge_previews"
+
     def resolve_project_path(self, project_id: str, rel_path: str) -> Path:
         """Resolve a project-relative path safely inside project_dir."""
         base = self.project_dir(project_id).resolve()
@@ -287,3 +309,58 @@ class WorkspaceManager:
         meta.updated_at = utc_now_iso()
         meta_path = self.ref_set_dir(project_id, meta.ref_set_id) / "meta.json"
         atomic_write_json(meta_path, meta)
+
+    # --- V2 Source Diversity Reports & Training Runs ---
+
+    def list_source_datasets(self, project_id: str) -> list[SourceDiversityReport]:
+        sdir = self.source_datasets_dir(project_id)
+        if not sdir.exists():
+            return []
+        out: list[SourceDiversityReport] = []
+        for child in sorted(sdir.iterdir()):
+            rpath = child / "diversity_report.json"
+            if rpath.is_file():
+                try:
+                    out.append(read_json_model(rpath, SourceDiversityReport))
+                except (OSError, ValueError) as exc:
+                    logger.debug("Skipping unreadable source dataset %s: %s", rpath, exc)
+                    continue
+        return out
+
+    def load_source_dataset(self, project_id: str, dataset_id: str) -> SourceDiversityReport:
+        rpath = self.source_dataset_dir(project_id, dataset_id) / "diversity_report.json"
+        if not rpath.is_file():
+            raise FileNotFoundError(f"Source dataset not found: {dataset_id}")
+        return read_json_model(rpath, SourceDiversityReport)
+
+    def save_source_dataset(self, project_id: str, report: SourceDiversityReport) -> None:
+        report.updated_at = utc_now_iso()
+        rpath = self.source_dataset_dir(project_id, report.dataset_id) / "diversity_report.json"
+        atomic_write_json(rpath, report)
+
+    def list_training_runs(self, project_id: str) -> list[TrainingRunMeta]:
+        tdir = self.training_runs_dir(project_id)
+        if not tdir.exists():
+            return []
+        runs: list[TrainingRunMeta] = []
+        for child in sorted(tdir.iterdir()):
+            mpath = child / "run.json"
+            if mpath.is_file():
+                try:
+                    runs.append(read_json_model(mpath, TrainingRunMeta))
+                except (OSError, ValueError) as exc:
+                    logger.debug("Skipping unreadable training run %s: %s", mpath, exc)
+                    continue
+        runs.sort(key=lambda r: r.updated_at, reverse=True)
+        return runs
+
+    def load_training_run(self, project_id: str, run_id: str) -> TrainingRunMeta:
+        mpath = self.training_run_dir(project_id, run_id) / "run.json"
+        if not mpath.is_file():
+            raise FileNotFoundError(f"Training run not found: {run_id}")
+        return read_json_model(mpath, TrainingRunMeta)
+
+    def save_training_run(self, meta: TrainingRunMeta) -> None:
+        meta.updated_at = utc_now_iso()
+        mpath = self.training_run_dir(meta.project_id, meta.run_id) / "run.json"
+        atomic_write_json(mpath, meta)

@@ -1,23 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { RefreshCw, Sparkles, Wrench } from "lucide-react";
+import { RefreshCw, Sliders, Sparkles, Wrench } from "lucide-react";
 import { api } from "../api/client";
 import type {
   FrameRecord,
   JobTarget,
   ProjectManifest,
   ReferenceSetMeta,
+  SourceDiversityReport,
   Stage2Config,
   SwapperBackendInfo,
   TrackEditFile,
   TrackEditOp,
   TracksIndex,
   TrackSwapAssignment,
+  TrainingPresetName,
+  TrainingRunMeta,
+  TrimWindow,
+  VFXBlendConfig,
 } from "../types";
 import type { NewTrackEditPayload } from "../utils/editBuilders";
 import { computeFetchWindow } from "../utils/overlayMath";
+import { clampTrimWindow, MAX_V2_DURATION_SEC } from "../utils/v2Studio";
+import { MergeTunerPanel } from "./MergeTunerPanel";
 import { MultiTrackTimeline } from "./MultiTrackTimeline";
+import { SourceDatasetPanel } from "./SourceDatasetPanel";
 import { SwapConfiguratorPanel } from "./SwapConfiguratorPanel";
 import { TrackInspectorPanel } from "./TrackInspectorPanel";
+import { TrainingStudioPanel } from "./TrainingStudioPanel";
 import { VideoCanvasPlayer } from "./VideoCanvasPlayer";
 
 interface ReviewStudioProps {
@@ -37,11 +46,21 @@ export function ReviewStudio({
   onProjectMutated,
   onOpenJobs,
 }: ReviewStudioProps) {
-  const [rightTab, setRightTab] = useState<"repair" | "swap">("repair");
+  const [rightTab, setRightTab] = useState<"repair" | "train" | "merge">("repair");
+  const [mergeMode, setMergeMode] = useState<"v2_cinema" | "v1_draft">("v2_cinema");
   const [tracksIndex, setTracksIndex] = useState<TracksIndex | null>(null);
   const [edits, setEdits] = useState<TrackEditFile | null>(null);
   const [redoStack, setRedoStack] = useState<TrackEditOp[]>([]);
   const [referenceSets, setReferenceSets] = useState<ReferenceSetMeta[]>([]);
+  const [sourceDatasets, setSourceDatasets] = useState<SourceDiversityReport[]>([]);
+  const [selectedDatasetId, setSelectedDatasetId] = useState<string | null>(null);
+  const [trainingRuns, setTrainingRuns] = useState<TrainingRunMeta[]>([]);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [trimWindow, setTrimWindow] = useState<TrimWindow | null>(() =>
+    project.video.duration_sec > MAX_V2_DURATION_SEC
+      ? clampTrimWindow(project.video.duration_sec, 0, MAX_V2_DURATION_SEC)
+      : null,
+  );
   const [loading, setLoading] = useState(true);
   const [editBusy, setEditBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -94,13 +113,23 @@ export function ReviewStudio({
     setLoading(true);
     setError(null);
     try {
-      const [tracksRes, refsRes] = await Promise.all([
+      const [tracksRes, refsRes, srcDsRes, runsRes] = await Promise.all([
         api.getTracks(project.project_id),
         api.listReferenceSets(project.project_id),
+        api.listSourceDatasets(project.project_id),
+        api.listTrainingRuns(project.project_id),
       ]);
       setTracksIndex(tracksRes.index);
       setEdits(tracksRes.edits);
       setReferenceSets(refsRes.reference_sets);
+      setSourceDatasets(srcDsRes.datasets);
+      setTrainingRuns(runsRes.runs);
+      if (srcDsRes.datasets.length > 0) {
+        setSelectedDatasetId((prev) => prev ?? srcDsRes.datasets[0].dataset_id);
+      }
+      if (runsRes.runs.length > 0) {
+        setSelectedRunId((prev) => prev ?? runsRes.runs[0].run_id);
+      }
       if (tracksRes.index && tracksRes.index.tracks.length > 0) {
         setSelectedTrackId((prev) => prev ?? tracksRes.index!.tracks[0].track_id);
         await invalidateAndRefetchOverlay(0);
@@ -169,7 +198,74 @@ export function ReviewStudio({
     }
   };
 
-  // --- Reference Photo Set & Stage 2 Handlers ---
+  // --- V2 Source Dataset, Training & Merge Tuner Handlers ---
+  const handleUploadSourceDataset = async (name: string, files: File[]) => {
+    const created = await api.uploadSourceDataset(project.project_id, name, files, true);
+    const res = await api.listSourceDatasets(project.project_id);
+    setSourceDatasets(res.datasets);
+    setSelectedDatasetId(created.dataset_id);
+    return created;
+  };
+
+  const handleRefreshRuns = async () => {
+    const res = await api.listTrainingRuns(project.project_id);
+    setTrainingRuns(res.runs);
+  };
+
+  const handleStartTraining = async (payload: {
+    track_id: number;
+    source_dataset_id: string;
+    preset: TrainingPresetName;
+    total_steps?: number;
+    trim_window?: TrimWindow | null;
+    target: JobTarget;
+  }) => {
+    const res = await api.createTrainingRun(project.project_id, {
+      ...payload,
+      auto_run_local: true,
+    });
+    await handleRefreshRuns();
+    setSelectedRunId(res.run.run_id);
+    onProjectMutated();
+    onOpenJobs();
+  };
+
+  const handleExtendTraining = async (
+    runId: string,
+    payload: {
+      extend_steps: number;
+      force_stage: "auto" | "A" | "B" | "C";
+      target: JobTarget;
+    },
+  ) => {
+    await api.extendTrainingRun(project.project_id, runId, {
+      ...payload,
+      auto_run_local: true,
+    });
+    await handleRefreshRuns();
+    onProjectMutated();
+    onOpenJobs();
+  };
+
+  const handleQueueV2FinalRender = async (
+    target: JobTarget,
+    assignments: TrackSwapAssignment[],
+    vfxConfig: VFXBlendConfig,
+    win: TrimWindow | null,
+  ) => {
+    await api.enqueueJob({
+      project_id: project.project_id,
+      job_type: "stage2_swap",
+      target,
+      swap_assignments: assignments,
+      vfx_config: vfxConfig,
+      trim_window: win,
+    });
+    onProjectMutated();
+    onOpenJobs();
+  };
+
+  // --- V1 Fast Draft Reference Set & Stage 2 Handlers ---
   const handleUploadRefSet = async (name: string, files: File[]) => {
     await api.uploadReferenceSet(project.project_id, name, files, true);
     const res = await api.listReferenceSets(project.project_id);
@@ -251,40 +347,52 @@ export function ReviewStudio({
         />
       </div>
 
-      {/* Right Rail: Track Repair Toolbar & Stage 2 Swap Configurator */}
+      {/* Right Rail: 3-Step V2 Neural Studio (1. Track Repair -> 2. Source & Train -> 3. Merge Tuner & Render) */}
       <aside className="xl:col-span-4">
         <div className="bg-studio-panel border border-studio-border rounded-xl p-3.5 space-y-3">
           <div className="flex items-center justify-between gap-2 pb-2 border-b border-studio-border">
-            <div className="inline-flex rounded-lg bg-studio-bg p-0.5 border border-studio-border text-xs flex-1">
+            <div className="inline-flex rounded-lg bg-studio-bg p-0.5 border border-studio-border text-[11px] flex-1">
               <button
                 type="button"
                 onClick={() => setRightTab("repair")}
-                className={`flex-1 py-1.5 px-2.5 rounded-md font-medium inline-flex items-center justify-center gap-1.5 transition ${
+                className={`flex-1 py-1.5 px-1.5 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
                   rightTab === "repair"
                     ? "bg-sky-500 text-slate-950"
                     : "text-slate-300 hover:text-white"
                 }`}
               >
-                <Wrench className="w-3.5 h-3.5" />
-                Track Repair
+                <Wrench className="w-3 h-3" />
+                1. Repair
               </button>
               <button
                 type="button"
-                onClick={() => setRightTab("swap")}
-                className={`flex-1 py-1.5 px-2.5 rounded-md font-medium inline-flex items-center justify-center gap-1.5 transition ${
-                  rightTab === "swap"
+                onClick={() => setRightTab("train")}
+                className={`flex-1 py-1.5 px-1.5 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
+                  rightTab === "train"
                     ? "bg-emerald-500 text-slate-950"
                     : "text-slate-300 hover:text-white"
                 }`}
               >
-                <Sparkles className="w-3.5 h-3.5" />
-                Stage 2 Swap
+                <Sparkles className="w-3 h-3" />
+                2. Train (V2)
+              </button>
+              <button
+                type="button"
+                onClick={() => setRightTab("merge")}
+                className={`flex-1 py-1.5 px-1.5 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
+                  rightTab === "merge"
+                    ? "bg-amber-400 text-slate-950"
+                    : "text-slate-300 hover:text-white"
+                }`}
+              >
+                <Sliders className="w-3 h-3" />
+                3. Merge
               </button>
             </div>
             <button
               type="button"
               onClick={loadStudioData}
-              title="Reload tracks & references"
+              title="Reload tracks, datasets & training runs"
               className="p-1.5 rounded-lg bg-studio-card hover:bg-slate-800 border border-studio-border text-slate-300"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -293,7 +401,7 @@ export function ReviewStudio({
 
           {error && <p className="text-xs text-rose-400">{error}</p>}
 
-          {rightTab === "repair" ? (
+          {rightTab === "repair" && (
             <TrackInspectorPanel
               projectId={project.project_id}
               index={tracksIndex}
@@ -308,20 +416,88 @@ export function ReviewStudio({
               onUndo={handleUndo}
               onRedo={handleRedo}
             />
-          ) : (
-            <SwapConfiguratorPanel
-              project={project}
-              index={tracksIndex}
-              referenceSets={referenceSets}
-              swapperBackends={swapperBackends}
-              colabOnline={colabOnline}
-              onUploadReferenceSet={handleUploadRefSet}
-              onReanalyzeReferenceSet={handleReanalyzeRefSet}
-              onDeleteReferenceSet={handleDeleteRefSet}
-              onQueueStage2Swap={handleQueueStage2Swap}
-              onQueueRenderQa={handleQueueRenderQa}
-              onQueueExportFaceset={handleQueueExportFaceset}
-            />
+          )}
+
+          {rightTab === "train" && (
+            <div className="space-y-3">
+              <SourceDatasetPanel
+                datasets={sourceDatasets}
+                selectedDatasetId={selectedDatasetId}
+                onSelectDataset={setSelectedDatasetId}
+                onUploadSourceDataset={handleUploadSourceDataset}
+              />
+              <TrainingStudioPanel
+                project={project}
+                index={tracksIndex}
+                datasets={sourceDatasets}
+                selectedDatasetId={selectedDatasetId}
+                runs={trainingRuns}
+                selectedRunId={selectedRunId}
+                trimWindow={trimWindow}
+                colabOnline={colabOnline}
+                onSelectRun={setSelectedRunId}
+                onChangeTrimWindow={setTrimWindow}
+                onStartTraining={handleStartTraining}
+                onExtendTraining={handleExtendTraining}
+                onRefreshRuns={handleRefreshRuns}
+              />
+            </div>
+          )}
+
+          {rightTab === "merge" && (
+            <div className="space-y-3">
+              {/* Primary Cinema V2 vs Secondary Fast Draft Toggle */}
+              <div className="inline-flex w-full rounded-lg bg-studio-bg p-0.5 border border-studio-border text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setMergeMode("v2_cinema")}
+                  className={`flex-1 py-1.5 px-2 rounded-md font-medium transition ${
+                    mergeMode === "v2_cinema"
+                      ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Cinema V2 (LIAE-UD + VFX)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMergeMode("v1_draft")}
+                  className={`flex-1 py-1.5 px-2 rounded-md font-medium transition ${
+                    mergeMode === "v1_draft"
+                      ? "bg-slate-800 text-slate-100 border border-slate-600"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Fast Draft (inswapper_128)
+                </button>
+              </div>
+
+              {mergeMode === "v2_cinema" ? (
+                <MergeTunerPanel
+                  project={project}
+                  index={tracksIndex}
+                  runs={trainingRuns}
+                  trimWindow={trimWindow}
+                  colabOnline={colabOnline}
+                  onQueueFinalRender={handleQueueV2FinalRender}
+                  onOpenJobs={onOpenJobs}
+                />
+              ) : (
+                <SwapConfiguratorPanel
+                  project={project}
+                  index={tracksIndex}
+                  referenceSets={referenceSets}
+                  swapperBackends={swapperBackends}
+                  colabOnline={colabOnline}
+                  onUploadReferenceSet={handleUploadRefSet}
+                  onReanalyzeReferenceSet={handleReanalyzeRefSet}
+                  onDeleteReferenceSet={handleDeleteRefSet}
+                  onQueueStage2Swap={handleQueueStage2Swap}
+                  onQueueRenderQa={handleQueueRenderQa}
+                  onQueueExportFaceset={handleQueueExportFaceset}
+                />
+              )}
+            </div>
           )}
         </div>
       </aside>

@@ -25,14 +25,21 @@ dependencies = [
     "tqdm>=4.66",
     "insightface>=0.7.3",
     "onnx>=1.16",
+    "mediapipe>=0.10.14",
 ]
 
 [project.optional-dependencies]
 local = [
     "onnxruntime>=1.17",
 ]
+train = [
+    "torch>=2.2",
+    "torchvision>=0.17",
+]
 colab = [
     "onnxruntime-gpu>=1.17",
+    "torch>=2.2",
+    "torchvision>=0.17",
 ]
 dev = [
     "pytest>=8.0",

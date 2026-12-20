@@ -1,22 +1,29 @@
-"""Stage 2 resumable chunked face swapping pipeline supporting multi-track Stage 2A & Stage 2B plugins."""
+"""Stage 2 resumable chunked face swapping pipeline supporting V1 Stage 2A & V2 LIAE-UD + Cinema VFX."""
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
+import cv2
 import numpy as np
 
 from face_pipeline.config import Stage2Config, resolve_onnx_providers
+from face_pipeline.dense.landmarker import DenseFaceLandmarker
 from face_pipeline.models.registry import ModelRegistry
+from face_pipeline.stage1.detector import InsightFaceDetector
 from face_pipeline.stage1.edits import TrackResolver, iter_chunk_records
 from face_pipeline.storage.schemas import (
     ChunkCheckpoint,
     FrameRecord,
     TrackSwapAssignment,
+    TrimWindow,
+    VFXBlendConfig,
+    validate_v2_duration_or_trim,
 )
 from face_pipeline.storage.workspace import WorkspaceManager
 from face_pipeline.video.reader import iter_video_frames
@@ -26,25 +33,98 @@ from face_pipeline.video.writer import (
 )
 
 from .base import BaseFaceSwapper, IdentitySpec, PreparedIdentity, swapper_registry
-from .blending import FaceCompositor, LandmarkSmoother
+from .blending import LandmarkSmoother
 from .enhancer import FaceEnhancer
+from .liae_swapper import LIAEUDSwapperPlugin
+from .reference_fusion import analyze_reference_set
+from .vfx_compositor import VFXCompositor
 
+logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[float, int, int, int, int, float, str], None]
 
 
+def _derive_vfx_config(cfg: Stage2Config, vfx_config: VFXBlendConfig | None) -> VFXBlendConfig:
+    """Resolve explicit `VFXBlendConfig` or derive sensible cinema VFX defaults from `Stage2Config`."""
+    if vfx_config is not None:
+        return vfx_config
+    return VFXBlendConfig(
+        blend_mode="laplacian",
+        color_transfer_mode="lct" if cfg.color_transfer else "none",
+        directional_relight_strength=0.65 if cfg.color_transfer else 0.0,
+        mask_erode_px=0,
+        mask_blur_px=11,
+        use_bisenet_parsing=True,
+        use_xseg_occluder=cfg.use_occlusion_mask,
+        grain_match_strength=0.35,
+        temporal_mask_smoothing=0.35,
+        codeformer_strength=cfg.enhancer_blend if cfg.enhancer_backend == "codeformer" else 0.0,
+    )
+
+
+def _render_side_by_side_compare(orig_bgr: np.ndarray, swapped_bgr: np.ndarray, max_panel_w: int = 640) -> np.ndarray:
+    """Build a side-by-side Original | Swapped comparison PNG with crisp labels."""
+    h, w = orig_bgr.shape[:2]
+    if w > max_panel_w:
+        scale = max_panel_w / float(w)
+        new_size = (max_panel_w, max(2, round(h * scale)))
+        left = cv2.resize(orig_bgr, new_size, interpolation=cv2.INTER_AREA)
+        right = cv2.resize(swapped_bgr, new_size, interpolation=cv2.INTER_AREA)
+    else:
+        left = orig_bgr.copy()
+        right = swapped_bgr.copy()
+
+    def _badge(img: np.ndarray, text: str) -> None:
+        cv2.rectangle(img, (8, 8), (156, 34), (18, 18, 22), -1)
+        cv2.putText(img, text, (16, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 240, 245), 1, cv2.LINE_AA)
+
+    _badge(left, "Original")
+    _badge(right, "Swapped (VFX)")
+    divider = np.full((left.shape[0], 3, 3), 24, dtype=np.uint8)
+    return np.concatenate([left, divider, right], axis=1)
+
+
 class Stage2Runner:
-    """Executes resumable chunked face swapping across verified tracks with lossless audio preservation."""
+    """Executes resumable chunked face swapping across verified tracks with Cinema VFX & audio preservation."""
 
     def __init__(
         self,
         workspace: WorkspaceManager,
         device: Literal["auto", "cpu", "cuda"] = "auto",
         custom_swapper: BaseFaceSwapper | None = None,
+        detector: InsightFaceDetector | None = None,
+        landmarker: DenseFaceLandmarker | None = None,
     ) -> None:
         self.ws = workspace
         self.device = device
         self.registry = ModelRegistry(workspace.models_dir)
         self._custom_swapper = custom_swapper
+        self._custom_detector = detector
+        self._custom_landmarker = landmarker
+
+    def _get_optional_landmarker(self) -> DenseFaceLandmarker | None:
+        if self._custom_landmarker is not None:
+            return self._custom_landmarker
+        lm_path = self.registry.model_path("face_landmarker")
+        if lm_path.is_file():
+            try:
+                lm = DenseFaceLandmarker(self.registry, auto_download=False)
+                lm.load()
+                return lm
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.warning("DenseFaceLandmarker unavailable (%s); falling back to 5-pt alignment.", exc)
+        return None
+
+    def _resolve_model_path(self, project_id: str, model_path_str: str | None) -> Path | None:
+        if not model_path_str:
+            return None
+        candidate = Path(model_path_str)
+        if candidate.is_file():
+            return candidate
+        if not candidate.is_absolute():
+            rel_candidate = self.ws.resolve_project_path(project_id, model_path_str)
+            if rel_candidate.is_file():
+                return rel_candidate
+        return candidate
 
     def _resolve_swapper_and_identities(
         self,
@@ -59,6 +139,8 @@ class Stage2Runner:
 
         loaded_swappers: dict[tuple[str, str], BaseFaceSwapper] = {}
         per_track: dict[int, tuple[BaseFaceSwapper, PreparedIdentity]] = {}
+        dense_lm: DenseFaceLandmarker | None = None
+        dense_lm_checked = False
 
         for assign in active_assignments:
             backend_name = (
@@ -71,7 +153,8 @@ class Stage2Runner:
                 if assign.mode == "trained_model" and assign.trained_model_path
                 else cfg.swapper_model_path
             )
-            cache_key = (backend_name, model_path_str or "")
+            resolved_model_path = self._resolve_model_path(project_id, model_path_str)
+            cache_key = (backend_name, str(resolved_model_path or ""))
 
             if self._custom_swapper is not None:
                 swapper = self._custom_swapper
@@ -79,8 +162,13 @@ class Stage2Runner:
                 swapper = loaded_swappers[cache_key]
             else:
                 swapper_cls = swapper_registry.get(backend_name)
-                swapper = swapper_cls()
-                resolved_model_path: Path | None = Path(model_path_str) if model_path_str else None
+                if swapper_cls is LIAEUDSwapperPlugin:
+                    if not dense_lm_checked:
+                        dense_lm = self._get_optional_landmarker()
+                        dense_lm_checked = True
+                    swapper = LIAEUDSwapperPlugin(landmarker=dense_lm)
+                else:
+                    swapper = swapper_cls()
                 if resolved_model_path is None and backend_name == "inswapper_128":
                     resolved_model_path = self.registry.ensure_model("inswapper_128", auto_download=True)
                 swapper.load(providers=providers, model_path=resolved_model_path)
@@ -90,6 +178,23 @@ class Stage2Runner:
                 if not assign.ref_set_id:
                     raise ValueError(f"Track {assign.track_id} assignment missing ref_set_id.")
                 ref_meta = self.ws.load_reference_set(project_id, assign.ref_set_id)
+                if not ref_meta.centroid_embedding:
+                    # Auto-analyze & fuse reference photos on the worker (e.g., Colab GPU) if uploaded unanalyzed locally
+                    rdir = self.ws.ref_set_dir(project_id, assign.ref_set_id)
+                    if rdir.is_dir():
+                        det = self._custom_detector or InsightFaceDetector(
+                            model_registry=self.registry,
+                            device=self.device,
+                        )
+                        det.load()
+                        ref_meta = analyze_reference_set(
+                            ref_set_dir=rdir,
+                            ref_set_id=assign.ref_set_id,
+                            name=ref_meta.name,
+                            detector=det,
+                            project_root=self.ws.project_dir(project_id),
+                        )
+                        self.ws.save_reference_set(project_id, ref_meta)
                 if not ref_meta.centroid_embedding:
                     raise ValueError(
                         f"Reference set '{ref_meta.name}' has no fused centroid embedding (accepted photos: {ref_meta.accepted_count})."
@@ -102,7 +207,7 @@ class Stage2Runner:
             else:
                 spec = IdentitySpec(
                     mode="trained_model",
-                    model_path=Path(assign.trained_model_path) if assign.trained_model_path else None,
+                    model_path=resolved_model_path,
                 )
 
             prepared = swapper.prepare_identity(spec)
@@ -110,59 +215,195 @@ class Stage2Runner:
 
         return per_track, list(loaded_swappers.values())
 
-    def run(
+    def _build_enhancer(
+        self,
+        cfg: Stage2Config,
+        vfx_cfg: VFXBlendConfig,
+        providers: list[str],
+    ) -> FaceEnhancer:
+        backend = cfg.enhancer_backend
+        blend = cfg.enhancer_blend
+        if backend == "none" and vfx_cfg.codeformer_strength > 1e-4:
+            backend = "codeformer"
+            blend = vfx_cfg.codeformer_strength
+        enhancer = FaceEnhancer(backend=backend, blend=blend)
+        if backend != "none":
+            enh_key = "gfpgan_1.4" if backend == "gfpgan" else "codeformer"
+            enh_path = self.registry.ensure_model(enh_key, auto_download=True)
+            enhancer.load(providers=providers, model_path=enh_path)
+        return enhancer
+
+    def _build_vfx_compositor(
+        self,
+        vfx_cfg: VFXBlendConfig,
+        providers: list[str],
+    ) -> VFXCompositor:
+        compositor = VFXCompositor(config=vfx_cfg)
+        bisenet_path = self.registry.model_path("bisenet_resnet_34")
+        xseg_path = self.registry.model_path("face_occluder")
+        compositor.load_models(
+            providers,
+            bisenet_path=bisenet_path if bisenet_path.is_file() else None,
+            xseg_path=xseg_path if xseg_path.is_file() else None,
+        )
+        return compositor
+
+    def _resolve_target_frames(
+        self,
+        project_id: str,
+        target_tids: set[int],
+        win_start: int,
+        win_end: int,
+    ) -> dict[int, FrameRecord]:
+        chunk_paths = sorted(self.ws.stage1_chunks_dir(project_id).glob("chunk_*.jsonl"))
+        if not chunk_paths:
+            raise RuntimeError("Stage 1 tracking data not found; run Stage 1 before Stage 2.")
+
+        edits = self.ws.load_edits(project_id)
+        resolver = TrackResolver(edits)
+        resolved_by_frame: dict[int, FrameRecord] = {}
+        for raw_rec in iter_chunk_records(chunk_paths):
+            if raw_rec.frame_idx < win_start or raw_rec.frame_idx >= win_end:
+                continue
+            rec = resolver.resolve_frame(raw_rec, drop_ignored=True)
+            needed = [f for f in rec.faces if f.track_id in target_tids]
+            if needed:
+                resolved_by_frame[rec.frame_idx] = rec.model_copy(update={"faces": needed})
+        return resolved_by_frame
+
+    def render_sample_merge_previews(
         self,
         project_id: str,
         assignments: list[TrackSwapAssignment] | None = None,
         config: Stage2Config | None = None,
-        job_id: str = "cli",
-        progress_cb: ProgressCallback | None = None,
-    ) -> Path:
+        vfx_config: VFXBlendConfig | None = None,
+        trim_window: TrimWindow | None = None,
+        frame_indices: list[int] | None = None,
+        num_samples: int = 6,
+    ) -> list[dict[str, object]]:
+        """Render N tuned before/after sample frames using `VFXCompositor` for the interactive Merge Tuner."""
         manifest = self.ws.load_project(project_id)
         cfg = config or manifest.stage2_config
+        vfx_cfg = _derive_vfx_config(cfg, vfx_config)
         assigns = assignments if assignments is not None else manifest.swap_assignments
         video_path = self.ws.resolve_project_path(project_id, manifest.video.relative_path)
         if not video_path.is_file():
             raise FileNotFoundError(f"Source video missing: {video_path}")
 
-        chunk_paths = sorted(self.ws.stage1_chunks_dir(project_id).glob("chunk_*.jsonl"))
-        if not chunk_paths:
-            raise RuntimeError("Stage 1 tracking data not found; run Stage 1 before Stage 2.")
+        if trim_window is not None:
+            win_start, win_end = validate_v2_duration_or_trim(manifest.video, trim_window)
+        else:
+            win_start, win_end = 0, max(1, manifest.video.frame_count)
 
         providers = resolve_onnx_providers(self.device)
         per_track_swappers, _ = self._resolve_swapper_and_identities(project_id, cfg, assigns, providers)
-
-        # Optional face enhancer
-        enhancer = FaceEnhancer(backend=cfg.enhancer_backend, blend=cfg.enhancer_blend)
-        if cfg.enhancer_backend != "none":
-            enh_key = "gfpgan_1.4" if cfg.enhancer_backend == "gfpgan" else "codeformer"
-            enh_path = self.registry.ensure_model(enh_key, auto_download=True)
-            enhancer.load(providers=providers, model_path=enh_path)
-
-        # Compositor (occlusion mask + LAB color transfer)
-        compositor = FaceCompositor(
-            use_occlusion_mask=cfg.use_occlusion_mask,
-            color_transfer=cfg.color_transfer,
-            mask_feather_ratio=cfg.mask_feather_ratio,
+        enhancer = self._build_enhancer(cfg, vfx_cfg, providers)
+        compositor = self._build_vfx_compositor(vfx_cfg, providers)
+        resolved_by_frame = self._resolve_target_frames(
+            project_id, set(per_track_swappers.keys()), win_start, win_end
         )
-        if cfg.use_occlusion_mask:
-            occ_path = self.registry.model_path("face_occluder")
-            if occ_path.is_file():
-                compositor.load_occluder(providers, occ_path)
+        if not resolved_by_frame:
+            raise ValueError("No target track frames found inside the selected range for merge preview.")
 
-        # Resolve tracks non-destructively (applying all user merge/split/reassign/ignore edits)
-        edits = self.ws.load_edits(project_id)
-        resolver = TrackResolver(edits)
-        target_tids = set(per_track_swappers.keys())
+        available = sorted(resolved_by_frame.keys())
+        if frame_indices:
+            selected = sorted({idx for idx in frame_indices if idx in resolved_by_frame})
+            if not selected:
+                selected = available[: max(1, num_samples)]
+        else:
+            k = max(1, min(num_samples, len(available)))
+            if k == 1:
+                selected = [available[len(available) // 2]]
+            else:
+                pick_positions = np.linspace(0, len(available) - 1, k)
+                selected = sorted({available[round(p)] for p in pick_positions})
 
-        resolved_by_frame: dict[int, FrameRecord] = {}
-        for raw_rec in iter_chunk_records(chunk_paths):
-            rec = resolver.resolve_frame(raw_rec, drop_ignored=True)
-            needed = [f for f in rec.faces if f.track_id in target_tids]
-            if needed:
-                resolved_by_frame[rec.frame_idx] = rec.model_copy(update={"faces": needed})
+        selected_set = set(selected)
+        out_dir = self.ws.merge_previews_dir(project_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for old_png in out_dir.glob("*.png"):
+            old_png.unlink(missing_ok=True)
 
-        total_frames = max(1, manifest.video.frame_count)
+        results: list[dict[str, object]] = []
+        min_idx, max_idx = selected[0], selected[-1]
+        for df in iter_video_frames(
+            video_path,
+            start_frame=min_idx,
+            end_frame=max_idx + 1,
+            fps_hint=manifest.video.fps,
+        ):
+            fidx = df.frame_idx
+            if fidx not in selected_set:
+                continue
+            rec = resolved_by_frame[fidx]
+            frame_out = df.bgr.copy()
+            for face in rec.faces:
+                entry = per_track_swappers.get(face.track_id)
+                if entry is None:
+                    continue
+                swapper, prepared = entry
+                kps_raw = np.asarray(face.kps, dtype=np.float32).reshape(5, 2)
+                bbox = np.asarray(face.bbox, dtype=np.float32)
+                res = swapper.swap_face(frame_out, bbox, kps_raw, prepared)
+                swapped_crop = enhancer.enhance(res.swapped_crop_bgr)
+                frame_out = compositor.composite(
+                    frame_out,
+                    swapped_crop,
+                    res.target_crop_bgr,
+                    res.affine_matrix,
+                    pred_mask=res.pred_mask,
+                    track_id=face.track_id,
+                    frame_idx=fidx,
+                )
+
+            swapped_name = f"swapped_f{fidx:06d}.png"
+            compare_name = f"compare_f{fidx:06d}.png"
+            cv2.imwrite(str(out_dir / swapped_name), frame_out)
+            compare_img = _render_side_by_side_compare(df.bgr, frame_out)
+            cv2.imwrite(str(out_dir / compare_name), compare_img)
+            results.append(
+                {
+                    "frame_idx": fidx,
+                    "pts_sec": round(df.pts_sec, 3),
+                    "swapped_rel_path": f"stage2/merge_previews/{swapped_name}",
+                    "compare_rel_path": f"stage2/merge_previews/{compare_name}",
+                }
+            )
+
+        return results
+
+    def run(
+        self,
+        project_id: str,
+        assignments: list[TrackSwapAssignment] | None = None,
+        config: Stage2Config | None = None,
+        vfx_config: VFXBlendConfig | None = None,
+        trim_window: TrimWindow | None = None,
+        job_id: str = "cli",
+        progress_cb: ProgressCallback | None = None,
+    ) -> Path:
+        manifest = self.ws.load_project(project_id)
+        cfg = config or manifest.stage2_config
+        vfx_cfg = _derive_vfx_config(cfg, vfx_config)
+        assigns = assignments if assignments is not None else manifest.swap_assignments
+        video_path = self.ws.resolve_project_path(project_id, manifest.video.relative_path)
+        if not video_path.is_file():
+            raise FileNotFoundError(f"Source video missing: {video_path}")
+
+        if trim_window is not None:
+            win_start, win_end = validate_v2_duration_or_trim(manifest.video, trim_window)
+        else:
+            win_start, win_end = 0, max(1, manifest.video.frame_count)
+
+        providers = resolve_onnx_providers(self.device)
+        per_track_swappers, _ = self._resolve_swapper_and_identities(project_id, cfg, assigns, providers)
+        enhancer = self._build_enhancer(cfg, vfx_cfg, providers)
+        compositor = self._build_vfx_compositor(vfx_cfg, providers)
+        resolved_by_frame = self._resolve_target_frames(
+            project_id, set(per_track_swappers.keys()), win_start, win_end
+        )
+
+        total_frames = max(1, win_end - win_start)
         chunk_frames = cfg.chunk_frames
         total_chunks = max(1, math.ceil(total_frames / chunk_frames))
         swap_chunks_dir = self.ws.stage2_chunks_dir(project_id)
@@ -170,11 +411,19 @@ class Stage2Runner:
         ckpt = self.ws.load_checkpoint(ckpt_path)
 
         completed_chunks: set[int] = set()
-        start_frame = 0
-        if ckpt and ckpt.chunk_frames == chunk_frames and ckpt.completed_chunks:
+        start_frame = win_start
+        if (
+            ckpt
+            and ckpt.chunk_frames == chunk_frames
+            and ckpt.completed_chunks
+            and win_start <= ckpt.last_frame_idx < (win_end - 1)
+        ):
             completed_chunks = set(ckpt.completed_chunks)
             start_frame = ckpt.last_frame_idx + 1
         else:
+            # Fresh Stage 2 run: clear any stale video chunks from prior completed runs
+            for old_chunk in swap_chunks_dir.glob("swap_*.mp4"):
+                old_chunk.unlink(missing_ok=True)
             ckpt = ChunkCheckpoint(
                 job_id=job_id,
                 project_id=project_id,
@@ -189,7 +438,7 @@ class Stage2Runner:
 
         smoother = LandmarkSmoother(alpha=cfg.landmark_smoothing)
         prefer_nvenc = cfg.prefer_nvenc and self.device == "cuda"
-        cur_chunk_idx = start_frame // chunk_frames
+        cur_chunk_idx = (start_frame - win_start) // chunk_frames
         writer: ChunkedVideoWriter | None = None
         last_seen_frame = start_frame - 1
         t_start = time.perf_counter()
@@ -216,10 +465,16 @@ class Stage2Runner:
             self.ws.save_checkpoint(ckpt_path, ckpt)
 
         try:
-            writer = open_writer(cur_chunk_idx) if start_frame < total_frames else None
-            for df in iter_video_frames(video_path, start_frame=start_frame, fps_hint=manifest.video.fps):
+            writer = open_writer(cur_chunk_idx) if start_frame < win_end else None
+            for df in iter_video_frames(
+                video_path,
+                start_frame=start_frame,
+                end_frame=win_end,
+                fps_hint=manifest.video.fps,
+            ):
                 fidx = df.frame_idx
-                target_chunk = fidx // chunk_frames
+                rel_idx = fidx - win_start
+                target_chunk = rel_idx // chunk_frames
                 if target_chunk != cur_chunk_idx:
                     flush_chunk(cur_chunk_idx, last_seen_frame)
                     cur_chunk_idx = target_chunk
@@ -245,24 +500,28 @@ class Stage2Runner:
                             swapped_crop,
                             res.target_crop_bgr,
                             res.affine_matrix,
+                            pred_mask=res.pred_mask,
+                            track_id=face.track_id,
+                            frame_idx=fidx,
                         )
 
                 assert writer is not None
                 writer.write_frame(frame_out)
                 last_seen_frame = fidx
 
+                done_frames = rel_idx + 1
                 now = time.perf_counter()
-                if progress_cb and (now - last_report >= 1.5 or (fidx + 1) == total_frames):
+                if progress_cb and (now - last_report >= 1.5 or done_frames == total_frames):
                     elapsed = max(1e-3, now - t_start)
                     fps_now = max(0.0, (fidx + 1 - start_frame) / elapsed)
                     progress_cb(
-                        min(0.95, (fidx + 1) / total_frames),
+                        min(0.95, done_frames / total_frames),
                         cur_chunk_idx + 1,
                         total_chunks,
-                        fidx + 1,
+                        done_frames,
                         total_frames,
                         fps_now,
-                        f"Swapping chunk {cur_chunk_idx + 1}/{total_chunks} ({fidx + 1}/{total_frames} frames)",
+                        f"Swapping chunk {cur_chunk_idx + 1}/{total_chunks} ({done_frames}/{total_frames} frames)",
                     )
                     last_report = now
 
@@ -276,8 +535,19 @@ class Stage2Runner:
             if progress_cb:
                 progress_cb(0.97, total_chunks, total_chunks, total_frames, total_frames, 0.0, "Muxing final swapped MP4 with original audio")
 
+            fps = manifest.video.fps if manifest.video.fps > 0 else 30.0
+            audio_start = (win_start / fps) if trim_window is not None else 0.0
+            audio_end = (win_end / fps) if trim_window is not None else None
+
             out_mp4 = self.ws.stage2_dir(project_id) / "output_swapped.mp4"
-            concat_video_chunks_with_audio(chunk_mp4s, out_mp4, source_audio_video_path=video_path)
+            concat_video_chunks_with_audio(
+                chunk_mp4s,
+                out_mp4,
+                source_audio_video_path=video_path,
+                audio_start_sec=audio_start,
+                audio_end_sec=audio_end,
+            )
+            ckpt_path.unlink(missing_ok=True)
             manifest.swapped_output_rel_path = "stage2/output_swapped.mp4"
             manifest.stage2_status = "completed"
             self.ws.save_project(manifest)

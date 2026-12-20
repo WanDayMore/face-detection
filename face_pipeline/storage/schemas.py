@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from face_pipeline.config import FacesetExportConfig, Stage1Config, Stage2Config
+
+MAX_V2_DURATION_SEC = 300.0  # Hard 5-minute ceiling for V2 neural training & swapping
 
 
 def utc_now_iso() -> str:
@@ -180,6 +183,158 @@ class JobType(str, Enum):
     RENDER_QA = "render_qa"
     STAGE2_SWAP = "stage2_swap"
     EXPORT_FACESET = "export_faceset"
+    EXTRACT_DENSE_FACESET = "extract_dense_faceset"
+    TRAIN_LIAE_MODEL = "train_liae_model"
+    RENDER_MERGE_PREVIEW = "render_merge_preview"
+
+
+class TrimWindow(BaseModel):
+    """Hard-capped <= 5-minute trim window for V2 dense extraction, training, and rendering."""
+
+    start_sec: float = Field(default=0.0, ge=0.0)
+    end_sec: float = Field(gt=0.0)
+
+    @model_validator(mode="after")
+    def _validate_five_min_cap(self) -> TrimWindow:
+        if self.end_sec <= self.start_sec:
+            raise ValueError("Trim window end_sec must be strictly greater than start_sec.")
+        span = self.end_sec - self.start_sec
+        if span > MAX_V2_DURATION_SEC + 1e-3:
+            raise ValueError(
+                f"V2 video window ({span:.1f}s) exceeds hard maximum of {int(MAX_V2_DURATION_SEC)}s (5 minutes)."
+            )
+        return self
+
+
+def validate_v2_duration_or_trim(
+    video: VideoMetadata,
+    trim_window: TrimWindow | None = None,
+) -> tuple[int, int]:
+    """Enforce the hard 5-minute (300s) V2 duration cap and return `(start_frame, end_frame_exclusive)`."""
+    fps = video.fps if video.fps > 0 else 30.0
+    total_frames = max(1, video.frame_count)
+
+    if trim_window is None:
+        if video.duration_sec > MAX_V2_DURATION_SEC + 1e-3:
+            raise ValueError(
+                f"Video duration ({video.duration_sec:.1f}s) exceeds the V2 hard maximum of "
+                f"{int(MAX_V2_DURATION_SEC)}s (5 minutes). Specify a TrimWindow <= 300s."
+            )
+        return 0, total_frames
+
+    clamped_start = max(0.0, min(trim_window.start_sec, max(0.0, video.duration_sec - 0.1)))
+    clamped_end = min(trim_window.end_sec, video.duration_sec) if video.duration_sec > 0 else trim_window.end_sec
+    if clamped_end <= clamped_start:
+        raise ValueError(
+            f"TrimWindow [{trim_window.start_sec:.1f}s, {trim_window.end_sec:.1f}s] is outside video duration ({video.duration_sec:.1f}s)."
+        )
+    if (clamped_end - clamped_start) > MAX_V2_DURATION_SEC + 1e-3:
+        raise ValueError(
+            f"TrimWindow span ({clamped_end - clamped_start:.1f}s) exceeds {int(MAX_V2_DURATION_SEC)}s (5 minutes)."
+        )
+
+    start_f = max(0, min(total_frames - 1, round(clamped_start * fps)))
+    end_f = max(start_f + 1, min(total_frames, math.ceil(clamped_end * fps)))
+    return start_f, end_f
+
+
+class VFXBlendConfig(BaseModel):
+    """Cinema VFX compositing parameters for Spatial Relighting, Color Transfer & Multi-Band Blending."""
+
+    blend_mode: Literal["laplacian", "poisson", "feathered"] = Field(default="laplacian")
+    color_transfer_mode: Literal["lct", "sot", "lab", "none"] = Field(default="lct")
+    directional_relight_strength: float = Field(default=0.65, ge=0.0, le=1.0)
+    mask_erode_px: int = Field(default=0, ge=-24, le=24)
+    mask_blur_px: int = Field(default=11, ge=1, le=51)
+    use_bisenet_parsing: bool = Field(default=True)
+    use_xseg_occluder: bool = Field(default=True)
+    grain_match_strength: float = Field(default=0.35, ge=0.0, le=1.0)
+    temporal_mask_smoothing: float = Field(default=0.35, ge=0.0, le=0.9)
+    codeformer_strength: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+TrainingPresetName = Literal["quick_192", "standard_256", "cinema_384"]
+
+
+class TrainingConfig(BaseModel):
+    """Native PyTorch LIAE-UD 3-stage progressive training & retraining configuration."""
+
+    preset: TrainingPresetName = Field(default="standard_256")
+    resolution: Literal[192, 256, 384] = Field(default=256)
+    ae_dims: int = Field(default=384, ge=128, le=1024)
+    e_dims: int = Field(default=80, ge=32, le=256)
+    d_dims: int = Field(default=80, ge=32, le=256)
+    total_steps: int = Field(default=50_000, ge=1, le=500_000)
+    batch_size: int = Field(default=12, ge=2, le=64)
+    lr: float = Field(default=5e-5, gt=0.0, le=1e-2)
+    stage_a_frac: float = Field(default=0.40, ge=0.0, le=1.0)
+    stage_b_frac: float = Field(default=0.40, ge=0.0, le=1.0)
+    stage_c_frac: float = Field(default=0.20, ge=0.0, le=1.0)
+    preview_interval: int = Field(default=1000, ge=1)
+    checkpoint_interval: int = Field(default=1000, ge=1)
+    eye_mouth_weight: float = Field(default=3.0, ge=1.0, le=10.0)
+    use_vgg_loss: bool = Field(default=True)
+    use_gan_loss: bool = Field(default=True)
+    use_arcface_loss: bool = Field(default=False)
+    extend_steps: int = Field(default=0, ge=0, le=200_000)
+    force_stage: Literal["auto", "A", "B", "C"] = Field(default="auto")
+
+
+class SourceSampleReport(BaseModel):
+    filename: str
+    relative_path: str
+    source_kind: Literal["photo", "video_frame"] = "photo"
+    detected: bool = False
+    accepted: bool = False
+    det_score: float = 0.0
+    sharpness: float = 0.0
+    yaw_deg: float = 0.0
+    pitch_deg: float = 0.0
+    roll_deg: float = 0.0
+    mean_luma: float = 0.0
+    mouth_open: float = 0.0
+    smile_score: float = 0.0
+    eye_blink: float = 0.0
+    cluster_id: int = 0
+    reason: str = ""
+
+
+class SourceDiversityReport(BaseModel):
+    dataset_id: str
+    name: str
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+    photo_count: int = 0
+    video_frames_extracted: int = 0
+    accepted_count: int = 0
+    yaw_coverage: float = Field(default=0.0, ge=0.0, le=1.0)
+    pitch_coverage: float = Field(default=0.0, ge=0.0, le=1.0)
+    expression_coverage: float = Field(default=0.0, ge=0.0, le=1.0)
+    lighting_coverage: float = Field(default=0.0, ge=0.0, le=1.0)
+    overall_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    readiness: Literal["ready", "fair", "insufficient"] = "insufficient"
+    missing_tips: list[str] = Field(default_factory=list)
+    samples: list[SourceSampleReport] = Field(default_factory=list)
+
+
+class TrainingRunMeta(BaseModel):
+    run_id: str
+    project_id: str
+    track_id: int
+    source_dataset_id: str
+    status: Literal["queued", "running", "completed", "failed", "paused"] = "queued"
+    current_step: int = 0
+    target_steps: int = 50_000
+    current_stage: Literal["A", "B", "C"] = "A"
+    config: TrainingConfig = Field(default_factory=TrainingConfig)
+    trim_window: TrimWindow | None = None
+    latest_loss: float | None = None
+    latest_preview_rel_path: str | None = None
+    preview_rel_paths: list[str] = Field(default_factory=list)
+    checkpoint_rel_path: str | None = None
+    inference_rel_path: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
 
 
 class JobTarget(str, Enum):
@@ -220,6 +375,12 @@ class JobSpec(BaseModel):
     stage2_config: Stage2Config | None = None
     faceset_config: FacesetExportConfig | None = None
     swap_assignments: list[TrackSwapAssignment] = Field(default_factory=list)
+    training_config: TrainingConfig | None = None
+    training_run_id: str | None = None
+    source_dataset_id: str | None = None
+    track_id: int | None = None
+    trim_window: TrimWindow | None = None
+    vfx_config: VFXBlendConfig | None = None
 
 
 class WorkerHeartbeat(BaseModel):

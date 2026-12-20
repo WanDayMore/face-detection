@@ -76,6 +76,32 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         license_note="Open-source / community weights",
         optional=True,
     ),
+    "face_landmarker": ModelSpec(
+        key="face_landmarker",
+        filename="face_landmarker.task",
+        stage="stage2b",
+        description="MediaPipe 478-point 3D FaceMesh + 52 ARKit expression blendshapes",
+        urls=(
+            "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task",
+            "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+        ),
+        size_mb_approx=4,
+        license_note="Apache 2.0 (Google MediaPipe)",
+        optional=True,
+    ),
+    "bisenet_resnet_34": ModelSpec(
+        key="bisenet_resnet_34",
+        filename="bisenet_resnet_34.onnx",
+        stage="stage2b",
+        description="BiSeNet 19-class semantic face parser (hair, glasses, skin, eyes, brows, lips)",
+        urls=(
+            "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/bisenet_resnet_34.onnx",
+            "https://huggingface.co/facefusion/models-3.0.0/resolve/main/bisenet_resnet_34.onnx",
+        ),
+        size_mb_approx=51,
+        license_note="MIT (face-parsing.PyTorch)",
+        optional=True,
+    ),
 }
 
 

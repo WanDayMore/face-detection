@@ -21,6 +21,7 @@ import type {
   TracksIndex,
   TrackSwapAssignment,
 } from "../types";
+import { reconcileAssignments, validateSwapAssignments } from "../utils/swapValidation";
 
 interface SwapConfiguratorPanelProps {
   project: ProjectManifest;
@@ -63,45 +64,47 @@ export function SwapConfiguratorPanel({
   const [facesetSize, setFacesetSize] = useState<256 | 512>(256);
   const [submitting, setSubmitting] = useState(false);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [actionIsError, setActionIsError] = useState(false);
 
   const activeTracks = (index?.tracks ?? []).filter((t) => !t.ignored);
 
-  // Hydrate initial per-track swap assignments from project manifest
+  // Reset local map only when switching to a different project
   useEffect(() => {
-    const next: Record<number, TrackSwapAssignment> = {};
-    for (const a of project.swap_assignments) {
-      next[a.track_id] = a;
-    }
-    for (const t of activeTracks) {
-      if (!next[t.track_id]) {
-        next[t.track_id] = {
-          track_id: t.track_id,
-          enabled: false,
-          mode: "reference_set",
-          ref_set_id: referenceSets[0]?.ref_set_id ?? null,
-          trained_backend: swapperBackends[0]?.name ?? "inswapper_128",
-          trained_model_path: null,
-        };
-      }
-    }
-    setAssignments(next);
-  }, [project.project_id, project.swap_assignments, index?.tracks.length, referenceSets.length]);
+    setAssignments({});
+    setStage2Cfg(project.stage2_config);
+  }, [project.project_id]);
+
+  // Reconcile assignments non-destructively: preserve user toggles & backfill newly uploaded reference sets
+  useEffect(() => {
+    setAssignments((prev) =>
+      reconcileAssignments(
+        prev,
+        project.swap_assignments,
+        activeTracks,
+        referenceSets,
+        swapperBackends,
+      ),
+    );
+  }, [project.project_id, project.swap_assignments, index?.tracks, referenceSets, swapperBackends]);
 
   const updateAssign = (trackId: number, patch: Partial<TrackSwapAssignment>) => {
-    setAssignments((prev) => ({
-      ...prev,
-      [trackId]: {
-        ...(prev[trackId] ?? {
-          track_id: trackId,
-          enabled: true,
-          mode: "reference_set",
-          ref_set_id: referenceSets[0]?.ref_set_id ?? null,
-          trained_backend: "inswapper_128",
-          trained_model_path: null,
-        }),
-        ...patch,
-      },
-    }));
+    setActionMsg(null);
+    setActionIsError(false);
+    setAssignments((prev) => {
+      const current = prev[trackId] ?? {
+        track_id: trackId,
+        enabled: true,
+        mode: "reference_set" as const,
+        ref_set_id: referenceSets[0]?.ref_set_id ?? null,
+        trained_backend: swapperBackends[0]?.name ?? "inswapper_128",
+        trained_model_path: null,
+      };
+      const merged: TrackSwapAssignment = { ...current, ...patch };
+      if (merged.enabled && merged.mode === "reference_set" && !merged.ref_set_id && referenceSets[0]) {
+        merged.ref_set_id = referenceSets[0].ref_set_id;
+      }
+      return { ...prev, [trackId]: merged };
+    });
   };
 
   const handleUploadRef = async (e: React.FormEvent) => {
@@ -124,17 +127,21 @@ export function SwapConfiguratorPanel({
   };
 
   const handleQueueSwap = async (target: JobTarget) => {
-    const enabled = Object.values(assignments).filter((a) => a.enabled);
-    if (enabled.length === 0) {
-      setActionMsg("Enable at least one tracked face above before starting Stage 2.");
+    const check = validateSwapAssignments(assignments, activeTracks, referenceSets);
+    if (!check.ok) {
+      setActionIsError(true);
+      setActionMsg(check.error);
       return;
     }
     setSubmitting(true);
+    setActionIsError(false);
     setActionMsg(null);
     try {
-      await onQueueStage2Swap(target, enabled, stage2Cfg);
+      await onQueueStage2Swap(target, check.enabled, stage2Cfg);
+      setActionIsError(false);
       setActionMsg(`Queued Stage 2 swap job on ${target === "colab" ? "Colab Pro GPU" : "Local CPU"}.`);
     } catch (err: unknown) {
+      setActionIsError(true);
       setActionMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
@@ -282,12 +289,14 @@ export function SwapConfiguratorPanel({
                     <select
                       value={a.ref_set_id ?? ""}
                       onChange={(e) => updateAssign(t.track_id, { ref_set_id: e.target.value || null })}
-                      className="w-full px-2 py-1 rounded bg-studio-bg border border-studio-border text-slate-200"
+                      className={`w-full px-2 py-1 rounded bg-studio-bg border text-slate-200 ${
+                        !a.ref_set_id ? "border-rose-500/70" : "border-studio-border"
+                      }`}
                     >
                       <option value="">-- Select Reference Photo Set --</option>
                       {referenceSets.map((rs) => (
                         <option key={rs.ref_set_id} value={rs.ref_set_id}>
-                          {rs.name} ({rs.accepted_count} photos)
+                          {rs.name} ({rs.accepted_count}/{rs.photo_count} photos)
                         </option>
                       ))}
                     </select>
@@ -456,7 +465,13 @@ export function SwapConfiguratorPanel({
         </div>
 
         {actionMsg && (
-          <p className="text-[11px] text-sky-300 bg-sky-500/10 border border-sky-500/30 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5">
+          <p
+            className={`text-[11px] rounded-lg px-2.5 py-1.5 flex items-center gap-1.5 border ${
+              actionIsError
+                ? "text-rose-300 bg-rose-500/10 border-rose-500/40"
+                : "text-sky-300 bg-sky-500/10 border-sky-500/30"
+            }`}
+          >
             <Cloud className="w-3.5 h-3.5 shrink-0" />
             {actionMsg}
           </p>

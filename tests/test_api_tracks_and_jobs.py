@@ -124,7 +124,48 @@ def test_end_to_end_api_media_tracks_edits_and_jobs(synthetic_video: Path, tmp_p
     assert r_undo.json()["removed"]["op"] == "merge"
     assert len(r_undo.json()["index"]["tracks"]) == 2
 
-    # 6. Queue a Colab Stage 2 job (stays pending for Colab worker) and test SSE + cancel
+    # 6. Invalid Stage 2 job (missing or nonexistent ref_set_id) is rejected upfront with HTTP 400
+    r_bad_missing = client.post(
+        "/api/jobs",
+        json={
+            "project_id": pid,
+            "job_type": "stage2_swap",
+            "target": "colab",
+            "swap_assignments": [
+                {"track_id": 1, "enabled": True, "mode": "reference_set", "ref_set_id": None}
+            ],
+        },
+    )
+    assert r_bad_missing.status_code == 400
+    assert "Reference Photo Set" in r_bad_missing.json()["detail"]
+
+    r_bad_nonexistent = client.post(
+        "/api/jobs",
+        json={
+            "project_id": pid,
+            "job_type": "stage2_swap",
+            "target": "colab",
+            "swap_assignments": [
+                {"track_id": 1, "enabled": True, "mode": "reference_set", "ref_set_id": "ref_missing"}
+            ],
+        },
+    )
+    assert r_bad_nonexistent.status_code == 400
+
+    # Seed valid reference set, then queue Colab Stage 2 job and test SSE + cancel
+    from face_pipeline.storage import ReferenceSetMeta
+
+    app.state.pipeline.ws.ref_set_dir(pid, "ref_demo").mkdir(parents=True, exist_ok=True)
+    app.state.pipeline.ws.save_reference_set(
+        pid,
+        ReferenceSetMeta(
+            ref_set_id="ref_demo",
+            name="DemoRef",
+            photo_count=1,
+            accepted_count=1,
+            centroid_embedding=[0.04] * 512,
+        ),
+    )
     r_job2 = client.post(
         "/api/jobs",
         json={

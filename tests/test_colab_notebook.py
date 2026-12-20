@@ -1,4 +1,4 @@
-"""Phase 4.3 tests: Colab Pro notebook schema, AST compilation, CLI flag alignment, and FastAPI heartbeat integration."""
+"""Phase 4.3 & 10.3 tests: Colab Pro notebook schema, V2 PyTorch/MediaPipe/BiSeNet checks & heartbeat."""
 
 from __future__ import annotations
 
@@ -37,13 +37,19 @@ def test_colab_notebook_nbformat_ast_and_cli_flags():
     assert "face_pipeline[colab]" in combined or "[colab]" in combined
     assert "float4_e2m1fn" in combined
     assert "onnxruntime-gpu" in combined
+    # Phase 10.3 V2 capability assertions: CUDA PyTorch, MediaPipe, BiSeNet & FaceLandmarker pre-warm
+    assert "torch.cuda.is_available()" in combined
+    assert "mediapipe" in combined
+    assert "face_landmarker" in combined
+    assert "bisenet_resnet_34" in combined
     for flag in ("--workspace", "--target", "--device", "--worker-id", "--poll-interval"):
         assert flag in combined
 
-    # Ensure pyproject.toml allows NumPy 2.x alongside ml_dtypes>=0.5.4 (float4_e2m1fn)
+    # Ensure pyproject.toml allows NumPy 2.x alongside ml_dtypes>=0.5.4 (float4_e2m1fn) and mediapipe
     pyproject_text = (NOTEBOOK_PATH.parent.parent / "pyproject.toml").read_text(encoding="utf-8")
     assert "numpy>=1.26,<3.0" in pyproject_text
     assert "ml_dtypes>=0.5.4" in pyproject_text
+    assert "mediapipe" in pyproject_text
 
     # Confirm CLI `worker --help` actually accepts every flag referenced by the notebook
     runner = CliRunner()
@@ -78,9 +84,13 @@ def test_colab_worker_command_smoke_and_fastapi_online_integration(tmp_path: Pat
     assert res.exit_code == 0
     assert "No matching pending jobs" in res.stdout
 
-    # FastAPI /api/workspace/workers recognizes the heartbeat written by the notebook command as online!
+    # FastAPI /api/workspace/workers & /api/workspace recognize the Colab heartbeat as online
     app = create_app(workspace_root=ws_dir)
     client = TestClient(app)
+    r_ws = client.get("/api/workspace")
+    assert r_ws.status_code == 200
+    assert r_ws.json()["colab_online"] is True
+
     r_workers = client.get("/api/workspace/workers")
     assert r_workers.status_code == 200
     payload = r_workers.json()

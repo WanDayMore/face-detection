@@ -42,11 +42,27 @@ class JobQueue:
         return self._dir_for_status(status) / f"{job_id}.json"
 
     def find_job_path(self, job_id: str) -> tuple[Path, JobStatus] | None:
-        for st in (JobStatus.RUNNING, JobStatus.PENDING, JobStatus.COMPLETED, JobStatus.FAILED):
+        # Terminal states take precedence if a Windows/Drive unlink lags briefly
+        for st in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.RUNNING, JobStatus.PENDING):
             path = self._job_path(job_id, st)
             if path.is_file():
                 return path, st
         return None
+
+    @staticmethod
+    def _safe_unlink(path: Path) -> None:
+        if not path.exists():
+            return
+        for attempt in range(6):
+            try:
+                path.unlink()
+                return
+            except FileNotFoundError:
+                return
+            except PermissionError:
+                time.sleep(0.025 * (attempt + 1))
+            except OSError:
+                return
 
     def enqueue(self, job: JobSpec) -> JobSpec:
         job.status = JobStatus.PENDING
@@ -173,11 +189,7 @@ class JobQueue:
         job.completed_at = utc_now_iso()
         job.updated_at = job.completed_at
         atomic_write_json(dst, job)
-        if src.exists():
-            try:
-                src.unlink()
-            except OSError:
-                pass
+        self._safe_unlink(src)
         return job
 
     def fail_job(self, job: JobSpec, error: str) -> JobSpec:
@@ -189,11 +201,7 @@ class JobQueue:
         job.completed_at = utc_now_iso()
         job.updated_at = job.completed_at
         atomic_write_json(dst, job)
-        if src.exists():
-            try:
-                src.unlink()
-            except OSError:
-                pass
+        self._safe_unlink(src)
         return job
 
     def cancel_job(self, job_id: str) -> JobSpec | None:

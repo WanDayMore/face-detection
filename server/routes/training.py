@@ -1,0 +1,460 @@
+"""FastAPI V2 routes: Source Diversity Intake, 5-Min Cap Training Runs, Extend/Retrain & Sample Merge Previews."""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+import uuid
+from pathlib import Path
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from pydantic import BaseModel, Field
+
+from face_pipeline.config import Stage2Config
+from face_pipeline.dense.dataset_builder import (
+    VIDEO_EXTENSIONS,
+    analyze_source_dataset,
+    validate_v2_duration_or_trim,
+)
+from face_pipeline.dense.landmarker import DenseFaceLandmarker
+from face_pipeline.stage2.pipeline import Stage2Runner
+from face_pipeline.stage2.reference_fusion import IMAGE_EXTENSIONS
+from face_pipeline.storage.schemas import (
+    JobTarget,
+    JobType,
+    ProjectManifest,
+    SourceDiversityReport,
+    TrackSwapAssignment,
+    TrainingPresetName,
+    TrainingRunMeta,
+    TrimWindow,
+    VFXBlendConfig,
+)
+from face_pipeline.training.presets import build_training_config
+from server.state import AppState, get_state
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/projects/{project_id}", tags=["v2-training"])
+
+
+class CreateTrainingRunRequest(BaseModel):
+    track_id: int = Field(ge=1)
+    source_dataset_id: str = Field(min_length=1)
+    preset: TrainingPresetName = Field(default="standard_256")
+    total_steps: int | None = Field(default=None, ge=1, le=500_000)
+    batch_size: int | None = Field(default=None, ge=2, le=64)
+    lr: float | None = Field(default=None, gt=0.0, le=1e-2)
+    preview_interval: int | None = Field(default=None, ge=1)
+    checkpoint_interval: int | None = Field(default=None, ge=1)
+    use_vgg_loss: bool | None = None
+    use_gan_loss: bool | None = None
+    trim_window: TrimWindow | None = None
+    target: JobTarget = JobTarget.COLAB
+    auto_run_local: bool = True
+
+
+class ExtendTrainingRunRequest(BaseModel):
+    extend_steps: int = Field(ge=1, le=200_000)
+    force_stage: Literal["auto", "A", "B", "C"] = "auto"
+    lr: float | None = Field(default=None, gt=0.0, le=1e-2)
+    preview_interval: int | None = Field(default=None, ge=1)
+    checkpoint_interval: int | None = Field(default=None, ge=1)
+    use_vgg_loss: bool | None = None
+    use_gan_loss: bool | None = None
+    target: JobTarget = JobTarget.COLAB
+    auto_run_local: bool = True
+
+
+class RenderMergePreviewRequest(BaseModel):
+    assignments: list[TrackSwapAssignment] = Field(default_factory=list)
+    stage2_config: Stage2Config | None = None
+    vfx_config: VFXBlendConfig = Field(default_factory=VFXBlendConfig)
+    trim_window: TrimWindow | None = None
+    frame_indices: list[int] | None = None
+    num_samples: int = Field(default=6, ge=1, le=16)
+    target: JobTarget = JobTarget.LOCAL
+    sync: bool = Field(
+        default=True,
+        description="When target='local' and sync=True, render sample previews immediately and return file paths.",
+    )
+    auto_run_local: bool = True
+
+
+def _load_project_or_404(state: AppState, project_id: str) -> ProjectManifest:
+    try:
+        return state.ws.load_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Project not found: {project_id}") from exc
+
+
+def _sanitize_name(name: str, fallback: str) -> str:
+    clean = Path(name).name.strip()
+    if not clean or clean in {".", ".."}:
+        return fallback
+    return clean.replace(" ", "_")
+
+
+def _read_metrics_jsonl(run_dir: Path) -> list[dict]:
+    mpath = run_dir / "metrics.jsonl"
+    if not mpath.is_file():
+        return []
+    out: list[dict] = []
+    for line in mpath.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+# --- Source Datasets & Diversity Audit ---
+
+
+@router.get("/source-datasets")
+def list_source_datasets(
+    project_id: str,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    _load_project_or_404(state, project_id)
+    datasets = state.ws.list_source_datasets(project_id)
+    return {"datasets": [d.model_dump() for d in datasets]}
+
+
+@router.get("/source-datasets/{dataset_id}")
+def get_source_dataset(
+    project_id: str,
+    dataset_id: str,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    _load_project_or_404(state, project_id)
+    try:
+        report = state.ws.load_source_dataset(project_id, dataset_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Source dataset not found: {dataset_id}") from exc
+    return report.model_dump()
+
+
+@router.post("/source-datasets", status_code=201)
+def create_source_dataset(
+    project_id: str,
+    files: Annotated[list[UploadFile], File(...)],
+    state: Annotated[AppState, Depends(get_state)],
+    name: Annotated[str, Form()] = "Source Identity",
+    analyze: Annotated[bool, Form()] = True,
+) -> dict:
+    """Upload 20–50+ source photos (and optional short source video clip) and run Diversity Audit."""
+    _load_project_or_404(state, project_id)
+    if not files:
+        raise HTTPException(status_code=400, detail="Upload at least one source photo or video clip.")
+
+    dataset_id = f"src_{uuid.uuid4().hex[:8]}"
+    ds_dir = state.ws.source_dataset_dir(project_id, dataset_id)
+    ds_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_photos = 0
+    saved_videos = 0
+    allowed = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+    for idx, up in enumerate(files):
+        raw_name = _sanitize_name(up.filename or f"sample_{idx:03d}.jpg", f"sample_{idx:03d}.jpg")
+        ext = Path(raw_name).suffix.lower()
+        if ext not in allowed:
+            continue
+        dest = ds_dir / f"{idx:03d}_{raw_name}"
+        with open(dest, "wb") as out_fh:
+            shutil.copyfileobj(up.file, out_fh)
+        if ext in VIDEO_EXTENSIONS:
+            saved_videos += 1
+        else:
+            saved_photos += 1
+
+    if saved_photos == 0 and saved_videos == 0:
+        shutil.rmtree(ds_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=400,
+            detail="No supported image (.jpg/.png/.webp) or video (.mp4/.mov/.mkv) files were uploaded.",
+        )
+
+    clean_name = name.strip() or dataset_id
+    report: SourceDiversityReport | None = None
+    if analyze:
+        try:
+            det = state.get_detector()
+            lm: DenseFaceLandmarker | None = None
+            if state.registry.model_path("face_landmarker").is_file():
+                lm = DenseFaceLandmarker(state.registry, auto_download=False)
+            report = analyze_source_dataset(
+                ds_dir,
+                dataset_id,
+                clean_name,
+                det,
+                landmarker=lm,
+                project_root=state.ws.project_dir(project_id),
+            )
+        except Exception as exc:  # noqa: BLE001 — Graceful fallback when local ONNX weights are absent
+            logger.warning("Local diversity audit skipped (%s); saving unanalyzed source dataset.", exc)
+
+    if report is None:
+        report = SourceDiversityReport(
+            dataset_id=dataset_id,
+            name=clean_name,
+            photo_count=saved_photos,
+            accepted_count=0,
+            readiness="insufficient",
+            missing_tips=[
+                "Source media uploaded; run Dense Extraction or Training on Colab Pro to complete full 478-pt audit."
+            ],
+        )
+
+    state.ws.save_source_dataset(project_id, report)
+    return report.model_dump()
+
+
+# --- Neural Training Runs & Extend / Retrain Batches ---
+
+
+@router.get("/training/runs")
+def list_training_runs(
+    project_id: str,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    _load_project_or_404(state, project_id)
+    runs = state.ws.list_training_runs(project_id)
+    return {"runs": [r.model_dump() for r in runs]}
+
+
+@router.get("/training/runs/{run_id}")
+def get_training_run(
+    project_id: str,
+    run_id: str,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    _load_project_or_404(state, project_id)
+    try:
+        meta = state.ws.load_training_run(project_id, run_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Training run not found: {run_id}") from exc
+    metrics = _read_metrics_jsonl(state.ws.training_run_dir(project_id, run_id))
+    return {**meta.model_dump(), "metrics": metrics}
+
+
+@router.post("/training/runs", status_code=201)
+def create_training_run(
+    project_id: str,
+    body: CreateTrainingRunRequest,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    """Enforce the <= 5-minute V2 duration cap and enqueue a LIAE-UD training run."""
+    proj = _load_project_or_404(state, project_id)
+
+    # Hard <= 5-minute (300s) enforcement
+    try:
+        validate_v2_duration_or_trim(proj.video, body.trim_window)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Verify source dataset exists
+    try:
+        state.ws.load_source_dataset(project_id, body.source_dataset_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Source dataset not found: {body.source_dataset_id}",
+        ) from exc
+
+    overrides: dict[str, object] = {}
+    for field_name in (
+        "total_steps",
+        "batch_size",
+        "lr",
+        "preview_interval",
+        "checkpoint_interval",
+        "use_vgg_loss",
+        "use_gan_loss",
+    ):
+        val = getattr(body, field_name)
+        if val is not None:
+            overrides[field_name] = val
+
+    cfg = build_training_config(body.preset, **overrides)
+    run_id = f"run_{uuid.uuid4().hex[:8]}"
+    meta = TrainingRunMeta(
+        run_id=run_id,
+        project_id=project_id,
+        track_id=body.track_id,
+        source_dataset_id=body.source_dataset_id,
+        status="queued",
+        current_step=0,
+        target_steps=cfg.total_steps,
+        current_stage="A",
+        config=cfg,
+        trim_window=body.trim_window,
+    )
+    state.ws.save_training_run(meta)
+
+    job = state.queue.create_and_enqueue(
+        project_id=project_id,
+        job_type=JobType.TRAIN_LIAE_MODEL,
+        target=body.target,
+        training_config=cfg,
+        training_run_id=run_id,
+        source_dataset_id=body.source_dataset_id,
+        track_id=body.track_id,
+        trim_window=body.trim_window,
+    )
+    if body.target == JobTarget.LOCAL and body.auto_run_local:
+        state.drain_local_jobs_background()
+
+    return {"run": meta.model_dump(), "job": job.model_dump()}
+
+
+@router.post("/training/runs/{run_id}/extend", status_code=201)
+def extend_training_run(
+    project_id: str,
+    run_id: str,
+    body: ExtendTrainingRunRequest,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    """Queue an Extend / Retrain batch resuming weights, EMA & optimizers from an existing checkpoint."""
+    _load_project_or_404(state, project_id)
+    try:
+        meta = state.ws.load_training_run(project_id, run_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Training run not found: {run_id}") from exc
+
+    ckpt_disk = state.ws.training_run_dir(project_id, run_id) / "checkpoint.pt"
+    if not meta.checkpoint_rel_path and not ckpt_disk.is_file():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Training run '{run_id}' has no checkpoint yet; wait for initial training to save a checkpoint.",
+        )
+
+    cfg_updates: dict[str, object] = {
+        "extend_steps": body.extend_steps,
+        "force_stage": body.force_stage,
+    }
+    for field_name in ("lr", "preview_interval", "checkpoint_interval", "use_vgg_loss", "use_gan_loss"):
+        val = getattr(body, field_name)
+        if val is not None:
+            cfg_updates[field_name] = val
+
+    new_cfg = meta.config.model_copy(update=cfg_updates)
+    meta.config = new_cfg
+    meta.status = "queued"
+    meta.target_steps = meta.current_step + body.extend_steps
+    state.ws.save_training_run(meta)
+
+    job = state.queue.create_and_enqueue(
+        project_id=project_id,
+        job_type=JobType.TRAIN_LIAE_MODEL,
+        target=body.target,
+        training_config=new_cfg,
+        training_run_id=run_id,
+        source_dataset_id=meta.source_dataset_id,
+        track_id=meta.track_id,
+        trim_window=meta.trim_window,
+    )
+    if body.target == JobTarget.LOCAL and body.auto_run_local:
+        state.drain_local_jobs_background()
+
+    return {"run": meta.model_dump(), "job": job.model_dump()}
+
+
+# --- Sample-Frame VFX Merge Previews ---
+
+
+@router.get("/merge-preview")
+def list_merge_previews(
+    project_id: str,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    _load_project_or_404(state, project_id)
+    out_dir = state.ws.merge_previews_dir(project_id)
+    previews: list[dict[str, object]] = []
+    if out_dir.is_dir():
+        for cmp_path in sorted(out_dir.glob("compare_f*.png")):
+            stem = cmp_path.stem  # compare_f000010
+            try:
+                fidx = int(stem.split("_f", 1)[1])
+            except (IndexError, ValueError):
+                fidx = 0
+            sw_name = f"swapped_f{fidx:06d}.png"
+            previews.append(
+                {
+                    "frame_idx": fidx,
+                    "compare_rel_path": f"stage2/merge_previews/{cmp_path.name}",
+                    "swapped_rel_path": f"stage2/merge_previews/{sw_name}"
+                    if (out_dir / sw_name).is_file()
+                    else None,
+                }
+            )
+    return {"previews": previews}
+
+
+@router.post("/merge-preview")
+def render_merge_preview(
+    project_id: str,
+    body: RenderMergePreviewRequest,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    """Render N tuned before/after sample frames using `VFXCompositor` (sync local or queued Colab)."""
+    proj = _load_project_or_404(state, project_id)
+    if body.trim_window is not None:
+        try:
+            validate_v2_duration_or_trim(proj.video, body.trim_window)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    assigns = body.assignments or proj.swap_assignments
+    enabled = [a for a in assigns if a.enabled]
+    if not enabled:
+        raise HTTPException(
+            status_code=400,
+            detail="Enable at least one TrackSwapAssignment before generating merge previews.",
+        )
+
+    if body.target == JobTarget.LOCAL and body.sync:
+        runner = Stage2Runner(
+            state.ws,
+            device="cpu",
+            custom_swapper=state.get_custom_swapper(),
+        )
+        try:
+            previews = runner.render_sample_merge_previews(
+                project_id=project_id,
+                assignments=assigns,
+                config=body.stage2_config or proj.stage2_config,
+                vfx_config=body.vfx_config,
+                trim_window=body.trim_window,
+                frame_indices=body.frame_indices,
+                num_samples=body.num_samples,
+            )
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "mode": "sync",
+            "previews": previews,
+            "vfx_config": body.vfx_config.model_dump(),
+        }
+
+    job = state.queue.create_and_enqueue(
+        project_id=project_id,
+        job_type=JobType.RENDER_MERGE_PREVIEW,
+        target=body.target,
+        stage2_config=body.stage2_config or proj.stage2_config,
+        swap_assignments=assigns,
+        vfx_config=body.vfx_config,
+        trim_window=body.trim_window,
+    )
+    if body.target == JobTarget.LOCAL and body.auto_run_local:
+        state.drain_local_jobs_background()
+
+    return {
+        "mode": "queued",
+        "job": job.model_dump(),
+        "vfx_config": body.vfx_config.model_dump(),
+    }

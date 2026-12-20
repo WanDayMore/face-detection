@@ -198,3 +198,153 @@
 ### Subphase 6.3 — Documentation & Walkthrough
 - [x] Write concise root `README.md` with Local Quickstart and Google Colab Pro + Drive setup steps
 - [x] Write final `walkthrough.md` artifact summarizing architecture, test results, and verification evidence
+
+---
+
+# V2 Milestones: Cinema-Grade Per-Subject Neural Face Swapping & VFX Relighting Engine
+
+> **V2 Objective**: Upgrade from zero-shot `inswapper_128` to a native PyTorch per-subject **LIAE-UD** autoencoder (`192` / `256` / `384 px`) trained in 3 progressive stages on Colab Pro GPUs for videos **≤ 5 minutes** using **30–50 source photos** (plus optional short source clip), **478-point 3D FaceMesh + 52 expression blendshapes**, **BiSeNet 19-class semantic parsing**, and a **Multi-Band Laplacian / Poisson + Spatial Directional Relighting VFX Compositor**.
+
+---
+
+## Phase 7: Dense 478-Point 3D Geometry, BiSeNet 19-Class Parser & Source Diversity Engine (`face_pipeline/dense/`)
+
+### Subphase 7.1 — V2 Dependencies, Model Cache Assets & V2 Schemas (`pyproject.toml`, `registry.py`, `schemas.py`)
+- [x] Update `pyproject.toml` with `mediapipe>=0.10.14` (core) and `[train]`/`[colab]` PyTorch (`torch`, `torchvision`) extras, and install local dependencies in `.venv`
+- [x] Register `face_landmarker` (`face_landmarker.task`) and `bisenet_resnet_34` (`bisenet_resnet_34.onnx`) in `face_pipeline/models/registry.py`
+- [x] Add V2 Pydantic schemas in `face_pipeline/storage/schemas.py` (`TrimWindow`, `SourceDiversityReport`, `TrainingConfig`, `TrainingRunMeta`, `VFXBlendConfig`, and new `JobType`s: `EXTRACT_DENSE_FACESET`, `TRAIN_LIAE_MODEL`, `RENDER_MERGE_PREVIEW`)
+- [x] **Unit Tests** (`tests/test_v2_schemas_and_registry.py`): Trim window ≤ 300s validation, V2 config bounds, new model registry status & keys
+- [x] **Smoke Test**: Verify `mediapipe`, `ModelRegistry.status()` (7 models total), and V2 schema serialization in `.venv`
+- [x] **Integration Test**: Round-trip persist & reload `TrainingRunMeta` and `SourceDiversityReport` via atomic `WorkspaceManager`
+
+### Subphase 7.2 — 478-pt 3D FaceLandmarker, Rigid Skull Alignment & Eye/Mouth Priority Mask (`face_pipeline/dense/landmarker.py`)
+- [x] Implement `DenseFaceLandmarker` (MediaPipe FaceLandmarker wrapper extracting 478 3D points, 52 ARKit expression blendshapes, and 3D yaw/pitch/roll Euler angles)
+- [x] Implement `align_face_rigid_skull()` (aligns strictly on rigid eye-socket / nasal-bridge / skull anchors to prevent jaw wobble during speech)
+- [x] Implement `build_eye_mouth_priority_mask()` (float32 training loss weight mask: `3.0` on eyes/eyelids/brows/lips/inner-mouth, `1.0` on cheeks/forehead/jaw)
+- [x] **Unit Tests** (`tests/test_dense_geometry.py`): Rigid alignment invariance when mouth landmarks open wide, priority mask weight range & geometry, Euler angle extraction
+- [x] **Smoke Test**: Run rigid alignment & priority mask generation on synthetic 478-pt landmarks at `192`, `256`, and `384` px
+- [x] **Integration Test**: Verify fallback compatibility between 478-pt rigid alignment and Stage 1 5-pt bounding boxes
+
+### Subphase 7.3 — BiSeNet 19-Class Semantic Face Parser & Combined Occlusion Masking (`face_pipeline/dense/parser.py`)
+- [x] Implement `BiSeNetFaceParser` (`bisenet_resnet_34.onnx` 19-class segmentation separating skin, brows, eyes, nose, upper/lower lip, inner mouth, hair, glasses, hat, neck)
+- [x] Implement `build_semantic_face_mask()` combining BiSeNet skin/feature mask × hair/glasses exclusion × optional XSeg occlusion mask
+- [x] **Unit Tests** (`tests/test_dense_parser.py`): Semantic class ID mapping (hair/glasses zeroed out, skin/eyes/lips preserved), mocked ONNX session tensor shape & normalization, graceful fallback when weights absent
+- [x] **Smoke Test**: Generate semantic face mask on synthetic aligned crop with mocked BiSeNet label map containing hair + glasses occluders
+- [x] **Integration Test**: Combine BiSeNet semantic mask + `FaceCompositor` XSeg occluder and verify foreground hair & hand occlusions stay preserved
+
+### Subphase 7.4 — Source Diversity Audit, 5-Min Cap Enforcement & Dense Faceset Builder (`face_pipeline/dense/dataset_builder.py`)
+- [x] Implement `analyze_source_dataset()` supporting 20–50+ source photos AND optional 15–60s source reference video clip (auto-extracting & pose/expression-clustering diverse frames)
+- [x] Compute structured `SourceDiversityReport` (yaw buckets, pitch buckets, expression buckets: neutral/smile/open-mouth/blink, sharpness, lighting spread, actionable missing-angle tips)
+- [x] Implement `extract_dense_faceset()` enforcing the **hard 5-minute (`300s`) duration cap** (or valid ≤ 300s `[trim_start_sec, trim_end_sec]` window), exporting aligned RGB crops, BiSeNet×XSeg masks, 3× Eye/Mouth priority masks, and `dense_meta.json` with balanced cluster IDs
+- [x] **Unit Tests** (`tests/test_dense_dataset.py`): 5-minute cap rejection (>300s without trim) & valid trim window acceptance, diversity bucket scoring, cluster-balanced sample indexing
+- [x] **Smoke Test**: Run `analyze_source_dataset()` on synthetic photos + short source clip and inspect `SourceDiversityReport`
+- [x] **Integration Test**: End-to-end Stage 1 tracked project → `extract_dense_faceset()` verifying aligned `images/`, `masks/`, `priority_masks/`, and `dense_meta.json` on disk
+
+---
+
+## Phase 8: Native PyTorch LIAE-UD Neural Autoencoder & 3-Stage Progressive Trainer (`face_pipeline/training/`)
+
+### Subphase 8.1 — Quality Presets & Synthetic Relighting / Elastic Warp Augmentations (`presets.py`, `augmentations.py`)
+- [x] Implement `face_pipeline/training/presets.py` (`quick_192`, `standard_256`, `cinema_384`, 3-stage curriculum fractions, `extend_steps` & `force_stage` retraining config)
+- [x] Implement `face_pipeline/training/augmentations.py` (elastic grid warp for Stage A, **synthetic directional shadow/highlight relighting**, warm/cool color temperature shifts, blur/JPEG compression matching, and pose/expression-balanced dataset sampler)
+- [x] **Unit Tests** (`tests/test_training_augmentations.py`): Preset parameter sanity, elastic warp determinism & bounds, synthetic directional relighting spatial gradient verification, balanced cluster sampler distribution
+- [x] **Smoke Test**: Run full augmentation pipeline on a batch of aligned crops + masks + priority maps
+- [x] **Integration Test**: Load `dense_meta.json` dataset through the PyTorch `Dataset` / `DataLoader` and yield balanced `(src_batch, dst_batch)` tensors
+
+### Subphase 8.2 — LIAE-UD Architecture, PatchGAN Discriminator, EMA & Multi-Loss Engine (`model.py`, `losses.py`)
+- [x] Implement `face_pipeline/training/model.py` (`LIAEUDModel`: shared `Encoder`, `InterAB`, `InterB`, residual PixelShuffle `Decoder` with RGB + mask heads, `PatchGANDiscriminator`, and `ModelEMA`)
+- [x] Implement `face_pipeline/training/losses.py` (Multi-Scale SSIM + L1 weighted by 3× Eye/Mouth priority mask, Mask BCE + Dice, VGG19 perceptual loss, Hinge PatchGAN loss, optional ArcFace identity cosine loss)
+- [x] **Unit Tests** (`tests/test_liae_model.py`): Exact output shapes & gradient flow across `192`, `256`, and `384` resolutions, `ModelEMA` shadow weight convergence, finite loss computation across Stages A/B/C
+- [x] **Smoke Test**: Execute forward + backward pass for generator & PatchGAN discriminator on CPU tensors at `192×192`
+- [x] **Integration Test**: Verify `LIAEUDModel.swap(target_tensor)` using EMA weights produces valid `[0, 1]` RGB + `[0, 1]` mask outputs
+
+### Subphase 8.3 — 3-Stage Progressive Trainer, Live Preview Grids & Resumable Retraining (`trainer.py`)
+- [x] Implement `face_pipeline/training/trainer.py` (`LIAEUDTrainer` executing Stage A → Stage B → Stage C automatically, AMP mixed precision on CUDA, atomic `checkpoint.pt` saves, `metrics.jsonl` logging, 4-column live preview grid PNGs, and lightweight `inference.pt` export)
+- [x] Implement seamless **Extend / Retrain Batch** resume (restoring model, EMA, discriminator, optimizers, step counter, and stage curriculum)
+- [x] **Unit Tests** (`tests/test_liae_trainer.py`): Stage transition scheduler (`A → B → C`), preview grid image dimensions & layout, checkpoint atomic persistence
+- [x] **Smoke Test**: Run a 3-step CPU micro-training run on synthetic dense facesets and verify `checkpoint.pt`, `metrics.jsonl`, `previews/step_*.png`, and `inference.pt`
+- [x] **Integration Test**: Run Stage A→B→C micro-training (steps 0→6), then trigger an **Extend / Retrain batch** (steps 6→10, `force_stage="C"`), verifying continuous step counter, preserved optimizer state, and valid `inference.pt` export
+
+---
+
+## Phase 9: Full VFX Relighting & Multi-Band Compositor + `LIAEUDSwapperPlugin` (`face_pipeline/stage2/`)
+
+### Subphase 9.1 — Spatial Directional Relighting, 3D LCT/SOT Color Transfer & Grain Matching (`vfx_compositor.py`)
+- [x] Implement `apply_directional_relighting()` (edge-preserving guided/bilateral low-frequency luminance field transfer preserving left/right shadows & highlights)
+- [x] Implement 3D `lct_color_transfer()` (full 3×3 RGB covariance matching) and `sot_color_transfer()` (Sliced Optimal Transport histogram transfer)
+- [x] Implement `match_sensor_grain()` (measures target cheek/neck high-frequency noise variance and matches luminance grain on swapped crop)
+- [x] **Unit Tests** (`tests/test_vfx_compositor.py`): Directional left-bright/right-dark shadow transfer accuracy, LCT covariance alignment, SOT histogram convergence, grain variance matching
+- [x] **Smoke Test**: Apply directional relighting + LCT + grain match on synthetic shaded target & evenly-lit swapped crop
+- [x] **Integration Test**: Verify zero NaN/clipping artifacts across extreme dark/bright/colored lighting pairs
+
+### Subphase 9.2 — Multi-Band Laplacian Pyramid Blending, Poisson Cloning & Temporal Mask Smoothing (`vfx_compositor.py`)
+- [x] Implement `laplacian_pyramid_blend()` (5-level Gaussian/Laplacian multi-band compositing preserving pores at center while blending lighting seamlessly at seam)
+- [x] Implement optional `poisson_seamless_blend()` (`cv2.seamlessClone` wrapper with safe ROI bounds)
+- [x] Implement `VFXCompositor` with mask erosion/dilation, feather blur, BiSeNet hair/glasses exclusion, and temporal EMA mask smoothing
+- [x] **Unit Tests** (`tests/test_vfx_compositor.py`): Pyramid blend seam continuity vs. center sharpness, Poisson safe bounds near frame borders, temporal mask smoother jitter reduction
+- [x] **Smoke Test**: Composite synthetic swapped crop onto full-res BGR frame under all 3 blend modes (`laplacian`, `poisson`, `feathered`)
+- [x] **Integration Test**: Run `VFXCompositor` over a 10-frame moving sequence and verify temporal mask stability & background pixel preservation
+
+### Subphase 9.3 — `LIAEUDSwapperPlugin`, Upgraded `Stage2Runner` & Sample-Frame Merge Previews (`liae_swapper.py`, `pipeline.py`)
+- [x] Implement `face_pipeline/stage2/liae_swapper.py` (`@swapper_registry.register class LIAEUDSwapperPlugin(BaseFaceSwapper)` loading `inference.pt` with rigid-skull alignment & dual RGB+Mask output)
+- [x] Upgrade `Stage2Runner` to integrate `VFXCompositor` for both V2 `LIAEUDSwapperPlugin` and V1 `inswapper_128` Fast Draft, enforce ≤ 5-minute trim window when set, and expose `render_sample_merge_previews()`
+- [x] **Unit Tests** (`tests/test_liae_swapper_pipeline.py`): `SwapperRegistry.get("liae_ud")` lookup, trim-window frame slicing, `VFXBlendConfig` propagation
+- [x] **Smoke Test**: Export `inference.pt` from a CPU micro-trained model, load via `LIAEUDSwapperPlugin`, and swap a single frame
+- [x] **Integration Test**: End-to-end `Stage2Runner` using `LIAEUDSwapperPlugin` + `VFXCompositor` on synthetic video with trim window, verifying sample merge previews + final chunked MP4 with original audio preserved
+
+---
+
+## Phase 10: V2 FastAPI Training / Diversity / Merge-Tuner APIs & Colab Pro Worker Upgrade (`server/`, `notebooks/`)
+
+### Subphase 10.1 — Worker Dispatch & CLI Commands for Dense Extraction, Training & Merge Preview (`worker.py`, `cli.py`)
+- [x] Wire `EXTRACT_DENSE_FACESET`, `TRAIN_LIAE_MODEL`, and `RENDER_MERGE_PREVIEW` into `PipelineWorker.execute_job()` and `AppState._run_local_job()`
+- [x] Add Typer CLI commands: `face-pipeline extract-dense`, `face-pipeline train`, and `face-pipeline merge-preview`
+- [x] **Unit Tests** (`tests/test_v2_worker_cli.py`): CLI `--help` & flag validation for new V2 commands, worker job dispatch routing
+- [x] **Smoke Test**: Run `face-pipeline train --help` and `face-pipeline extract-dense --help` inside `.venv`
+- [x] **Integration Test**: Enqueue `TRAIN_LIAE_MODEL` micro-job and run `PipelineWorker.run_once()` end-to-end
+
+### Subphase 10.2 — FastAPI V2 Training, Source Diversity, Extend/Retrain & Merge Tuner Routes (`server/routes/training.py`)
+- [x] Implement `server/routes/training.py`:
+  - `POST /api/projects/{id}/source-datasets` (multi-photo + optional short source video upload + `SourceDiversityReport`)
+  - `GET/POST /api/projects/{id}/training/runs` & `POST /api/projects/{id}/training/runs/{run_id}/extend` (enforces ≤ 5-min duration/trim window, serves `metrics.jsonl` + live preview grid PNGs)
+  - `POST /api/projects/{id}/merge-preview` (renders 6 tuned before/after sample frames with `VFXBlendConfig`)
+- [x] Wire `training_router` into `server/app.py`
+- [x] **Unit Tests** (`tests/test_api_v2_training.py`): 5-minute cap HTTP `400` enforcement (rejects >300s without trim, accepts valid ≤300s trim), diversity report response schema, extend-batch payload validation
+- [x] **Smoke Test**: Hit `/api/projects/{id}/training/runs` and `/api/projects/{id}/source-datasets` via FastAPI TestClient
+- [x] **Integration Test**: Full API flow: upload source dataset → inspect diversity audit → enqueue training run → extend/retrain batch → generate sample-frame merge previews
+
+### Subphase 10.3 — Google Colab Pro PyTorch + MediaPipe + BiSeNet Notebook Upgrade (`notebooks/colab_worker.ipynb`)
+- [x] Update `notebooks/colab_worker.ipynb` Cell 2 & Cell 3 to verify CUDA PyTorch (`torch.cuda.is_available()`), `mediapipe`, `onnxruntime-gpu`, `ml_dtypes.float4_e2m1fn`, and pre-warm `face_landmarker` + `bisenet_resnet_34` in Drive `models_cache/`
+- [x] **Unit Tests** (`tests/test_colab_notebook.py`): Update notebook AST & capability assertions for PyTorch CUDA, MediaPipe, and BiSeNet verification
+- [x] **Smoke Test**: Validate notebook JSON (`nbformat` 4) and dry-run worker CLI `--once --device cpu`
+- [x] **Integration Test**: Verify Colab heartbeat + V2 capability check against FastAPI `/api/workspace`
+
+---
+
+## Phase 11: React V2 Neural Studio UI, Full Regression & Release Readiness (`web/`, `docs/`)
+
+### Subphase 11.1 — Source Dataset Intake & Live Diversity Coverage Meter (`SourceDatasetPanel.tsx`)
+- [x] Implement `web/src/utils/v2Studio.ts` + Vitest tests (trim-window ≤ 300s math, diversity coverage scoring & missing-angle labels, VFX blend defaults)
+- [x] Implement `web/src/components/SourceDatasetPanel.tsx` (upload 20–50+ photos + optional short source clip, live Yaw/Pitch/Expression/Lighting coverage bars & actionable feedback)
+- [x] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
+- [x] **Smoke Test**: `npm run build` succeeds cleanly
+- [x] **Integration Test**: Verify source dataset upload & diversity report rendering contract against FastAPI
+
+### Subphase 11.2 — Neural Training Studio & Live Preview Grid Monitor (`TrainingStudioPanel.tsx`)
+- [x] Implement `web/src/components/TrainingStudioPanel.tsx` (5-min trim window guard, `Quick 192` / `Standard 256` / `Cinema 384` preset cards, SVG loss curve chart, 4-column live preview grid step scrubber, and **Extend / Retrain Batch** button)
+- [x] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
+- [x] **Smoke Test**: `npm run build` succeeds cleanly
+- [x] **Integration Test**: Verify training run creation, live metrics/preview grid polling, and extend/retrain API round-trip
+
+### Subphase 11.3 — Interactive Sample-Frame VFX Merge Tuner & V2 Studio Flow (`MergeTunerPanel.tsx`, `ReviewStudio.tsx`)
+- [x] Implement `web/src/components/MergeTunerPanel.tsx` (6-frame before/after viewer, Blend Mode `Laplacian`/`Poisson`/`Feathered`, Color Transfer `LCT`/`SOT`/`LAB`, Directional Relighting strength, Mask erosion/blur, BiSeNet hair/glasses toggle, Grain Match, subtle CodeFormer slider, and Final Render dispatch)
+- [x] Update `ReviewStudio.tsx` to promote the V2 3-step workflow (`1. Track Repair` → `2. Source & Train (V2)` → `3. Merge Tuner & Render`) with `inswapper_128` Fast Draft available as a secondary option
+- [x] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
+- [x] **Smoke Test**: Full `npm run build` succeeds with zero warnings/errors
+- [x] **Integration Test**: Verify live FastAPI serves compiled V2 `web/dist/` alongside all V2 training & merge-tuner endpoints
+
+### Subphase 11.4 — Full V2 Automated Regression, End-to-End Micro-Train + VFX Render & Walkthrough
+- [x] Run full Python regression suite (`pytest -v tests/`) + `ruff check face_pipeline server tests` — 100% pass
+- [x] Run full frontend suite (`vitest run` + `tsc --noEmit` + `vite build`) — 0 errors
+- [x] Run automated V2 E2E verification: multi-shot ≤ 5-min video → Stage 1 → Dense 478-pt faceset → CPU LIAE-UD Stage A→B→C micro-train + Extend batch → Sample-Frame VFX Merge Previews → Final Swapped MP4 with audio preserved
+- [x] Update `docs/PRD.MD`, `docs/Architecture.MD`, `README.md`, and final `walkthrough.md` artifact

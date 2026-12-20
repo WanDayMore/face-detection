@@ -1,0 +1,458 @@
+"""Cinema VFX Compositor: Directional Relighting, 3D LCT/SOT Color Transfer, Grain Match, Laplacian/Poisson Blending."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from face_pipeline.dense.parser import BiSeNetFaceParser
+from face_pipeline.stage2.blending import FaceCompositor, lab_color_transfer
+from face_pipeline.storage.schemas import VFXBlendConfig
+
+logger = logging.getLogger(__name__)
+
+
+def lct_color_transfer(
+    source_bgr: np.ndarray,
+    target_bgr: np.ndarray,
+    mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """3D Linear Color Transfer matching full 3x3 RGB mean and covariance of target scene lighting."""
+    src_f = source_bgr.astype(np.float32) / 255.0
+    tgt_f = target_bgr.astype(np.float32) / 255.0
+
+    if mask is not None and np.any(mask > 0.2):
+        valid = mask > 0.2
+        s_pix = src_f[valid]
+        t_pix = tgt_f[valid]
+    else:
+        s_pix = src_f.reshape(-1, 3)
+        t_pix = tgt_f.reshape(-1, 3)
+
+    if s_pix.shape[0] < 16 or t_pix.shape[0] < 16:
+        return lab_color_transfer(source_bgr, target_bgr, mask=mask)
+
+    s_mean = s_pix.mean(axis=0)
+    t_mean = t_pix.mean(axis=0)
+    s_centered = s_pix - s_mean
+    t_centered = t_pix - t_mean
+
+    # Regularized 3x3 covariance matrices prevent singular explosions on uniform patches
+    reg = np.eye(3, dtype=np.float32) * 1e-3
+    s_cov = (s_centered.T @ s_centered) / float(s_pix.shape[0]) + reg
+    t_cov = (t_centered.T @ t_centered) / float(t_pix.shape[0]) + reg
+
+    s_vals, s_vecs = np.linalg.eigh(s_cov)
+    t_vals, t_vecs = np.linalg.eigh(t_cov)
+    s_vals = np.clip(s_vals, 1e-4, None)
+    t_vals = np.clip(t_vals, 1e-4, None)
+
+    s_inv_sqrt = (s_vecs * (1.0 / np.sqrt(s_vals))) @ s_vecs.T
+    t_sqrt = (t_vecs * np.sqrt(t_vals)) @ t_vecs.T
+    transform = t_sqrt @ s_inv_sqrt
+
+    flat = (src_f.reshape(-1, 3) - s_mean) @ transform.T + t_mean
+    out = np.clip(flat.reshape(src_f.shape) * 255.0, 0.0, 255.0).astype(np.uint8)
+    return out
+
+
+def sot_color_transfer(
+    source_bgr: np.ndarray,
+    target_bgr: np.ndarray,
+    mask: np.ndarray | None = None,
+    iterations: int = 10,
+    seed: int = 1234,
+) -> np.ndarray:
+    """Sliced Optimal Transport (SOT) matching full multi-modal 3D RGB distributions."""
+    src_f = source_bgr.astype(np.float32) / 255.0
+    tgt_f = target_bgr.astype(np.float32) / 255.0
+
+    if mask is not None and np.any(mask > 0.2):
+        valid = mask > 0.2
+        s_ref = src_f[valid]
+        t_ref = tgt_f[valid]
+    else:
+        s_ref = src_f.reshape(-1, 3)
+        t_ref = tgt_f.reshape(-1, 3)
+
+    if s_ref.shape[0] < 16 or t_ref.shape[0] < 16:
+        return source_bgr.copy()
+
+    rng = np.random.default_rng(seed)
+    n_q = min(512, s_ref.shape[0], t_ref.shape[0])
+    q_grid = np.linspace(0.0, 1.0, n_q, dtype=np.float32)
+    out_flat = src_f.reshape(-1, 3).copy()
+    valid_flat = (mask.reshape(-1) > 0.2) if (mask is not None and np.any(mask > 0.2)) else None
+
+    for _ in range(iterations):
+        # Random 3x3 orthogonal rotation matrix via QR decomposition
+        q_mat, _ = np.linalg.qr(rng.standard_normal((3, 3)).astype(np.float32))
+        cur_s = out_flat[valid_flat] if valid_flat is not None else out_flat
+        proj_s = cur_s @ q_mat
+        proj_t = t_ref @ q_mat
+        proj_all = out_flat @ q_mat
+
+        delta_all = np.zeros_like(proj_all)
+        for ch in range(3):
+            qs = np.quantile(proj_s[:, ch], q_grid)
+            qt = np.quantile(proj_t[:, ch], q_grid)
+            # Ensure strictly non-decreasing knots for np.interp
+            mapped = np.interp(proj_all[:, ch], qs, qt)
+            delta_all[:, ch] = mapped - proj_all[:, ch]
+
+        out_flat = np.clip(out_flat + 0.65 * (delta_all @ q_mat.T), 0.0, 1.0)
+
+    return np.clip(out_flat.reshape(src_f.shape) * 255.0, 0.0, 255.0).astype(np.uint8)
+
+
+def apply_directional_relighting(
+    swapped_bgr: np.ndarray,
+    target_bgr: np.ndarray,
+    mask: np.ndarray | None = None,
+    strength: float = 0.65,
+) -> np.ndarray:
+    """Transfer low-frequency directional shadows & highlights from `target_bgr` onto `swapped_bgr`.
+
+    Preserves high-frequency swapped details (pores, eyelashes, lips) while inheriting left/right/top
+    scene illumination gradients from the target frame.
+    """
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 1e-4:
+        return swapped_bgr
+
+    h, w = swapped_bgr.shape[:2]
+    src_lab = cv2.cvtColor(swapped_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    tgt_lab = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    # Edge-preserving bilateral pre-pass + large-radius low-frequency illumination field (~25% of crop width)
+    src_l_base = cv2.bilateralFilter(src_lab[:, :, 0], d=9, sigmaColor=25.0, sigmaSpace=15.0)
+    tgt_l_base = cv2.bilateralFilter(tgt_lab[:, :, 0], d=9, sigmaColor=25.0, sigmaSpace=15.0)
+    k = max(9, round(min(h, w) * 0.25) | 1)
+    sigma = k * 0.35
+    src_l_low = cv2.GaussianBlur(src_l_base, (k, k), sigma)
+    tgt_l_low = cv2.GaussianBlur(tgt_l_base, (k, k), sigma)
+
+    # Spatial ratio transfers directional shadows & key lights cleanly without washing out contrast
+    ratio = np.clip((tgt_l_low + 12.0) / (src_l_low + 12.0), 0.50, 1.85)
+    relit_l = src_lab[:, :, 0] * (1.0 + s * (ratio - 1.0))
+
+    if mask is not None:
+        m = np.clip(mask.astype(np.float32), 0.0, 1.0)
+        src_lab[:, :, 0] = m * relit_l + (1.0 - m) * src_lab[:, :, 0]
+    else:
+        src_lab[:, :, 0] = relit_l
+
+    src_lab[:, :, 0] = np.clip(src_lab[:, :, 0], 0.0, 255.0)
+    return cv2.cvtColor(src_lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
+def match_sensor_grain(
+    swapped_bgr: np.ndarray,
+    target_bgr: np.ndarray,
+    mask: np.ndarray | None = None,
+    strength: float = 0.35,
+    seed: int = 0,
+) -> np.ndarray:
+    """Measure target camera high-frequency luminance noise and add matching subtle grain to swapped face."""
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 1e-4:
+        return swapped_bgr
+
+    tgt_y = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    src_y = cv2.cvtColor(swapped_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    tgt_hf = tgt_y - cv2.GaussianBlur(tgt_y, (5, 5), 0)
+    src_hf = src_y - cv2.GaussianBlur(src_y, (5, 5), 0)
+
+    if mask is not None and np.any(mask > 0.3):
+        valid = mask > 0.3
+        tgt_std = float(np.std(tgt_hf[valid]))
+        src_std = float(np.std(src_hf[valid]))
+    else:
+        tgt_std = float(np.std(tgt_hf))
+        src_std = float(np.std(src_hf))
+
+    deficit = max(0.0, tgt_std - src_std)
+    sigma = min(14.0, deficit * s)
+    if sigma < 0.25:
+        return swapped_bgr
+
+    rng = np.random.default_rng(seed)
+    noise = rng.normal(0.0, sigma, size=swapped_bgr.shape[:2]).astype(np.float32)
+    if mask is not None:
+        noise = noise * np.clip(mask.astype(np.float32), 0.0, 1.0)
+    out = swapped_bgr.astype(np.float32) + noise[..., None]
+    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
+def laplacian_pyramid_blend(
+    fg_bgr: np.ndarray,
+    bg_bgr: np.ndarray,
+    mask_f32: np.ndarray,
+    levels: int = 5,
+) -> np.ndarray:
+    """Multi-Band Laplacian Pyramid Blending: wide smooth illumination transition + crisp high-frequency pores."""
+    h, w = bg_bgr.shape[:2]
+    max_lv = max(1, min(levels, int(np.floor(np.log2(max(2, min(h, w))))) - 1))
+    divisor = 1 << max_lv
+    pad_h = (divisor - (h % divisor)) % divisor
+    pad_w = (divisor - (w % divisor)) % divisor
+
+    fg = cv2.copyMakeBorder(fg_bgr.astype(np.float32), 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT_101)
+    bg = cv2.copyMakeBorder(bg_bgr.astype(np.float32), 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT_101)
+    mk = cv2.copyMakeBorder(
+        np.clip(mask_f32.astype(np.float32), 0.0, 1.0), 0, pad_h, 0, pad_w, cv2.BORDER_CONSTANT, value=0.0
+    )
+
+    gp_fg = [fg]
+    gp_bg = [bg]
+    gp_mk = [mk]
+    for _ in range(max_lv):
+        gp_fg.append(cv2.pyrDown(gp_fg[-1]))
+        gp_bg.append(cv2.pyrDown(gp_bg[-1]))
+        gp_mk.append(cv2.pyrDown(gp_mk[-1]))
+
+    lp_fg = [gp_fg[-1]]
+    lp_bg = [gp_bg[-1]]
+    for i in range(max_lv, 0, -1):
+        up_fg = cv2.pyrUp(gp_fg[i], dstsize=(gp_fg[i - 1].shape[1], gp_fg[i - 1].shape[0]))
+        up_bg = cv2.pyrUp(gp_bg[i], dstsize=(gp_bg[i - 1].shape[1], gp_bg[i - 1].shape[0]))
+        lp_fg.append(gp_fg[i - 1] - up_fg)
+        lp_bg.append(gp_bg[i - 1] - up_bg)
+
+    blended_pyr: list[np.ndarray] = []
+    for idx, (lf, lb) in enumerate(zip(lp_fg, lp_bg)):
+        gm = gp_mk[max_lv - idx][..., None]
+        blended_pyr.append(gm * lf + (1.0 - gm) * lb)
+
+    cur = blended_pyr[0]
+    for i in range(1, len(blended_pyr)):
+        cur = cv2.pyrUp(cur, dstsize=(blended_pyr[i].shape[1], blended_pyr[i].shape[0])) + blended_pyr[i]
+
+    # Soft outer support envelope prevents coarse low-frequency pyramid bands from leaking onto ROI borders
+    blended = cur[:h, :w]
+    support = (mask_f32 > 0.01).astype(np.float32)
+    dil_k = max(9, min(17, round(min(h, w) * 0.08) | 1))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_k, dil_k))
+    outer = cv2.GaussianBlur(cv2.dilate(support, kernel, iterations=1), (dil_k, dil_k), 0)[..., None]
+    final = outer * blended + (1.0 - outer) * bg_bgr.astype(np.float32)
+    return np.clip(final, 0.0, 255.0).astype(np.uint8)
+
+
+def poisson_seamless_blend(
+    fg_bgr: np.ndarray,
+    bg_bgr: np.ndarray,
+    mask_f32: np.ndarray,
+) -> np.ndarray:
+    """Seamless Poisson Cloning with safe border clamping and automatic Laplacian fallback."""
+    h, w = bg_bgr.shape[:2]
+    binary = (mask_f32 > 0.35).astype(np.uint8) * 255
+    # Keep 2px safe border so OpenCV seamlessClone never overflows ROI bounds
+    binary[:2, :] = 0
+    binary[-2:, :] = 0
+    binary[:, :2] = 0
+    binary[:, -2:] = 0
+
+    ys, xs = np.nonzero(binary)
+    if ys.size < 25:
+        return laplacian_pyramid_blend(fg_bgr, bg_bgr, mask_f32, levels=4)
+
+    cx = round(0.5 * (int(xs.min()) + int(xs.max())))
+    cy = round(0.5 * (int(ys.min()) + int(ys.max())))
+    cx = max(2, min(w - 3, cx))
+    cy = max(2, min(h - 3, cy))
+    try:
+        return cv2.seamlessClone(fg_bgr, bg_bgr, binary, (cx, cy), cv2.NORMAL_CLONE)
+    except cv2.error as exc:
+        logger.debug("Poisson seamlessClone failed (%s); falling back to Laplacian blend.", exc)
+        return laplacian_pyramid_blend(fg_bgr, bg_bgr, mask_f32, levels=4)
+
+
+class TemporalMaskSmoother:
+    """Per-track exponential smoothing of aligned masks to prevent frame-to-frame edge shimmer."""
+
+    def __init__(self, alpha: float = 0.35) -> None:
+        self.alpha = float(np.clip(alpha, 0.0, 0.9))
+        self._prev: dict[int, tuple[int, np.ndarray]] = {}
+
+    def smooth(self, track_id: int, frame_idx: int, mask: np.ndarray) -> np.ndarray:
+        if self.alpha <= 1e-4:
+            return mask
+        prev = self._prev.get(track_id)
+        if prev is None or (frame_idx - prev[0]) > 3 or prev[1].shape != mask.shape:
+            self._prev[track_id] = (frame_idx, mask.copy())
+            return mask
+        smoothed = self.alpha * prev[1] + (1.0 - self.alpha) * mask
+        self._prev[track_id] = (frame_idx, smoothed.copy())
+        return smoothed.astype(np.float32)
+
+
+def _shape_mask(mask: np.ndarray, erode_px: int, blur_px: int) -> np.ndarray:
+    m = np.clip(mask.astype(np.float32), 0.0, 1.0)
+    if erode_px != 0:
+        k = abs(erode_px) * 2 + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        if erode_px > 0:
+            m = cv2.erode(m, kernel, iterations=1)
+        else:
+            m = cv2.dilate(m, kernel, iterations=1)
+    if blur_px > 1:
+        bk = blur_px | 1
+        m = cv2.GaussianBlur(m, (bk, bk), 0)
+    return np.clip(m, 0.0, 1.0).astype(np.float32)
+
+
+class VFXCompositor:
+    """Full V2 Cinema VFX Compositor uniting BiSeNet, XSeg, Relighting, LCT/SOT, Grain & Multi-Band Blend."""
+
+    def __init__(
+        self,
+        config: VFXBlendConfig | None = None,
+        *,
+        bisenet_parser: BiSeNetFaceParser | None = None,
+        xseg_compositor: FaceCompositor | None = None,
+    ) -> None:
+        self.cfg = config or VFXBlendConfig()
+        self.bisenet = bisenet_parser or BiSeNetFaceParser()
+        self.xseg = xseg_compositor or FaceCompositor(
+            use_occlusion_mask=self.cfg.use_xseg_occluder,
+            color_transfer=False,
+        )
+        self.mask_smoother = TemporalMaskSmoother(alpha=self.cfg.temporal_mask_smoothing)
+
+    def load_models(
+        self,
+        providers: list[str],
+        *,
+        bisenet_path: Path | None = None,
+        xseg_path: Path | None = None,
+    ) -> None:
+        if self.cfg.use_bisenet_parsing and bisenet_path and bisenet_path.is_file():
+            self.bisenet.load(providers, bisenet_path)
+        if self.cfg.use_xseg_occluder and xseg_path and xseg_path.is_file():
+            self.xseg.load_occluder(providers, xseg_path)
+
+    def build_crop_mask(
+        self,
+        target_crop_bgr: np.ndarray,
+        *,
+        pred_mask: np.ndarray | None = None,
+        track_id: int = 0,
+        frame_idx: int = 0,
+    ) -> np.ndarray:
+        h, w = target_crop_bgr.shape[:2]
+        xseg_m = self.xseg.build_soft_mask(target_crop_bgr) if self.cfg.use_xseg_occluder else None
+
+        if self.cfg.use_bisenet_parsing and self.bisenet.is_loaded:
+            base = self.bisenet.build_semantic_face_mask(
+                target_crop_bgr,
+                xseg_mask=xseg_m,
+                exclude_hair=True,
+                exclude_glasses=True,
+                blur_px=3,
+            )
+        elif xseg_m is not None:
+            base = xseg_m
+        else:
+            base = np.zeros((h, w), dtype=np.float32)
+            cv2.ellipse(base, (w // 2, int(h * 0.51)), (int(w * 0.40), int(h * 0.44)), 0, 0, 360, 1.0, -1)
+
+        if pred_mask is not None:
+            pm = pred_mask.astype(np.float32)
+            if pm.shape[:2] != (h, w):
+                pm = cv2.resize(pm, (w, h), interpolation=cv2.INTER_LINEAR)
+            base = base * np.clip(pm, 0.0, 1.0)
+
+        shaped = _shape_mask(base, erode_px=self.cfg.mask_erode_px, blur_px=self.cfg.mask_blur_px)
+        return self.mask_smoother.smooth(track_id, frame_idx, shaped)
+
+    def composite(
+        self,
+        frame_bgr: np.ndarray,
+        swapped_crop_bgr: np.ndarray,
+        target_crop_bgr: np.ndarray,
+        affine_matrix: np.ndarray,
+        *,
+        pred_mask: np.ndarray | None = None,
+        track_id: int = 0,
+        frame_idx: int = 0,
+    ) -> np.ndarray:
+        """Apply VFX color/relighting/grain in crop space, warp onto tight ROI, and multi-band blend."""
+        ch, cw = target_crop_bgr.shape[:2]
+        if swapped_crop_bgr.shape[:2] != (ch, cw):
+            swapped_crop_bgr = cv2.resize(swapped_crop_bgr, (cw, ch), interpolation=cv2.INTER_CUBIC)
+
+        crop_mask = self.build_crop_mask(
+            target_crop_bgr, pred_mask=pred_mask, track_id=track_id, frame_idx=frame_idx
+        )
+
+        # 1. Color transfer (LCT / SOT / LAB / none)
+        styled = swapped_crop_bgr
+        if self.cfg.color_transfer_mode == "lct":
+            styled = lct_color_transfer(styled, target_crop_bgr, mask=crop_mask)
+        elif self.cfg.color_transfer_mode == "sot":
+            styled = sot_color_transfer(styled, target_crop_bgr, mask=crop_mask)
+        elif self.cfg.color_transfer_mode == "lab":
+            styled = lab_color_transfer(styled, target_crop_bgr, mask=crop_mask)
+
+        # 2. Spatial directional relighting (shadows & highlights)
+        if self.cfg.directional_relight_strength > 1e-4:
+            styled = apply_directional_relighting(
+                styled, target_crop_bgr, mask=crop_mask, strength=self.cfg.directional_relight_strength
+            )
+
+        # 3. Sensor grain matching
+        if self.cfg.grain_match_strength > 1e-4:
+            styled = match_sensor_grain(
+                styled,
+                target_crop_bgr,
+                mask=crop_mask,
+                strength=self.cfg.grain_match_strength,
+                seed=(frame_idx * 31 + track_id),
+            )
+
+        # 4. Warp onto full-frame coordinates (cropped to tight padded ROI for 4K speed)
+        fh, fw = frame_bgr.shape[:2]
+        inv_M = cv2.invertAffineTransform(np.asarray(affine_matrix, dtype=np.float32))
+        corners = np.array([[0, 0, 1], [cw, 0, 1], [cw, ch, 1], [0, ch, 1]], dtype=np.float32)
+        warped_corners = corners @ inv_M.T
+        pad = 32
+        rx1 = max(0, int(np.floor(warped_corners[:, 0].min())) - pad)
+        ry1 = max(0, int(np.floor(warped_corners[:, 1].min())) - pad)
+        rx2 = min(fw, int(np.ceil(warped_corners[:, 0].max())) + pad)
+        ry2 = min(fh, int(np.ceil(warped_corners[:, 1].max())) + pad)
+        if rx2 - rx1 < 8 or ry2 - ry1 < 8:
+            return frame_bgr
+
+        # Shift inverse affine matrix into ROI coordinates
+        roi_inv_M = inv_M.copy()
+        roi_inv_M[0, 2] -= rx1
+        roi_inv_M[1, 2] -= ry1
+        rw, rh = rx2 - rx1, ry2 - ry1
+
+        bg_roi = frame_bgr[ry1:ry2, rx1:rx2]
+        warped_face = cv2.warpAffine(
+            styled, roi_inv_M, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101
+        )
+        warped_mask = cv2.warpAffine(
+            crop_mask, roi_inv_M, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+        )
+
+        # 5. Seamless blending mode
+        if self.cfg.blend_mode == "laplacian":
+            blended_roi = laplacian_pyramid_blend(warped_face, bg_roi, warped_mask, levels=5)
+        elif self.cfg.blend_mode == "poisson":
+            blended_roi = poisson_seamless_blend(warped_face, bg_roi, warped_mask)
+        else:
+            alpha = np.clip(warped_mask, 0.0, 1.0)[..., None]
+            blended_roi = np.clip(
+                alpha * warped_face.astype(np.float32) + (1.0 - alpha) * bg_roi.astype(np.float32),
+                0.0,
+                255.0,
+            ).astype(np.uint8)
+
+        out = frame_bgr.copy()
+        out[ry1:ry2, rx1:rx2] = blended_roi
+        return out

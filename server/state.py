@@ -12,16 +12,13 @@ from fastapi import Request
 from face_pipeline.config import resolve_default_workspace
 from face_pipeline.models.registry import ModelRegistry
 from face_pipeline.stage1.detector import InsightFaceDetector
-from face_pipeline.stage1.pipeline import Stage1Runner, render_annotated_qa_video
-from face_pipeline.stage2.faceset_exporter import AlignedFacesetExporter
-from face_pipeline.stage2.pipeline import Stage2Runner
 from face_pipeline.storage import (
     JobQueue,
     JobSpec,
     JobTarget,
-    JobType,
     WorkspaceManager,
 )
+from face_pipeline.worker import execute_pipeline_job
 
 
 class AppState:
@@ -62,6 +59,9 @@ class AppState:
         self._cached_detector = det
         return det
 
+    def get_custom_swapper(self) -> Any | None:
+        return self._swapper_factory() if self._swapper_factory else None
+
     def _run_local_job(self, job: JobSpec) -> JobSpec:
         worker_id = "local-api-cpu"
         self.queue.write_heartbeat(worker_id, JobTarget.LOCAL, "cpu", status="busy", current_job_id=job.job_id)
@@ -88,45 +88,17 @@ class AppState:
             self.queue.write_heartbeat(worker_id, JobTarget.LOCAL, "cpu", status="busy", current_job_id=job.job_id)
 
         try:
-            if job.job_type == JobType.STAGE1_TRACK:
-                det = self._detector_factory(self.registry) if self._detector_factory else None
-                runner = Stage1Runner(self.ws, device="cpu", detector=det)
-                idx = runner.run(
-                    project_id=job.project_id,
-                    config=job.stage1_config,
-                    job_id=job.job_id,
-                    progress_cb=on_progress,
-                )
-                return self.queue.complete_job(
-                    job,
-                    message=f"Tracked {len(idx.tracks)} face(s) across {idx.total_frames} frames",
-                )
-            if job.job_type == JobType.RENDER_QA:
-                out = render_annotated_qa_video(
-                    self.ws, project_id=job.project_id, device="cpu", progress_cb=on_progress
-                )
-                return self.queue.complete_job(job, message=f"Rendered QA video: {out.name}")
-            if job.job_type == JobType.EXPORT_FACESET:
-                exporter = AlignedFacesetExporter(self.ws, device="cpu")
-                summary = exporter.run(
-                    project_id=job.project_id, config=job.faceset_config, progress_cb=on_progress
-                )
-                total_crops = sum(item["count"] for item in summary.values())
-                return self.queue.complete_job(
-                    job, message=f"Exported {total_crops} aligned crops across {len(summary)} track(s)"
-                )
-            if job.job_type == JobType.STAGE2_SWAP:
-                custom_sw = self._swapper_factory() if self._swapper_factory else None
-                runner2 = Stage2Runner(self.ws, device="cpu", custom_swapper=custom_sw)
-                out_mp4 = runner2.run(
-                    project_id=job.project_id,
-                    assignments=job.swap_assignments or None,
-                    config=job.stage2_config,
-                    job_id=job.job_id,
-                    progress_cb=on_progress,
-                )
-                return self.queue.complete_job(job, message=f"Swapped video ready: {out_mp4.name}")
-            raise ValueError(f"Unsupported job type: {job.job_type}")
+            det = self._detector_factory(self.registry) if self._detector_factory else None
+            custom_sw = self._swapper_factory() if self._swapper_factory else None
+            return execute_pipeline_job(
+                self.ws,
+                self.queue,
+                job,
+                device="cpu",
+                on_progress=on_progress,
+                custom_detector=det,
+                custom_swapper=custom_sw,
+            )
         except Exception as exc:  # noqa: BLE001 — Background worker isolation
             return self.queue.fail_job(job, str(exc))
         finally:

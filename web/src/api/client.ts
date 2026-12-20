@@ -4,15 +4,23 @@ import type {
   JobSpec,
   JobTarget,
   JobType,
+  MergePreviewItem,
   ProjectDetailResponse,
   ProjectManifest,
   ReferenceSetMeta,
+  SourceDiversityReport,
   Stage1Config,
   Stage2Config,
   TrackEditFile,
   TrackEditOp,
   TracksIndex,
   TrackSwapAssignment,
+  TrainingConfig,
+  TrainingPresetName,
+  TrainingRunDetailResponse,
+  TrainingRunMeta,
+  TrimWindow,
+  VFXBlendConfig,
   WorkerHeartbeat,
   WorkspaceInfo,
 } from "../types";
@@ -192,8 +200,114 @@ export const api = {
     stage2_config?: Partial<Stage2Config>;
     faceset_config?: Partial<FacesetExportConfig>;
     swap_assignments?: TrackSwapAssignment[];
+    training_config?: Partial<TrainingConfig>;
+    training_run_id?: string;
+    source_dataset_id?: string;
+    track_id?: number;
+    trim_window?: TrimWindow | null;
+    vfx_config?: VFXBlendConfig | null;
   }) =>
     requestJson<JobSpec>("/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  // --- V2 Source Diversity, Neural Training & VFX Merge Previews ---
+  listSourceDatasets: (projectId: string) =>
+    requestJson<{ datasets: SourceDiversityReport[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/source-datasets`,
+    ),
+
+  uploadSourceDataset: (projectId: string, name: string, files: File[], analyze = true) => {
+    const form = new FormData();
+    form.append("name", name);
+    form.append("analyze", String(analyze));
+    for (const f of files) {
+      form.append("files", f);
+    }
+    return requestJson<SourceDiversityReport>(
+      `/api/projects/${encodeURIComponent(projectId)}/source-datasets`,
+      { method: "POST", body: form },
+    );
+  },
+
+  listTrainingRuns: (projectId: string) =>
+    requestJson<{ runs: TrainingRunMeta[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/training/runs`,
+    ),
+
+  getTrainingRun: (projectId: string, runId: string) =>
+    requestJson<TrainingRunDetailResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/training/runs/${encodeURIComponent(runId)}`,
+    ),
+
+  createTrainingRun: (
+    projectId: string,
+    payload: {
+      track_id: number;
+      source_dataset_id: string;
+      preset: TrainingPresetName;
+      total_steps?: number;
+      batch_size?: number;
+      lr?: number;
+      trim_window?: TrimWindow | null;
+      target: JobTarget;
+      auto_run_local?: boolean;
+    },
+  ) =>
+    requestJson<{ run: TrainingRunMeta; job: JobSpec }>(
+      `/api/projects/${encodeURIComponent(projectId)}/training/runs`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  extendTrainingRun: (
+    projectId: string,
+    runId: string,
+    payload: {
+      extend_steps: number;
+      force_stage: "auto" | "A" | "B" | "C";
+      lr?: number;
+      target: JobTarget;
+      auto_run_local?: boolean;
+    },
+  ) =>
+    requestJson<{ run: TrainingRunMeta; job: JobSpec }>(
+      `/api/projects/${encodeURIComponent(projectId)}/training/runs/${encodeURIComponent(runId)}/extend`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  listMergePreviews: (projectId: string) =>
+    requestJson<{ previews: MergePreviewItem[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/merge-preview`,
+    ),
+
+  renderMergePreview: (
+    projectId: string,
+    payload: {
+      assignments: TrackSwapAssignment[];
+      stage2_config?: Partial<Stage2Config>;
+      vfx_config: VFXBlendConfig;
+      trim_window?: TrimWindow | null;
+      num_samples?: number;
+      target: JobTarget;
+      sync?: boolean;
+    },
+  ) =>
+    requestJson<{
+      mode: "sync" | "queued";
+      previews?: MergePreviewItem[];
+      job?: JobSpec;
+      vfx_config: VFXBlendConfig;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/merge-preview`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),

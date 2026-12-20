@@ -34,9 +34,10 @@ class PreparedIdentity:
 class SwapperResult:
     """Output of a single face swap call."""
 
-    swapped_crop_bgr: np.ndarray  # Aligned swapped face crop (e.g. 128x128 or 256x256)
+    swapped_crop_bgr: np.ndarray  # Aligned swapped face crop (e.g. 128/192/256/384)
     affine_matrix: np.ndarray     # 2x3 affine matrix mapping original frame -> aligned crop
     target_crop_bgr: np.ndarray   # Original aligned target face crop (for occlusion & color matching)
+    pred_mask: np.ndarray | None = None  # Optional float32 [0, 1] soft face mask from LIAE-UD decoder
 
 
 class BaseFaceSwapper(ABC):

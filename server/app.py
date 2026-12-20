@@ -17,6 +17,7 @@ from server.routes.jobs import router as jobs_router
 from server.routes.media import router as media_router
 from server.routes.projects import router as projects_router
 from server.routes.tracks import router as tracks_router
+from server.routes.training import router as training_router
 from server.routes.workspace import router as workspace_router
 from server.state import AppState
 
@@ -64,6 +65,7 @@ def create_app(
     app.include_router(projects_router)
     app.include_router(media_router)
     app.include_router(tracks_router)
+    app.include_router(training_router)
     app.include_router(jobs_router)
 
     # Mount compiled React SPA if web/dist exists

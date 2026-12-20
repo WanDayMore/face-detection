@@ -1,4 +1,11 @@
-export type JobType = "stage1_track" | "render_qa" | "stage2_swap" | "export_faceset";
+export type JobType =
+  | "stage1_track"
+  | "render_qa"
+  | "stage2_swap"
+  | "export_faceset"
+  | "extract_dense_faceset"
+  | "train_liae_model"
+  | "render_merge_preview";
 export type JobTarget = "any" | "local" | "colab";
 export type JobStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
 export type StageStatus = "not_started" | "queued" | "running" | "completed" | "failed";
@@ -272,4 +279,128 @@ export interface FrameWindowResponse {
   labels: Record<string, string>;
   ignored_tracks: number[];
   frames: FrameRecord[];
+}
+
+// --- V2 Cinema Neural Face Swapping & VFX Relighting Types ---
+
+export interface TrimWindow {
+  start_sec: number;
+  end_sec: number;
+}
+
+export interface VFXBlendConfig {
+  blend_mode: "laplacian" | "poisson" | "feathered";
+  color_transfer_mode: "lct" | "sot" | "lab" | "none";
+  directional_relight_strength: number;
+  mask_erode_px: number;
+  mask_blur_px: number;
+  use_bisenet_parsing: boolean;
+  use_xseg_occluder: boolean;
+  grain_match_strength: number;
+  temporal_mask_smoothing: number;
+  codeformer_strength: number;
+}
+
+export type TrainingPresetName = "quick_192" | "standard_256" | "cinema_384";
+
+export interface TrainingConfig {
+  preset: TrainingPresetName;
+  resolution: 192 | 256 | 384;
+  ae_dims: number;
+  e_dims: number;
+  d_dims: number;
+  total_steps: number;
+  batch_size: number;
+  lr: number;
+  stage_a_frac: number;
+  stage_b_frac: number;
+  stage_c_frac: number;
+  preview_interval: number;
+  checkpoint_interval: number;
+  eye_mouth_weight: number;
+  use_vgg_loss: boolean;
+  use_gan_loss: boolean;
+  use_arcface_loss: boolean;
+  extend_steps: number;
+  force_stage: "auto" | "A" | "B" | "C";
+}
+
+export interface SourceSampleReport {
+  filename: string;
+  relative_path: string;
+  source_kind: "photo" | "video_frame";
+  detected: boolean;
+  accepted: boolean;
+  det_score: number;
+  sharpness: number;
+  yaw_deg: number;
+  pitch_deg: number;
+  roll_deg: number;
+  mean_luma: number;
+  mouth_open: number;
+  smile_score: number;
+  eye_blink: number;
+  cluster_id: number;
+  reason: string;
+}
+
+export interface SourceDiversityReport {
+  dataset_id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+  photo_count: number;
+  video_frames_extracted: number;
+  accepted_count: number;
+  yaw_coverage: number;
+  pitch_coverage: number;
+  expression_coverage: number;
+  lighting_coverage: number;
+  overall_score: number;
+  readiness: "ready" | "fair" | "insufficient";
+  missing_tips: string[];
+  samples: SourceSampleReport[];
+}
+
+export interface TrainingMetricPoint {
+  step: number;
+  stage: "A" | "B" | "C";
+  total_loss: number;
+  src_loss?: number;
+  dst_loss?: number;
+  mask_loss?: number;
+  gan_loss?: number;
+  vgg_loss?: number;
+  lr?: number;
+}
+
+export interface TrainingRunMeta {
+  run_id: string;
+  project_id: string;
+  track_id: number;
+  source_dataset_id: string;
+  status: "queued" | "running" | "completed" | "failed" | "paused";
+  current_step: number;
+  target_steps: number;
+  current_stage: "A" | "B" | "C";
+  config: TrainingConfig;
+  trim_window: TrimWindow | null;
+  latest_loss: number | null;
+  latest_preview_rel_path: string | null;
+  preview_rel_paths: string[];
+  checkpoint_rel_path: string | null;
+  inference_rel_path: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TrainingRunDetailResponse extends TrainingRunMeta {
+  metrics: TrainingMetricPoint[];
+}
+
+export interface MergePreviewItem {
+  frame_idx: number;
+  pts_sec?: number;
+  swapped_rel_path: string | null;
+  compare_rel_path: string;
 }

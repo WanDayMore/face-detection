@@ -104,8 +104,11 @@ def concat_video_chunks_with_audio(
     chunk_paths: list[Path],
     output_path: Path | str,
     source_audio_video_path: Path | str | None = None,
+    *,
+    audio_start_sec: float = 0.0,
+    audio_end_sec: float | None = None,
 ) -> Path:
-    """Losslessly concatenate MP4 video chunks and remux the original audio stream."""
+    """Losslessly concatenate MP4 video chunks and remux the original audio stream (optionally trimmed)."""
     if not chunk_paths:
         raise ValueError("No video chunk paths provided for concatenation.")
 
@@ -165,17 +168,42 @@ def concat_video_chunks_with_audio(
                     out_container.mux(packet)
             pts_offset += max(1, max_end_pts)
 
-        # Copy or transcode audio stream
+        # Copy or transcode audio stream (with optional [audio_start_sec, audio_end_sec] slicing)
         if audio_in_container is not None and in_a is not None and out_a is not None:
+            trim_audio = audio_start_sec > 1e-4 or audio_end_sec is not None
             try:
                 if not reencode_audio:
+                    in_a_tb = in_a.time_base
+                    first_dts: int | None = None
+                    last_dts = -1
                     for packet in audio_in_container.demux(in_a):
                         if packet.dts is None:
                             continue
+                        if trim_audio and in_a_tb is not None:
+                            pkt_time = float((packet.pts if packet.pts is not None else packet.dts) * in_a_tb)
+                            pkt_dur = float((packet.duration or 0) * in_a_tb)
+                            if (pkt_time + pkt_dur) < audio_start_sec:
+                                continue
+                            if audio_end_sec is not None and pkt_time > audio_end_sec:
+                                break
+                            if first_dts is None:
+                                first_dts = packet.dts
+                            new_dts = max(0, packet.dts - first_dts)
+                            if new_dts <= last_dts:
+                                new_dts = last_dts + 1
+                            new_pts = max(new_dts, (packet.pts - first_dts) if packet.pts is not None else new_dts)
+                            packet.dts = new_dts
+                            packet.pts = new_pts
+                            last_dts = new_dts
                         packet.stream = out_a
                         out_container.mux(packet)
                 else:
                     for frame in audio_in_container.decode(in_a):
+                        if trim_audio and frame.time is not None:
+                            if frame.time < audio_start_sec:
+                                continue
+                            if audio_end_sec is not None and frame.time > audio_end_sec:
+                                break
                         frame.pts = None
                         for pkt in out_a.encode(frame):
                             out_container.mux(pkt)

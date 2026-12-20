@@ -217,3 +217,47 @@ def test_stage2_chunked_interrupt_resume_and_audio_preservation(synthetic_video:
     assert out_meta.frame_count == 60
     assert out_meta.has_audio is True
     assert ws.load_project(pid).stage2_status == "completed"
+    # Completed run clears checkpoint so a subsequent Stage 2 job runs fresh from frame 0
+    assert not ws.stage2_checkpoint_path(pid).exists()
+
+    fresh_swapper = _MockSwapper()
+    s2_fresh = Stage2Runner(ws, device="cpu", custom_swapper=fresh_swapper)
+    s2_fresh.run(pid, assignments=assigns, config=cfg)
+    assert fresh_swapper.swap_calls == 60
+
+
+def test_stage2_auto_fuses_pending_reference_set_on_worker(synthetic_video: Path, tmp_path: Path):
+    ws, pid = _seed_stage1_project(synthetic_video, tmp_path, "AutoFuseOnWorker")
+
+    # Simulate a reference set uploaded locally without buffalo_l cached (centroid_embedding=None)
+    rdir = ws.ref_set_dir(pid, "ref_pending")
+    rdir.mkdir(parents=True, exist_ok=True)
+    img = np.full((180, 180, 3), 130, dtype=np.uint8)
+    cv2.imwrite(str(rdir / "00_ref.png"), img)
+    ws.save_reference_set(
+        pid,
+        ReferenceSetMeta(
+            ref_set_id="ref_pending",
+            name="PendingLocalUpload",
+            photo_count=1,
+            accepted_count=0,
+            centroid_embedding=None,
+        ),
+    )
+
+    swapper = _MockSwapper()
+    runner = Stage2Runner(ws, device="cpu", custom_swapper=swapper, detector=_StubDetector())
+    out_mp4 = runner.run(
+        pid,
+        assignments=[
+            TrackSwapAssignment(track_id=1, enabled=True, mode="reference_set", ref_set_id="ref_pending")
+        ],
+        config=Stage2Config(chunk_frames=60, enhancer_backend="none"),
+    )
+    assert out_mp4.is_file()
+    assert swapper.swap_calls == 60
+    # Verify reference set metadata was updated & persisted with fused centroid
+    reloaded = ws.load_reference_set(pid, "ref_pending")
+    assert reloaded.accepted_count == 1
+    assert reloaded.centroid_embedding is not None and len(reloaded.centroid_embedding) == 512
+
