@@ -417,6 +417,9 @@ def models_download(
     """Download model weights into the shared workspace cache."""
     ws = WorkspaceManager(workspace or resolve_default_workspace())
     reg = ModelRegistry(ws.models_dir)
+    if key != "all" and key not in MODEL_SPECS:
+        valid = ", ".join(sorted(MODEL_SPECS.keys()))
+        raise typer.BadParameter(f"Unknown model key '{key}'. Valid keys: {valid}, all")
     keys = list(MODEL_SPECS.keys()) if key == "all" else [key]
     for k in keys:
         console.print(f"[cyan]Downloading {k}...[/cyan]")
