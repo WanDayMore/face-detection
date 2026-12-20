@@ -1,0 +1,95 @@
+"""Configuration and execution provider resolution for face_pipeline."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+DEFAULT_WORKSPACE_ENV = "FACE_PIPELINE_WORKSPACE"
+
+
+class Stage1Config(BaseModel):
+    """Configuration for Stage 1 detection, Re-ID tracking, and QA rendering."""
+
+    det_model_pack: str = Field(default="buffalo_l", description="InsightFace model pack name.")
+    det_size: tuple[int, int] = Field(default=(640, 640), description="Detector input size.")
+    det_thresh: float = Field(default=0.45, ge=0.1, le=0.99)
+    min_face_size: int = Field(default=32, ge=8)
+    expected_primary_faces: int = Field(default=2, ge=1, le=20)
+    reid_interval: int = Field(default=15, ge=1, description="Extract ArcFace every N frames per track.")
+    reid_similarity_thresh: float = Field(default=0.42, ge=0.1, le=0.95)
+    iou_match_thresh: float = Field(default=0.25, ge=0.05, le=0.95)
+    max_lost_frames: int = Field(default=45, ge=1)
+    max_gallery_size: int = Field(default=20, ge=3, le=100)
+    scene_cut_threshold: float = Field(default=0.42, ge=0.1, le=0.95)
+    low_confidence_thresh: float = Field(default=0.60, ge=0.1, le=0.99)
+    chunk_frames: int = Field(default=4500, ge=30, description="Frames per checkpointed chunk.")
+    render_annotated_qa: bool = Field(
+        default=True,
+        description="Render burned-in annotated QA MP4 with bboxes, confidence, and labels.",
+    )
+    qa_video_crf: int = Field(default=21, ge=12, le=32)
+
+
+class Stage2Config(BaseModel):
+    """Configuration for Stage 2A reference-image swapping and Stage 2B plugins."""
+
+    swapper_backend: str = Field(default="inswapper_128")
+    swapper_model_path: str | None = Field(default=None)
+    enhancer_backend: Literal["none", "gfpgan", "codeformer"] = Field(default="none")
+    enhancer_blend: float = Field(default=0.75, ge=0.0, le=1.0)
+    use_occlusion_mask: bool = Field(default=True)
+    color_transfer: bool = Field(default=True)
+    landmark_smoothing: float = Field(
+        default=0.35,
+        ge=0.0,
+        le=0.95,
+        description="Exponential smoothing factor (0 = off, higher = smoother).",
+    )
+    mask_feather_ratio: float = Field(default=0.12, ge=0.02, le=0.4)
+    chunk_frames: int = Field(default=1800, ge=30)
+    output_crf: int = Field(default=18, ge=10, le=30)
+    prefer_nvenc: bool = Field(default=True)
+
+
+class FacesetExportConfig(BaseModel):
+    """Configuration for Stage 2B aligned faceset export."""
+
+    track_ids: list[int] = Field(default_factory=list, description="Empty means all non-ignored tracks.")
+    image_size: Literal[256, 512] = Field(default=256)
+    sample_every_n: int = Field(default=3, ge=1)
+    min_det_score: float = Field(default=0.60, ge=0.1, le=0.99)
+    max_images_per_track: int = Field(default=1500, ge=10)
+    export_masks: bool = Field(default=True)
+
+
+def resolve_default_workspace() -> Path:
+    """Resolve the default workspace directory from env var or local fallback."""
+    env_val = os.environ.get(DEFAULT_WORKSPACE_ENV)
+    if env_val:
+        return Path(env_val).expanduser().resolve()
+    return (Path.cwd() / "workspace_data").resolve()
+
+
+def resolve_onnx_providers(device: Literal["auto", "cpu", "cuda"] = "auto") -> list[str]:
+    """Return available ONNX Runtime execution providers for the requested device."""
+    try:
+        import onnxruntime as ort
+
+        available = ort.get_available_providers()
+    except (ImportError, RuntimeError, OSError):
+        return ["CPUExecutionProvider"]
+
+    if device == "cpu":
+        return ["CPUExecutionProvider"]
+    if device == "cuda":
+        if "CUDAExecutionProvider" in available:
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        return ["CPUExecutionProvider"]
+    # auto
+    if "CUDAExecutionProvider" in available:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]

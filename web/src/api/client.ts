@@ -1,0 +1,227 @@
+import type {
+  FacesetExportConfig,
+  FrameWindowResponse,
+  JobSpec,
+  JobTarget,
+  JobType,
+  ProjectDetailResponse,
+  ProjectManifest,
+  ReferenceSetMeta,
+  Stage1Config,
+  Stage2Config,
+  TrackEditFile,
+  TrackEditOp,
+  TracksIndex,
+  TrackSwapAssignment,
+  WorkerHeartbeat,
+  WorkspaceInfo,
+} from "../types";
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body.detail) detail = body.detail;
+    } catch {
+      // Fallback to status text
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  // --- System & Workspace ---
+  health: () => requestJson<{ status: string; version: string; workspace: string }>("/api/health"),
+
+  getWorkspace: () => requestJson<WorkspaceInfo>("/api/workspace"),
+
+  switchWorkspace: (root: string) =>
+    requestJson<WorkspaceInfo>("/api/workspace", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root }),
+    }),
+
+  downloadModel: (key: string) =>
+    requestJson<{ key: string; status: string }>(`/api/workspace/models/${encodeURIComponent(key)}/download`, {
+      method: "POST",
+    }),
+
+  // --- Projects ---
+  listProjects: () => requestJson<{ projects: ProjectManifest[] }>("/api/projects"),
+
+  getProject: (projectId: string) =>
+    requestJson<ProjectDetailResponse>(`/api/projects/${encodeURIComponent(projectId)}`),
+
+  createProjectFromPath: (videoPath: string, name?: string, copyIntoWorkspace = true) =>
+    requestJson<ProjectManifest>("/api/projects/from-path", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        video_path: videoPath,
+        name: name || null,
+        copy_into_workspace: copyIntoWorkspace,
+      }),
+    }),
+
+  uploadProject: (file: File, name?: string) => {
+    const form = new FormData();
+    form.append("file", file);
+    if (name) form.append("name", name);
+    return requestJson<ProjectManifest>("/api/projects/upload", {
+      method: "POST",
+      body: form,
+    });
+  },
+
+  updateProject: (
+    projectId: string,
+    patch: {
+      name?: string;
+      notes?: string;
+      stage1_config?: Partial<Stage1Config>;
+      stage2_config?: Partial<Stage2Config>;
+      swap_assignments?: TrackSwapAssignment[];
+    },
+  ) =>
+    requestJson<ProjectManifest>(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }),
+
+  deleteProject: (projectId: string) =>
+    requestJson<{ deleted: boolean; project_id: string }>(`/api/projects/${encodeURIComponent(projectId)}`, {
+      method: "DELETE",
+    }),
+
+  // --- Reference Photo Sets ---
+  listReferenceSets: (projectId: string) =>
+    requestJson<{ reference_sets: ReferenceSetMeta[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/references`,
+    ),
+
+  uploadReferenceSet: (projectId: string, name: string, files: File[], analyze = true) => {
+    const form = new FormData();
+    form.append("name", name);
+    form.append("analyze", String(analyze));
+    for (const f of files) {
+      form.append("files", f);
+    }
+    return requestJson<ReferenceSetMeta>(`/api/projects/${encodeURIComponent(projectId)}/references`, {
+      method: "POST",
+      body: form,
+    });
+  },
+
+  reanalyzeReferenceSet: (projectId: string, refSetId: string) =>
+    requestJson<ReferenceSetMeta>(
+      `/api/projects/${encodeURIComponent(projectId)}/references/${encodeURIComponent(refSetId)}/analyze`,
+      { method: "POST" },
+    ),
+
+  deleteReferenceSet: (projectId: string, refSetId: string) =>
+    requestJson<{ deleted: boolean; ref_set_id: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/references/${encodeURIComponent(refSetId)}`,
+      { method: "DELETE" },
+    ),
+
+  // --- Media URLs ---
+  videoUrl: (projectId: string, kind: "source" | "qa" | "swapped", cacheBust?: string | number) => {
+    const base = `/api/projects/${encodeURIComponent(projectId)}/media/video/${kind}`;
+    return cacheBust !== undefined ? `${base}?v=${cacheBust}` : base;
+  },
+
+  assetUrl: (projectId: string, relPath: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/media/file/${relPath
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/")}`,
+
+  // --- Tracks & Non-Destructive Edits ---
+  getTracks: (projectId: string) =>
+    requestJson<{ index: TracksIndex | null; edits: TrackEditFile }>(
+      `/api/projects/${encodeURIComponent(projectId)}/tracks`,
+    ),
+
+  getFrameWindow: (projectId: string, startFrame: number, endFrame: number, dropIgnored = false) =>
+    requestJson<FrameWindowResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/tracks/frames?start_frame=${startFrame}&end_frame=${endFrame}&drop_ignored=${dropIgnored}`,
+    ),
+
+  appendTrackEdit: (projectId: string, op: Omit<TrackEditOp, "id" | "created_at">) =>
+    requestJson<{ operation: TrackEditOp; edits: TrackEditFile; index: TracksIndex }>(
+      `/api/projects/${encodeURIComponent(projectId)}/tracks/edits`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(op),
+      },
+    ),
+
+  replaceTrackEdits: (projectId: string, operations: TrackEditOp[]) =>
+    requestJson<{ edits: TrackEditFile; index: TracksIndex }>(
+      `/api/projects/${encodeURIComponent(projectId)}/tracks/edits`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ operations }),
+      },
+    ),
+
+  undoTrackEdit: (projectId: string) =>
+    requestJson<{ removed: TrackEditOp | null; edits: TrackEditFile; index: TracksIndex }>(
+      `/api/projects/${encodeURIComponent(projectId)}/tracks/edits/undo`,
+      { method: "POST" },
+    ),
+
+  // --- Jobs & SSE ---
+  listJobs: (projectId?: string) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    return requestJson<{ jobs: JobSpec[] }>(`/api/jobs${qs}`);
+  },
+
+  enqueueJob: (payload: {
+    project_id: string;
+    job_type: JobType;
+    target: JobTarget;
+    stage1_config?: Partial<Stage1Config>;
+    stage2_config?: Partial<Stage2Config>;
+    faceset_config?: Partial<FacesetExportConfig>;
+    swap_assignments?: TrackSwapAssignment[];
+  }) =>
+    requestJson<JobSpec>("/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  cancelJob: (jobId: string) =>
+    requestJson<JobSpec>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+    }),
+
+  subscribeJobEvents: (
+    onMessage: (data: {
+      jobs: JobSpec[];
+      workers: WorkerHeartbeat[];
+      colab_online: boolean;
+      local_online: boolean;
+    }) => void,
+    projectId?: string,
+  ): (() => void) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    const es = new EventSource(`/api/jobs/events/stream${qs}`);
+    es.onmessage = (ev) => {
+      try {
+        onMessage(JSON.parse(ev.data));
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+    return () => es.close();
+  },
+};

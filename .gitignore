@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+web/node_modules/
+web/dist/
+workspace_data/
+models_cache/
+*.mp4
+*.mkv
+*.mov
+*.onnx
+.env

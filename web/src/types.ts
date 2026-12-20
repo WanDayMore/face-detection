@@ -1,0 +1,275 @@
+export type JobType = "stage1_track" | "render_qa" | "stage2_swap" | "export_faceset";
+export type JobTarget = "any" | "local" | "colab";
+export type JobStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
+export type StageStatus = "not_started" | "queued" | "running" | "completed" | "failed";
+
+export interface VideoMetadata {
+  filename: string;
+  relative_path: string;
+  width: number;
+  height: number;
+  fps: number;
+  frame_count: number;
+  duration_sec: number;
+  has_audio: boolean;
+  video_codec: string;
+  audio_codec: string;
+}
+
+export interface Stage1Config {
+  det_model_pack: string;
+  det_size: [number, number];
+  det_thresh: number;
+  min_face_size: number;
+  expected_primary_faces: number;
+  reid_interval: number;
+  reid_similarity_thresh: number;
+  iou_match_thresh: number;
+  max_lost_frames: number;
+  max_gallery_size: number;
+  scene_cut_threshold: number;
+  low_confidence_thresh: number;
+  chunk_frames: number;
+  render_annotated_qa: boolean;
+  qa_video_crf: number;
+}
+
+export interface Stage2Config {
+  swapper_backend: string;
+  swapper_model_path: string | null;
+  enhancer_backend: "none" | "gfpgan" | "codeformer";
+  enhancer_blend: number;
+  use_occlusion_mask: boolean;
+  color_transfer: boolean;
+  landmark_smoothing: number;
+  mask_feather_ratio: number;
+  chunk_frames: number;
+  output_crf: number;
+  prefer_nvenc: boolean;
+}
+
+export interface FacesetExportConfig {
+  track_ids: number[];
+  image_size: 256 | 512;
+  sample_every_n: number;
+  min_det_score: number;
+  max_images_per_track: number;
+  export_masks: boolean;
+}
+
+export interface TrackSwapAssignment {
+  track_id: number;
+  enabled: boolean;
+  mode: "reference_set" | "trained_model";
+  ref_set_id: string | null;
+  trained_backend: string | null;
+  trained_model_path: string | null;
+}
+
+export interface ProjectManifest {
+  project_id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+  video: VideoMetadata;
+  stage1_config: Stage1Config;
+  stage2_config: Stage2Config;
+  stage1_status: StageStatus;
+  stage2_status: StageStatus;
+  annotated_qa_rel_path: string | null;
+  swapped_output_rel_path: string | null;
+  swap_assignments: TrackSwapAssignment[];
+  notes: string;
+}
+
+export interface FrameDetection {
+  track_id: number;
+  bbox: [number, number, number, number];
+  det_score: number;
+  kps: [number, number][];
+  reid_sim: number | null;
+  has_embedding: boolean;
+}
+
+export interface FrameRecord {
+  frame_idx: number;
+  pts_sec: number;
+  is_scene_cut: boolean;
+  faces: FrameDetection[];
+}
+
+export interface TrackSpan {
+  start_frame: number;
+  end_frame: number;
+  start_sec: number;
+  end_sec: number;
+  frame_count: number;
+}
+
+export interface TrackSummary {
+  track_id: number;
+  label: string;
+  role: "primary" | "minor";
+  ignored: boolean;
+  frame_count: number;
+  first_frame: number;
+  last_frame: number;
+  first_sec: number;
+  last_sec: number;
+  mean_det_score: number;
+  min_det_score: number;
+  median_box_area: number;
+  best_frame: number;
+  thumbnail_rel_path: string | null;
+  spans: TrackSpan[];
+}
+
+export interface WarningMarker {
+  frame_idx: number;
+  pts_sec: number;
+  kind: "low_confidence" | "scene_cut_handoff" | "overlap" | "track_birth";
+  track_ids: number[];
+  score: number | null;
+  message: string;
+}
+
+export interface TracksIndex {
+  version: number;
+  project_id: string;
+  total_frames: number;
+  fps: number;
+  chunk_frames: number;
+  chunk_files: string[];
+  tracks: TrackSummary[];
+  warnings: WarningMarker[];
+  updated_at: string;
+}
+
+export type TrackEditOpKind = "merge" | "ignore" | "rename" | "split" | "reassign_range";
+
+export interface TrackEditOp {
+  id: string;
+  op: TrackEditOpKind;
+  source_track_ids?: number[] | null;
+  target_track_id?: number | null;
+  track_id?: number | null;
+  ignored?: boolean | null;
+  label?: string | null;
+  at_frame?: number | null;
+  new_track_id?: number | null;
+  source_track_id?: number | null;
+  start_frame?: number | null;
+  end_frame?: number | null;
+  created_at?: string;
+}
+
+export interface TrackEditFile {
+  version: number;
+  operations: TrackEditOp[];
+  updated_at: string;
+}
+
+export interface ReferencePhotoReport {
+  filename: string;
+  relative_path: string;
+  detected: boolean;
+  det_score: number;
+  face_size: number;
+  sharpness: number;
+  similarity_to_centroid: number | null;
+  accepted: boolean;
+  reason: string;
+}
+
+export interface ReferenceSetMeta {
+  ref_set_id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+  photo_count: number;
+  accepted_count: number;
+  photos: ReferencePhotoReport[];
+  centroid_embedding: number[] | null;
+}
+
+export interface JobSpec {
+  job_id: string;
+  project_id: string;
+  job_type: JobType;
+  target: JobTarget;
+  status: JobStatus;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  updated_at: string;
+  worker_id: string | null;
+  worker_device: string | null;
+  progress: number;
+  current_chunk: number;
+  total_chunks: number;
+  processed_frames: number;
+  total_frames: number;
+  fps: number;
+  message: string;
+  error: string | null;
+}
+
+export interface WorkerHeartbeat {
+  worker_id: string;
+  target: JobTarget;
+  hostname: string;
+  device: string;
+  gpu_name: string | null;
+  status: "idle" | "busy" | "offline";
+  current_job_id: string | null;
+  updated_at: string;
+  age_sec: number;
+  online: boolean;
+}
+
+export interface ModelStatusItem {
+  key: string;
+  filename: string;
+  stage: string;
+  description: string;
+  size_mb_approx: number;
+  license_note: string;
+  optional: boolean;
+  installed: boolean;
+  path: string;
+  size_bytes?: number;
+}
+
+export interface SwapperBackendInfo {
+  name: string;
+  input_size: number;
+  supports_multi_reference: boolean;
+  requires_trained_checkpoint: boolean;
+}
+
+export interface WorkspaceInfo {
+  root: string;
+  models_dir: string;
+  colab_online: boolean;
+  local_online: boolean;
+  workers: WorkerHeartbeat[];
+  models: ModelStatusItem[];
+  downloads: Record<string, { status: string; downloaded?: number; total?: number; error?: string | null }>;
+  swapper_backends: SwapperBackendInfo[];
+}
+
+export interface ProjectDetailResponse {
+  project: ProjectManifest;
+  has_tracks: boolean;
+  track_count: number;
+  edit_count: number;
+  reference_sets: ReferenceSetMeta[];
+}
+
+export interface FrameWindowResponse {
+  start_frame: number;
+  end_frame: number;
+  labels: Record<string, string>;
+  ignored_tracks: number[];
+  frames: FrameRecord[];
+}
