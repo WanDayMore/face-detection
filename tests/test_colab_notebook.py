@@ -35,8 +35,15 @@ def test_colab_notebook_nbformat_ast_and_cli_flags():
     combined = "\n".join(all_sources)
     assert "drive.mount" in combined
     assert "face_pipeline[colab]" in combined or "[colab]" in combined
+    assert "float4_e2m1fn" in combined
+    assert "onnxruntime-gpu" in combined
     for flag in ("--workspace", "--target", "--device", "--worker-id", "--poll-interval"):
         assert flag in combined
+
+    # Ensure pyproject.toml allows NumPy 2.x alongside ml_dtypes>=0.5.4 (float4_e2m1fn)
+    pyproject_text = (NOTEBOOK_PATH.parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+    assert "numpy>=1.26,<3.0" in pyproject_text
+    assert "ml_dtypes>=0.5.4" in pyproject_text
 
     # Confirm CLI `worker --help` actually accepts every flag referenced by the notebook
     runner = CliRunner()
