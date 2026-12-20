@@ -50,37 +50,41 @@ def priority_weighted_recon_loss(
     priority_map: torch.Tensor,
 ) -> torch.Tensor:
     """Priority-weighted Multi-Scale SSIM + L1 reconstruction loss focusing 3x on eyes/lips/mouth."""
-    # Combined spatial weight: face mask * 478-pt eye/mouth priority + gentle background anchor (0.15)
-    weight = (mask * priority_map) + 0.15
-    norm = weight.mean().clamp(min=1e-4)
+    # Run SSIM/L1 in float32 outside autocast to avoid fp16 variance underflow/NaN
+    with torch.amp.autocast(pred_rgb.device.type, enabled=False):
+        px = pred_rgb.float()
+        py = tgt_rgb.float()
+        weight = (mask.float() * priority_map.float()) + 0.15
+        norm = weight.mean().clamp(min=1e-4)
 
-    l1 = (torch.abs(pred_rgb - tgt_rgb).mean(dim=1, keepdim=True) * weight).mean() / norm
+        l1 = (torch.abs(px - py).mean(dim=1, keepdim=True) * weight).mean() / norm
 
-    # 3-scale MS-SSIM weighted by priority mask
-    dssim_total = torch.tensor(0.0, device=pred_rgb.device, dtype=pred_rgb.dtype)
-    px, py, pw = pred_rgb, tgt_rgb, weight
-    for scale_w in (0.5, 0.3, 0.2):
-        if px.shape[-1] < 16 or px.shape[-2] < 16:
-            break
-        s_map = 1.0 - ssim_map(px, py, window_size=7)
-        dssim_total = dssim_total + scale_w * ((s_map * pw).mean() / pw.mean().clamp(min=1e-4))
-        px = F.avg_pool2d(px, 2)
-        py = F.avg_pool2d(py, 2)
-        pw = F.avg_pool2d(pw, 2)
+        # 3-scale MS-SSIM weighted by priority mask
+        dssim_total = torch.tensor(0.0, device=px.device, dtype=torch.float32)
+        pw = weight
+        for scale_w in (0.5, 0.3, 0.2):
+            if px.shape[-1] < 16 or px.shape[-2] < 16:
+                break
+            s_map = 1.0 - ssim_map(px, py, window_size=7)
+            dssim_total = dssim_total + scale_w * ((s_map * pw).mean() / pw.mean().clamp(min=1e-4))
+            px = F.avg_pool2d(px, 2)
+            py = F.avg_pool2d(py, 2)
+            pw = F.avg_pool2d(pw, 2)
 
-    return 0.65 * dssim_total + 0.35 * l1
+        return 0.65 * dssim_total + 0.35 * l1
 
 
 def mask_bce_dice_loss(pred_mask: torch.Tensor, tgt_mask: torch.Tensor) -> torch.Tensor:
-    """Combined BCE + soft Dice loss for crisp segmentation mask head."""
-    # Force float32 for numeric stability under AMP autocast
-    p = pred_mask.float().clamp(1e-5, 1.0 - 1e-5)
-    t = tgt_mask.float().clamp(0.0, 1.0)
-    bce = F.binary_cross_entropy(p, t)
-    inter = (p * t).sum(dim=(1, 2, 3))
-    denom = p.sum(dim=(1, 2, 3)) + t.sum(dim=(1, 2, 3)) + 1e-5
-    dice = 1.0 - ((2.0 * inter + 1e-5) / denom).mean()
-    return 0.5 * bce + 0.5 * dice
+    """Combined BCE + soft Dice loss for crisp segmentation mask head (AMP autocast-safe)."""
+    # Disable AMP autocast explicitly because PyTorch forbids F.binary_cross_entropy while autocast is active
+    with torch.amp.autocast(pred_mask.device.type, enabled=False):
+        p = pred_mask.float().clamp(1e-5, 1.0 - 1e-5)
+        t = tgt_mask.float().clamp(0.0, 1.0)
+        bce = F.binary_cross_entropy(p, t)
+        inter = (p * t).sum(dim=(1, 2, 3))
+        denom = p.sum(dim=(1, 2, 3)) + t.sum(dim=(1, 2, 3)) + 1e-5
+        dice = 1.0 - ((2.0 * inter + 1e-5) / denom).mean()
+        return 0.5 * bce + 0.5 * dice
 
 
 def hinge_discriminator_loss(real_logits: torch.Tensor, fake_logits: torch.Tensor) -> torch.Tensor:

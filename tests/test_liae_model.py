@@ -68,3 +68,20 @@ def test_liae_backward_patchgan_and_priority_losses():
     # Verify EMA moved smoothly toward updated model weights
     s_param = next(ema.shadow.parameters())
     assert not torch.allclose(s_param, w_before)
+
+
+def test_losses_are_amp_autocast_safe():
+    """Verify MS-SSIM/L1 and Mask BCE+Dice run cleanly inside torch.amp.autocast without RuntimeError."""
+    model = LIAEUDModel(resolution=192, ae_dims=128, e_dims=16, d_dims=16)
+    x = torch.rand(2, 3, 192, 192)
+    mask = torch.rand(2, 1, 192, 192)
+    prio = torch.ones(2, 1, 192, 192)
+
+    with torch.amp.autocast("cpu", enabled=True, dtype=torch.bfloat16):
+        s_rgb, s_mask = model.forward_source(x)
+        loss_recon = priority_weighted_recon_loss(s_rgb, x, mask, prio)
+        loss_mask = mask_bce_dice_loss(s_mask, mask)
+        total = loss_recon + 0.35 * loss_mask
+
+    assert torch.isfinite(total)
+    total.backward()
