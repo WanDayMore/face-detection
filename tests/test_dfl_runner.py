@@ -307,3 +307,94 @@ def test_dfl_sitecustomize_shims_headless_input_and_error_capture(tmp_path: Path
             [sys.executable, "-c", "raise ValueError('Simulated DFL S3FD traceback')"],
             cwd=tmp_path,
         )
+
+
+class _DummyInteract:
+    """Top-level dummy replicating DeepFaceLab's `InteractUnix` singleton for ForkingPickler testing."""
+
+    def input_skip_pending(self) -> None:
+        raise RuntimeError("Should have been replaced by headless no-op")
+
+
+def test_dfl_driver_interact_pickling_model_prefix_and_structural_option_preservation(tmp_path: Path):
+    import io
+    import pickle
+    from multiprocessing.reduction import ForkingPickler
+
+    from face_pipeline.dfl.dfl_headless_driver import (
+        _patch_interact_object,
+        _patch_saehd_options_dat,
+        _resolve_or_normalize_model_name,
+    )
+
+    # 1. Patched interact singleton MUST be picklable by multiprocessing ForkingPickler (spawn start method)
+    dummy_io = _DummyInteract()
+    _patch_interact_object(
+        dummy_io,
+        {"resolution": 256, "face_type": "wf", "archi": "liae-udt", "batch_size": 16, "eyes_mouth_prio": True},
+    )
+    dummy_io.input_skip_pending()  # Must be a clean no-op
+    assert dummy_io.input_int("Resolution ( 64-640 ) : ", 128) == 256  # type: ignore[attr-defined]
+    assert dummy_io.input_str("Face type ( h/mf/f/wf/head ) : ", "f") == "wf"  # type: ignore[attr-defined]
+
+    buf = io.BytesIO()
+    ForkingPickler(buf).dump(dummy_io)
+    restored = pickle.loads(buf.getvalue())
+    assert isinstance(restored, _DummyInteract)
+
+    # 2. Pretrained model prefix resolution (`<prefix>_SAEHD_data.dat` & bare `SAEHD_data.dat`)
+    m_prefixed = tmp_path / "m_prefixed"
+    m_prefixed.mkdir()
+    (m_prefixed / "RTM_WF_256_SAEHD_data.dat").write_bytes(b"x")
+    assert _resolve_or_normalize_model_name(m_prefixed) == "RTM_WF_256"
+
+    m_bare = tmp_path / "m_bare"
+    m_bare.mkdir()
+    (m_bare / "SAEHD_data.dat").write_bytes(b"x")
+    (m_bare / "SAEHD_encoder.npy").write_bytes(b"y")
+    assert _resolve_or_normalize_model_name(m_bare) == "new"
+    assert (m_bare / "new_SAEHD_data.dat").is_file()
+    assert (m_bare / "new_SAEHD_encoder.npy").is_file()
+
+    # 3. _patch_saehd_options_dat preserves baked-in structural weight-shape keys while updating curriculum options
+    m_opts = tmp_path / "m_opts"
+    m_opts.mkdir()
+    dat_file = m_opts / "RTM_WF_256_SAEHD_data.dat"
+    with open(dat_file, "wb") as fh:
+        pickle.dump(
+            {
+                "iter": 12_500_000,
+                "options": {
+                    "resolution": 256,
+                    "archi": "liae-udt",
+                    "face_type": "wf",
+                    "ae_dims": 384,
+                    "e_dims": 96,
+                    "d_dims": 96,
+                    "d_mask_dims": 32,
+                    "pretrain": True,
+                    "batch_size": 4,
+                    "random_warp": False,
+                },
+            },
+            fh,
+        )
+    _patch_saehd_options_dat(
+        m_opts,
+        {
+            "resolution": 224,  # Must NOT overwrite existing 256 weight shape!
+            "archi": "liae-ud",  # Must NOT overwrite existing liae-udt weight shape!
+            "batch_size": 16,
+            "random_warp": True,
+            "gan_power": 0.1,
+        },
+    )
+    with open(dat_file, "rb") as fh:
+        patched = pickle.load(fh)
+    assert patched["options"]["resolution"] == 256
+    assert patched["options"]["archi"] == "liae-udt"
+    assert patched["options"]["ae_dims"] == 384
+    assert patched["options"]["pretrain"] is False
+    assert patched["options"]["batch_size"] == 16
+    assert patched["options"]["random_warp"] is True
+    assert patched["options"]["gan_power"] == 0.1

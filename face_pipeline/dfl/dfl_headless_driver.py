@@ -13,6 +13,7 @@ import os
 import pickle
 import queue
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -22,6 +23,14 @@ from typing import Any
 
 import cv2
 import numpy as np
+
+# Module-level stage options read by top-level picklable `InteractBase` method overrides
+_ACTIVE_STAGE_OPTIONS: dict[str, Any] = {}
+
+# Structural keys whose values define `.npy` weight tensor shapes in an already-saved `*_SAEHD_data.dat`
+_STRUCTURAL_SAEHD_KEYS: frozenset[str] = frozenset(
+    {"resolution", "face_type", "archi", "ae_dims", "e_dims", "d_dims", "d_mask_dims"}
+)
 
 
 def _apply_numpy_compat_shims() -> None:
@@ -67,8 +76,33 @@ def _seed_pretrained_weights(pretrained_dir: Path | None, model_dir: Path) -> bo
     return copied > 0
 
 
+def _resolve_or_normalize_model_name(model_dir: Path) -> str:
+    """Resolve `force_model_name` matching `<prefix>_SAEHD_data.dat` so DFL loads pretrained weights instead of first-run.
+
+    In DeepFaceLab `ModelBase`, `get_model_name()` returns `f"{model_name}_SAEHD"` and looks for
+    `f"{model_name}_SAEHD_data.dat"`. Community pretrained archives use prefixes like `new_SAEHD_data.dat`
+    or `RTM_WF_256_SAEHD_data.dat` (or unprefixed `SAEHD_data.dat`).
+    """
+    prefixed = sorted(model_dir.glob("*_SAEHD_data.dat"))
+    if prefixed:
+        name = prefixed[0].name
+        prefix = name[: -len("_SAEHD_data.dat")]
+        if prefix:
+            return prefix
+
+    bare_dat = model_dir / "SAEHD_data.dat"
+    if bare_dat.is_file():
+        for p in list(model_dir.glob("SAEHD_*")):
+            target = model_dir / f"new_{p.name}"
+            if not target.exists():
+                os.replace(p, target)
+        return "new"
+
+    return "new"
+
+
 def _patch_saehd_options_dat(model_dir: Path, stage_options: dict[str, Any]) -> None:
-    """Inject stage-specific SAEHD hyperparameters directly into `*_SAEHD_data.dat` if present."""
+    """Inject stage-specific runtime/curriculum options into `*_SAEHD_data.dat` while preserving weight-shape keys."""
     dat_files = sorted(model_dir.glob("*SAEHD_data.dat"))
     for dat_path in dat_files:
         try:
@@ -77,8 +111,15 @@ def _patch_saehd_options_dat(model_dir: Path, stage_options: dict[str, Any]) -> 
             if isinstance(data, dict):
                 opts = data.get("options")
                 if isinstance(opts, dict):
-                    opts.update(stage_options)
+                    for k, v in stage_options.items():
+                        # Never overwrite structural tensor-shape keys that already exist in saved weights
+                        if k in _STRUCTURAL_SAEHD_KEYS and k in opts and opts[k] is not None:
+                            continue
+                        opts[k] = v
+                    opts["pretrain"] = False
                     data["options"] = opts
+                    if int(data.get("iter", 0) or 0) <= 0 and any(model_dir.glob("*.npy")):
+                        data["iter"] = 1
                     tmp = dat_path.with_suffix(".dat.tmp")
                     with open(tmp, "wb") as out_fh:
                         pickle.dump(data, out_fh)
@@ -87,19 +128,119 @@ def _patch_saehd_options_dat(model_dir: Path, stage_options: dict[str, Any]) -> 
             print(f"[dfl_headless_driver] Warning: could not patch {dat_path.name}: {exc}", flush=True)
 
 
+# --- Top-level picklable `InteractBase` overrides (zero local lambdas/closures!) ---
+
+
+def _lookup_prompt_override(prompt: str, default_value: Any) -> Any:
+    p = (prompt or "").strip().lower()
+    opts = _ACTIVE_STAGE_OPTIONS
+    if not opts:
+        return default_value
+    mapping: tuple[tuple[str, str], ...] = (
+        ("resolution", "resolution"),
+        ("face type", "face_type"),
+        ("ae architecture", "archi"),
+        ("batch_size", "batch_size"),
+        ("batch size", "batch_size"),
+        ("models and optimizers on gpu", "models_opt_on_gpu"),
+        ("eyes and mouth priority", "eyes_mouth_prio"),
+        ("uniform yaw", "uniform_yaw"),
+        ("blur out mask", "blur_out_mask"),
+        ("adabelief", "adabelief"),
+        ("use learning rate dropout", "lr_dropout"),
+        ("enable random warp", "random_warp"),
+        ("random hue/saturation/light", "random_hsv_power"),
+        ("true face power", "true_face_power"),
+        ("gan power", "gan_power"),
+        ("gan patch size", "gan_patch_size"),
+        ("gan dimensions", "gan_dims"),
+        ("color transfer for src", "ct_mode"),
+        ("clip grad", "clipgrad"),
+        ("enable pretraining", "pretrain"),
+    )
+    for needle, key in mapping:
+        if needle in p and key in opts:
+            return opts[key]
+    if "autobackup" in p or "write preview history" in p or "target iteration" in p:
+        return default_value
+    return default_value
+
+
+def _io_input_skip_pending(self: Any) -> None:
+    _ = self
+
+
+def _io_input_bool(self: Any, s: str, default_value: bool, help_message: str | None = None) -> bool:
+    _ = help_message
+    val = _lookup_prompt_override(s, default_value)
+    if isinstance(val, str):
+        return val.lower() in {"y", "yes", "true", "1"}
+    return bool(val)
+
+
+def _io_input_int(
+    self: Any,
+    s: str,
+    default_value: int,
+    valid_list: Any = None,
+    valid_range: Any = None,
+    add_info: str | None = None,
+    help_message: str | None = None,
+) -> int:
+    _ = (valid_list, valid_range, add_info, help_message)
+    return int(_lookup_prompt_override(s, default_value))
+
+
+def _io_input_number(
+    self: Any,
+    s: str,
+    default_value: float,
+    valid_list: Any = None,
+    valid_range: Any = None,
+    add_info: str | None = None,
+    help_message: str | None = None,
+) -> float:
+    _ = (valid_list, valid_range, add_info, help_message)
+    return float(_lookup_prompt_override(s, default_value))
+
+
+def _io_input_str(
+    self: Any,
+    s: str,
+    default_value: str | None = None,
+    valid_list: Any = None,
+    allow_empty: bool = True,
+    help_message: str | None = None,
+) -> str:
+    _ = (allow_empty, help_message)
+    val = str(_lookup_prompt_override(s, default_value if default_value is not None else ""))
+    if valid_list and val not in valid_list and default_value in valid_list:
+        return str(default_value)
+    return val
+
+
+def _io_input_process_key(self: Any, *args: Any, **kwargs: Any) -> None:
+    _ = (self, args, kwargs)
+
+
+def _patch_interact_object(io_mod: Any, stage_options: dict[str, Any]) -> None:
+    """Patch `InteractBase` methods at the class level using top-level functions so `io_mod` remains 100% picklable."""
+    _ACTIVE_STAGE_OPTIONS.clear()
+    _ACTIVE_STAGE_OPTIONS.update(stage_options)
+    cls = type(io_mod)
+    cls.input_skip_pending = _io_input_skip_pending
+    cls.input_bool = _io_input_bool
+    cls.input_int = _io_input_int
+    cls.input_number = _io_input_number
+    cls.input_str = _io_input_str
+    cls.input_process_key = _io_input_process_key
+
+
 def _install_non_interactive_io(stage_options: dict[str, Any]) -> None:
-    """Patch DeepFaceLab's interactive console prompts so training never blocks on stdin."""
+    """Patch DeepFaceLab's `core.interact.interact` singleton safely for Linux `spawn` multiprocessing."""
     from core.interact import interact as io_mod  # type: ignore[import-not-found]
 
-    io_mod.input_bool = lambda _s, default_value, help_message=None: bool(default_value)
-    io_mod.input_int = lambda _s, default_value, valid_list=None, valid_range=None, add_info=None, help_message=None: int(default_value)
-    io_mod.input_number = lambda _s, default_value, valid_list=None, valid_range=None, add_info=None, help_message=None: float(default_value)
-    io_mod.input_str = lambda _s, default_value=None, valid_list=None, allow_empty=True, help_message=None: str(
-        default_value if default_value is not None else ""
-    )
-    io_mod.input_process_key = lambda *args, **kwargs: None
-    # Expose stage_options for any custom DFL fork reading default options
-    io_mod.headless_stage_options = dict(stage_options)
+    _patch_interact_object(io_mod, stage_options)
 
 
 def _save_preview_png(model: Any, dest_path: Path, step: int, target_steps: int, stage: str, loss_val: float) -> bool:
@@ -139,7 +280,7 @@ def _save_preview_png(model: Any, dest_path: Path, step: int, target_steps: int,
 
 
 def _export_dfm_atomic(model: Any, model_dir: Path, dfm_output_path: Path) -> bool:
-    """Invoke DFL's `export_dfm()` and atomically copy the newest `.dfm` file to `dfm_output_path`."""
+    """Invoke DFL's `export_dfm()` at end-of-segment and atomically copy the newest `.dfm` to `dfm_output_path`."""
     try:
         if hasattr(model, "export_dfm"):
             model.export_dfm()
@@ -205,7 +346,8 @@ class _BackgroundDriveSync:
             self._thread = None
 
 
-def run_driver(cfg: dict[str, Any]) -> None:
+def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
+    """Execute a single Stage A / B / C segment in a clean TensorFlow graph and export `.dfm` on completion."""
     os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
     os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
     os.environ.setdefault("TF_GPU_THREAD_MODE", "gpu_private")
@@ -227,6 +369,7 @@ def run_driver(cfg: dict[str, Any]) -> None:
 
     previews_dir.mkdir(parents=True, exist_ok=True)
     _seed_pretrained_weights(pretrained_dir, model_dir)
+    resolved_model_name = _resolve_or_normalize_model_name(model_dir)
 
     try:
         multiprocessing.set_start_method("spawn", force=True)
@@ -250,95 +393,115 @@ def run_driver(cfg: dict[str, Any]) -> None:
     preview_interval = max(1, int(cfg.get("preview_interval", 1000)))
     checkpoint_interval = max(1, int(cfg.get("checkpoint_interval", 1000)))
     metric_interval = max(1, min(50, preview_interval))
-    stage_segments: list[dict[str, Any]] = cfg["stage_segments"]
+
+    stage_name = str(seg["stage"])
+    seg_end_step = int(seg["end_step"])
+    stage_options = dict(seg["options"])
 
     try:
-        for seg in stage_segments:
-            stage_name = str(seg["stage"])
-            seg_end_step = int(seg["end_step"])
-            stage_options = dict(seg["options"])
+        _patch_saehd_options_dat(model_dir, stage_options)
+        _install_non_interactive_io(stage_options)
 
-            _patch_saehd_options_dat(model_dir, stage_options)
-            _install_non_interactive_io(stage_options)
+        saehd_cls = dfl_models.import_model("SAEHD")
+        model = saehd_cls(
+            is_training=True,
+            saved_models_path=model_dir,
+            training_data_src_path=src_aligned,
+            training_data_dst_path=dst_aligned,
+            no_preview=True,
+            force_model_name=resolved_model_name,
+            force_gpu_idxs=[0] if cfg.get("use_gpu", True) else [],
+            cpu_only=not cfg.get("use_gpu", True),
+            silent_start=True,
+            debug=False,
+        )
+        if hasattr(model, "options") and isinstance(model.options, dict):
+            for k, v in stage_options.items():
+                if k in _STRUCTURAL_SAEHD_KEYS and k in model.options and model.options[k] is not None:
+                    continue
+                model.options[k] = v
 
-            saehd_cls = dfl_models.import_model("SAEHD")
-            model = saehd_cls(
-                is_training=True,
-                saved_models_path=model_dir,
-                training_data_src_path=src_aligned,
-                training_data_dst_path=dst_aligned,
-                no_preview=True,
-                force_model_name="SAEHD",
-                force_gpu_idxs=[0] if cfg.get("use_gpu", True) else [],
-                cpu_only=not cfg.get("use_gpu", True),
-                silent_start=True,
-                debug=False,
-            )
-            # Ensure active stage options override loaded options cleanly
-            if hasattr(model, "options") and isinstance(model.options, dict):
-                model.options.update(stage_options)
+        steps_in_seg = max(0, seg_end_step - int(seg.get("start_step", 0)))
+        done_in_seg = 0
+        t0 = time.perf_counter()
 
-            steps_in_seg = max(0, seg_end_step - int(seg.get("start_step", 0)))
-            done_in_seg = 0
-            t0 = time.perf_counter()
+        try:
+            while done_in_seg < steps_in_seg:
+                step_num = int(seg["start_step"]) + done_in_seg + 1
+                res = model.train_one_iter()
+                done_in_seg += 1
 
-            try:
-                while done_in_seg < steps_in_seg:
-                    step_num = int(seg["start_step"]) + done_in_seg + 1
-                    res = model.train_one_iter()
-                    done_in_seg += 1
+                src_loss = 0.0
+                dst_loss = 0.0
+                if isinstance(res, tuple) and len(res) >= 2:
+                    losses = res[1] if isinstance(res[1], (list, tuple)) else res
+                    if len(losses) >= 2:
+                        src_loss = float(losses[0])
+                        dst_loss = float(losses[1])
+                total_loss = src_loss + dst_loss
 
-                    # Parse DFL loss tuple (iter, time, src_loss, dst_loss)
-                    src_loss = 0.0
-                    dst_loss = 0.0
-                    if isinstance(res, tuple) and len(res) >= 2:
-                        losses = res[1] if isinstance(res[1], (list, tuple)) else res
-                        if len(losses) >= 2:
-                            src_loss = float(losses[0])
-                            dst_loss = float(losses[1])
-                    total_loss = src_loss + dst_loss
+                is_final = step_num == target_steps
+                if step_num % metric_interval == 0 or step_num % preview_interval == 0 or is_final:
+                    rec = {
+                        "step": step_num,
+                        "stage": stage_name,
+                        "total_loss": round(total_loss, 5),
+                        "src_loss": round(src_loss, 5),
+                        "dst_loss": round(dst_loss, 5),
+                        "elapsed_sec": round(time.perf_counter() - t0, 2),
+                    }
+                    with open(metrics_path, "a", encoding="utf-8") as mfh:
+                        mfh.write(json.dumps(rec) + "\n")
+                        mfh.flush()
+                    drive_sync.sync_file(metrics_path, "metrics.jsonl")
 
-                    is_final = step_num == target_steps
-                    if step_num % metric_interval == 0 or step_num % preview_interval == 0 or is_final:
-                        rec = {
-                            "step": step_num,
-                            "stage": stage_name,
-                            "total_loss": round(total_loss, 5),
-                            "src_loss": round(src_loss, 5),
-                            "dst_loss": round(dst_loss, 5),
-                            "elapsed_sec": round(time.perf_counter() - t0, 2),
-                        }
-                        with open(metrics_path, "a", encoding="utf-8") as mfh:
-                            mfh.write(json.dumps(rec) + "\n")
-                            mfh.flush()
-                        drive_sync.sync_file(metrics_path, "metrics.jsonl")
+                if step_num % preview_interval == 0 or is_final:
+                    prev_name = f"step_{step_num:06d}.png"
+                    if _save_preview_png(
+                        model,
+                        previews_dir / prev_name,
+                        step=step_num,
+                        target_steps=target_steps,
+                        stage=stage_name,
+                        loss_val=total_loss,
+                    ):
+                        drive_sync.sync_file(previews_dir / prev_name, f"previews/{prev_name}")
 
-                    if step_num % preview_interval == 0 or is_final:
-                        prev_name = f"step_{step_num:06d}.png"
-                        if _save_preview_png(
-                            model,
-                            previews_dir / prev_name,
-                            step=step_num,
-                            target_steps=target_steps,
-                            stage=stage_name,
-                            loss_val=total_loss,
-                        ):
-                            drive_sync.sync_file(previews_dir / prev_name, f"previews/{prev_name}")
-
-                    if step_num % checkpoint_interval == 0 or is_final:
-                        model.save()
-                        _export_dfm_atomic(model, model_dir, dfm_output_path)
-                        drive_sync.sync_dir(model_dir, "dfl_workspace/model")
-                        drive_sync.sync_file(dfm_output_path, "model.dfm")
-            finally:
-                model.save()
-                _export_dfm_atomic(model, model_dir, dfm_output_path)
-                drive_sync.sync_dir(model_dir, "dfl_workspace/model")
-                drive_sync.sync_file(dfm_output_path, "model.dfm")
-                if hasattr(model, "finalize"):
-                    model.finalize()
+                if step_num % checkpoint_interval == 0 and not is_final:
+                    model.save()
+                    drive_sync.sync_dir(model_dir, "dfl_workspace/model")
+        finally:
+            model.save()
+            _export_dfm_atomic(model, model_dir, dfm_output_path)
+            drive_sync.sync_dir(model_dir, "dfl_workspace/model")
+            drive_sync.sync_file(dfm_output_path, "model.dfm")
+            if hasattr(model, "finalize"):
+                model.finalize()
     finally:
         drive_sync.close()
+
+
+def run_driver(cfg: dict[str, Any]) -> None:
+    stage_segments: list[dict[str, Any]] = cfg["stage_segments"]
+    if not stage_segments:
+        return
+    if len(stage_segments) == 1:
+        _run_single_segment(cfg, stage_segments[0])
+        return
+
+    # Run each stage segment (Stage A -> B -> C) in its own fresh subprocess so TensorFlow 1 graph
+    # variable scopes (e.g. Stage B enabling GAN discriminator) and CUDA VRAM reset 100% cleanly.
+    model_dir = Path(cfg["model_dir"])
+    model_dir.mkdir(parents=True, exist_ok=True)
+    for idx, seg in enumerate(stage_segments):
+        seg_cfg = dict(cfg)
+        seg_cfg["stage_segments"] = [seg]
+        seg_cfg_path = model_dir.parent / f"driver_segment_{idx}_{seg['stage']}.json"
+        _atomic_write_bytes(seg_cfg_path, json.dumps(seg_cfg, indent=2).encode("utf-8"))
+        subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--config", str(seg_cfg_path)],
+            check=True,
+        )
 
 
 def main() -> None:

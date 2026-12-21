@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -312,6 +314,8 @@ class DFLTrainerRunner:
             cmd = [str(py_bin), str(self._driver_script), "--config", str(driver_cfg_path)]
             logger.info("Launching isolated DFL headless trainer: %s", " ".join(cmd))
             t_start = time.perf_counter()
+            driver_log_path = dfl_ws / "driver.log"
+            tail_lines: collections.deque[str] = collections.deque(maxlen=60)
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(repo_dir),
@@ -323,6 +327,26 @@ class DFLTrainerRunner:
                 encoding="utf-8",
                 errors="replace",
             )
+
+            def _drain_driver_stdout() -> None:
+                if proc.stdout is None:
+                    return
+                try:
+                    with open(driver_log_path, "a", encoding="utf-8", errors="replace") as log_fh:
+                        for raw_line in proc.stdout:
+                            tail_lines.append(raw_line.rstrip("\r\n"))
+                            log_fh.write(raw_line)
+                            log_fh.flush()
+                except OSError:
+                    for raw_line in proc.stdout:
+                        tail_lines.append(raw_line.rstrip("\r\n"))
+
+            drain_thread = threading.Thread(
+                target=_drain_driver_stdout,
+                name=f"dfl-stdout-{run_id}",
+                daemon=True,
+            )
+            drain_thread.start()
 
             last_step_seen = start_step
             while proc.poll() is None:
@@ -360,9 +384,11 @@ class DFLTrainerRunner:
                             )
                 time.sleep(poll_interval_sec)
 
-            out_log = proc.stdout.read() if proc.stdout else ""
+            drain_thread.join(timeout=10.0)
+            if using_scratch and driver_log_path.is_file():
+                copy_file_atomic(driver_log_path, drive_dfl_ws / "driver.log")
             if proc.returncode != 0:
-                tail = "\n".join(out_log.splitlines()[-30:])
+                tail = "\n".join(tail_lines)
                 raise RuntimeError(
                     f"DFL headless trainer exited with code {proc.returncode}:\n{tail}"
                 )
