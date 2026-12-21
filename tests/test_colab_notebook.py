@@ -48,6 +48,8 @@ def test_colab_notebook_nbformat_ast_and_v3_dfl_stack():
     assert "face_landmarker" in combined
     assert "bisenet_resnet_34" in combined
     assert "download-dfl" in combined
+    assert "site.main()" in combined
+    assert "face_pipeline.cli" in combined
     for flag in ("--workspace", "--target", "--device", "--worker-id", "--poll-interval"):
         assert flag in combined
 

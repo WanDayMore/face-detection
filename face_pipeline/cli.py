@@ -484,3 +484,7 @@ def models_download_dfl(
         console.print(f"[cyan]Downloading Pretrained DFL Whole-Face model '{k}'...[/cyan]")
         path = reg.ensure_dfl_pretrained(k, auto_download=True)
         console.print(f"[green]Cached DFL base '{k}' -> {path}[/green]")
+
+
+if __name__ == "__main__":
+    app()
