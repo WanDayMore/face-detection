@@ -67,17 +67,25 @@ describe("v2Studio utilities", () => {
     expect(describeReadiness({ ...baseReport, readiness: "insufficient", overall_score: 0.3 }).tone).toBe("rose");
 
     const spark = buildLossSparklinePoints([
-      { step: 100, stage: "A", total_loss: 1.8 },
-      { step: 200, stage: "A", total_loss: 1.2 },
-      { step: 300, stage: "B", total_loss: 0.9 },
+      { step: 100, stage: "A", loss_total: 1.8 },
+      { step: 200, stage: "A", loss_total: 1.2 },
+      { step: 300, stage: "B", loss_total: 0.9 },
     ]);
     expect(spark.path.startsWith("M ")).toBe(true);
     expect(spark.minLoss).toBe(0.9);
     expect(spark.maxLoss).toBe(1.8);
     expect(spark.latestLoss).toBe(0.9);
 
-    expect(TRAINING_PRESETS.map((p) => p.id)).toEqual(["quick_192", "standard_256", "cinema_384"]);
+    expect(TRAINING_PRESETS.map((p) => p.id)).toEqual([
+      "dfl_wf_224_fast",
+      "dfl_wf_256_rtm",
+      "dfl_wf_320_cinema",
+    ]);
     expect(DEFAULT_VFX_CONFIG.blend_mode).toBe("laplacian");
     expect(DEFAULT_VFX_CONFIG.color_transfer_mode).toBe("lct");
+    expect(DEFAULT_VFX_CONFIG.jaw_inpaint_enabled).toBe(true);
+    expect(DEFAULT_VFX_CONFIG.jaw_inpaint_dilate_px).toBe(10);
+    expect(DEFAULT_VFX_CONFIG.temporal_deflicker_strength).toBe(0.35);
+    expect(DEFAULT_VFX_CONFIG.temporal_color_stabilize).toBe(0.45);
   });
 });

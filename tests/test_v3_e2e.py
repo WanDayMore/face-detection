@@ -1,4 +1,4 @@
-"""Phase 11.4 V2 End-to-End Test: V2 SPA serving + Stage 1 -> Dense -> LIAE-UD A/B/C -> Extend -> VFX Merge -> MP4."""
+"""Phase 16.2 V3 End-to-End Test: V3 SPA -> Stage 1 -> Multi-Video Source -> DFL (.dfm) -> Extend -> LaMa & Temporal MP4."""
 
 from __future__ import annotations
 
@@ -11,7 +11,9 @@ from fastapi.testclient import TestClient
 
 from face_pipeline.video import probe_video
 from server.app import create_app
+from tests.test_dfm_inpaint_temporal import _write_synthetic_lama_onnx
 from tests.test_stage1_pipeline import _StubDetector
+from tests.test_v2_worker_cli import make_mock_dfl_trainer
 
 
 def _jpg_bytes(tint: tuple[int, int, int]) -> bytes:
@@ -37,37 +39,43 @@ def _wait_job(client: TestClient, job_id: str, timeout_sec: float = 90.0) -> dic
     raise TimeoutError(f"Job {job_id} timed out after {timeout_sec}s")
 
 
-def test_v2_end_to_end_spa_stage1_train_extend_merge_preview_and_final_mp4(
+def test_v3_end_to_end_spa_stage1_multivideo_dfl_extend_lama_temporal_mp4(
     synthetic_video: Path,
     tmp_path: Path,
 ):
     repo_root = Path(__file__).resolve().parent.parent
     web_dist = repo_root / "web" / "dist"
-    assert (web_dist / "index.html").is_file(), "Compiled React V2 SPA missing; run `npm run build` in web/."
+    assert (web_dist / "index.html").is_file(), "Compiled React V3 SPA missing; run `npm run build` in web/."
 
-    ws_root = tmp_path / "e2e_v2_ws"
+    ws_root = tmp_path / "e2e_v3_ws"
+    # Pre-seed synthetic LaMa ONNX model in workspace models_cache/ so real ORT LaMa jaw inpainting executes
+    _write_synthetic_lama_onnx(ws_root / "models_cache" / "lama_fp32.onnx", size=128)
+
     det = _StubDetector()
     app = create_app(
         workspace_root=ws_root,
         detector_factory=lambda _reg: det,
+        dfl_trainer_factory=lambda w: make_mock_dfl_trainer(w, tmp_path),
         web_dist_dir=web_dist,
     )
     client = TestClient(app)
 
-    # 1. Verify FastAPI serves compiled V2 React SPA & lists liae_ud backend
+    # 1. Verify FastAPI serves compiled V3 React SPA & lists dfm + inswapper_128 + dfl_pretrained catalog
     r_spa = client.get("/")
     assert r_spa.status_code == 200
     assert "text/html" in r_spa.headers["content-type"]
 
     r_ws = client.get("/api/workspace")
     assert r_ws.status_code == 200
-    backends = [b["name"] for b in r_ws.json()["swapper_backends"]]
-    assert "liae_ud" in backends and "inswapper_128" in backends
+    ws_body = r_ws.json()
+    backends = {b["name"] for b in ws_body["swapper_backends"]}
+    assert "dfm" in backends and "inswapper_128" in backends
+    assert len(ws_body["dfl_pretrained"]) >= 3
 
     # 2. Ingest <= 5-min video & run Stage 1 tracking
     r_proj = client.post(
         "/api/projects/from-path",
-        json={"video_path": str(synthetic_video), "name": "V2CinemaE2E"},
+        json={"video_path": str(synthetic_video), "name": "V3CinemaDFLE2E"},
     )
     assert r_proj.status_code == 201
     pid = r_proj.json()["project_id"]
@@ -85,33 +93,44 @@ def test_v2_end_to_end_spa_stage1_train_extend_merge_preview_and_final_mp4(
     j_s1 = _wait_job(client, r_s1.json()["job_id"])
     assert j_s1["status"] == "completed", j_s1.get("error")
 
-    # 3. Upload Source Identity dataset & verify Diversity Report
+    # 3. Upload Multi-Video + Photos Source Identity dataset & verify Diversity Report
+    vid_bytes = synthetic_video.read_bytes()
     r_ds = client.post(
         f"/api/projects/{pid}/source-datasets",
-        data={"name": "Cinema Lead", "analyze": "true"},
+        data={"name": "Cinema Lead Multi-Clip", "analyze": "true"},
         files=[
             ("files", (f"actor_{i}.jpg", _jpg_bytes((95 + i * 25, 130, 160)), "image/jpeg"))
-            for i in range(4)
+            for i in range(3)
+        ]
+        + [
+            ("files", ("ref_clip_a.mp4", vid_bytes, "video/mp4")),
+            ("files", ("ref_clip_b.mp4", vid_bytes, "video/mp4")),
         ],
     )
     assert r_ds.status_code == 201
-    ds_id = r_ds.json()["dataset_id"]
-    assert r_ds.json()["accepted_count"] == 4
+    ds_body = r_ds.json()
+    ds_id = ds_body["dataset_id"]
+    assert ds_body["photo_count"] == 3
+    assert ds_body["video_count"] == 2
+    assert ds_body["accepted_count"] >= 3
 
-    # 4. Run 3-step CPU LIAE-UD Stage A->B->C micro-training (auto-extracts dense facesets)
+    # 4. Run Real DeepFaceLab Whole-Face SAEHD training (mocked headless driver emitting real ONNX .dfm)
     trim = {"start_sec": 0.5, "end_sec": 2.0}
     r_tr = client.post(
         f"/api/projects/{pid}/training/runs",
         json={
             "track_id": 1,
             "source_dataset_id": ds_id,
-            "preset": "quick_192",
-            "total_steps": 3,
-            "batch_size": 2,
-            "preview_interval": 3,
-            "checkpoint_interval": 3,
-            "use_vgg_loss": False,
-            "use_gan_loss": True,
+            "preset": "dfl_wf_224_fast",
+            "pretrained_model": "dfl_wf_224_fast",
+            "total_steps": 400,
+            "batch_size": 4,
+            "eyes_mouth_prio": True,
+            "uniform_yaw": True,
+            "true_face_power": 0.02,
+            "gan_power": 0.1,
+            "ct_mode": "lct",
+            "use_xseg": True,
             "trim_window": trim,
             "target": "local",
             "auto_run_local": True,
@@ -122,16 +141,13 @@ def test_v2_end_to_end_spa_stage1_train_extend_merge_preview_and_final_mp4(
     j_tr = _wait_job(client, r_tr.json()["job"]["job_id"])
     assert j_tr["status"] == "completed", j_tr.get("error")
 
-    # 5. Extend / Retrain batch (+2 steps, Stage C)
+    # 5. Extend / Retrain batch (+400 steps, Stage C)
     r_ext = client.post(
         f"/api/projects/{pid}/training/runs/{run_id}/extend",
         json={
-            "extend_steps": 2,
+            "extend_steps": 400,
             "force_stage": "C",
-            "preview_interval": 2,
-            "checkpoint_interval": 2,
-            "use_vgg_loss": False,
-            "use_gan_loss": False,
+            "gan_power": 0.15,
             "target": "local",
             "auto_run_local": True,
         },
@@ -143,19 +159,19 @@ def test_v2_end_to_end_spa_stage1_train_extend_merge_preview_and_final_mp4(
     r_run = client.get(f"/api/projects/{pid}/training/runs/{run_id}")
     assert r_run.status_code == 200
     run_info = r_run.json()
-    assert run_info["current_step"] == 5
+    assert run_info["current_step"] == 800
     assert run_info["current_stage"] == "C"
-    inf_rel = run_info["inference_rel_path"]
-    assert inf_rel
+    dfm_rel = run_info["dfm_rel_path"]
+    assert dfm_rel and dfm_rel.endswith("model.dfm")
 
-    # 6. Render Sample-Frame VFX Merge Previews
+    # 6. Render Sample-Frame VFX + LaMa Jaw Inpainting Merge Previews using `.dfm`
     assignments = [
         {
             "track_id": 1,
             "enabled": True,
             "mode": "trained_model",
-            "trained_backend": "liae_ud",
-            "trained_model_path": inf_rel,
+            "trained_backend": "dfm",
+            "trained_model_path": dfm_rel,
         }
     ]
     vfx_cfg = {
@@ -165,6 +181,10 @@ def test_v2_end_to_end_spa_stage1_train_extend_merge_preview_and_final_mp4(
         "grain_match_strength": 0.25,
         "use_bisenet_parsing": False,
         "use_xseg_occluder": False,
+        "jaw_inpaint_enabled": True,
+        "jaw_inpaint_dilate_px": 10,
+        "temporal_deflicker_strength": 0.40,
+        "temporal_color_stabilize": 0.45,
     }
     r_mp = client.post(
         f"/api/projects/{pid}/merge-preview",
@@ -177,10 +197,10 @@ def test_v2_end_to_end_spa_stage1_train_extend_merge_preview_and_final_mp4(
             "sync": True,
         },
     )
-    assert r_mp.status_code == 200
+    assert r_mp.status_code == 200, r_mp.text
     assert len(r_mp.json()["previews"]) == 3
 
-    # 7. Final Stage 2 Swapped MP4 render with LIAE-UD + Cinema VFX + trimmed audio preserved
+    # 7. Final Stage 2 Swapped MP4 render with `.dfm` + LaMa Jaw Inpaint + Optical-Flow Deflicker + trimmed audio
     r_s2 = client.post(
         "/api/jobs",
         json={

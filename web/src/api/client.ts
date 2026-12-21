@@ -1,4 +1,5 @@
 import type {
+  DFLPretrainedItem,
   FacesetExportConfig,
   FrameWindowResponse,
   JobSpec,
@@ -57,6 +58,15 @@ export const api = {
     requestJson<{ key: string; status: string }>(`/api/workspace/models/${encodeURIComponent(key)}/download`, {
       method: "POST",
     }),
+
+  listDflPretrained: () =>
+    requestJson<{ dfl_pretrained_dir: string; models: DFLPretrainedItem[] }>("/api/workspace/dfl-pretrained"),
+
+  downloadDflPretrained: (key: string) =>
+    requestJson<{ key: string; status: string }>(
+      `/api/workspace/dfl-pretrained/${encodeURIComponent(key)}/download`,
+      { method: "POST" },
+    ),
 
   // --- Projects ---
   listProjects: () => requestJson<{ projects: ProjectManifest[] }>("/api/projects"),
@@ -260,9 +270,17 @@ export const api = {
       track_id: number;
       source_dataset_id: string;
       preset: TrainingPresetName;
+      pretrained_model?: string;
+      face_type?: "wf" | "head";
+      archi?: "liae-ud" | "liae-udt" | "df-ud" | "df-udt";
       total_steps?: number;
       batch_size?: number;
-      lr?: number;
+      eyes_mouth_prio?: boolean;
+      uniform_yaw?: boolean;
+      true_face_power?: number;
+      gan_power?: number;
+      ct_mode?: "lct" | "rct" | "sot" | "mkl" | "none";
+      use_xseg?: boolean;
       trim_window?: TrimWindow | null;
       target: JobTarget;
       auto_run_local?: boolean;
@@ -283,7 +301,9 @@ export const api = {
     payload: {
       extend_steps: number;
       force_stage: "auto" | "A" | "B" | "C";
-      lr?: number;
+      true_face_power?: number;
+      gan_power?: number;
+      ct_mode?: "lct" | "rct" | "sot" | "mkl" | "none";
       target: JobTarget;
       auto_run_local?: boolean;
     },

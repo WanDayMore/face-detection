@@ -1,11 +1,14 @@
-"""Stage 2 resumable chunked face swapping pipeline supporting V1 Stage 2A & V2 LIAE-UD + Cinema VFX."""
+"""Stage 2 resumable chunked face swapping pipeline supporting V1 Stage 2A & V3 Real DFL .dfm + Cinema VFX."""
 
 from __future__ import annotations
 
 import logging
 import math
+import os
 import time
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
@@ -25,19 +28,26 @@ from face_pipeline.storage.schemas import (
     VFXBlendConfig,
     validate_v2_duration_or_trim,
 )
+from face_pipeline.storage.scratch import (
+    AsyncDriveSyncer,
+    copy_file_atomic,
+    resolve_scratch_root,
+    stage_file_to_scratch,
+)
 from face_pipeline.storage.workspace import WorkspaceManager
-from face_pipeline.video.reader import iter_video_frames
+from face_pipeline.video.reader import iter_video_frames, iter_video_frames_prefetched
 from face_pipeline.video.writer import (
-    ChunkedVideoWriter,
+    AsyncVideoWriter,
     concat_video_chunks_with_audio,
 )
 
 from .base import BaseFaceSwapper, IdentitySpec, PreparedIdentity, swapper_registry
 from .blending import LandmarkSmoother
+from .dfm_swapper import DFMSwapperPlugin
 from .enhancer import FaceEnhancer
-from .liae_swapper import LIAEUDSwapperPlugin
 from .reference_fusion import analyze_reference_set
-from .vfx_compositor import VFXCompositor
+from .temporal_stabilizer import OpticalFlowTemporalStabilizer
+from .vfx_compositor import PreparedCompositeInput, VFXCompositor
 
 logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[float, int, int, int, int, float, str], None]
@@ -139,8 +149,6 @@ class Stage2Runner:
 
         loaded_swappers: dict[tuple[str, str], BaseFaceSwapper] = {}
         per_track: dict[int, tuple[BaseFaceSwapper, PreparedIdentity]] = {}
-        dense_lm: DenseFaceLandmarker | None = None
-        dense_lm_checked = False
 
         for assign in active_assignments:
             backend_name = (
@@ -162,11 +170,8 @@ class Stage2Runner:
                 swapper = loaded_swappers[cache_key]
             else:
                 swapper_cls = swapper_registry.get(backend_name)
-                if swapper_cls is LIAEUDSwapperPlugin:
-                    if not dense_lm_checked:
-                        dense_lm = self._get_optional_landmarker()
-                        dense_lm_checked = True
-                    swapper = LIAEUDSwapperPlugin(landmarker=dense_lm)
+                if swapper_cls is DFMSwapperPlugin:
+                    swapper = DFMSwapperPlugin(landmarker=self._get_optional_landmarker())
                 else:
                     swapper = swapper_cls()
                 if resolved_model_path is None and backend_name == "inswapper_128":
@@ -241,10 +246,12 @@ class Stage2Runner:
         compositor = VFXCompositor(config=vfx_cfg)
         bisenet_path = self.registry.model_path("bisenet_resnet_34")
         xseg_path = self.registry.model_path("face_occluder")
+        lama_path = self.registry.model_path("lama_inpaint")
         compositor.load_models(
             providers,
             bisenet_path=bisenet_path if bisenet_path.is_file() else None,
             xseg_path=xseg_path if xseg_path.is_file() else None,
+            lama_path=lama_path if lama_path.is_file() else None,
         )
         return compositor
 
@@ -352,6 +359,7 @@ class Stage2Runner:
                     res.target_crop_bgr,
                     res.affine_matrix,
                     pred_mask=res.pred_mask,
+                    target_mask=res.target_mask,
                     track_id=face.track_id,
                     frame_idx=fidx,
                 )
@@ -437,21 +445,44 @@ class Stage2Runner:
         self.ws.save_project(manifest)
 
         smoother = LandmarkSmoother(alpha=cfg.landmark_smoothing)
+        stabilizer = OpticalFlowTemporalStabilizer(
+            deflicker_strength=vfx_cfg.temporal_deflicker_strength,
+            color_stabilize_strength=vfx_cfg.temporal_color_stabilize,
+        )
         prefer_nvenc = cfg.prefer_nvenc and self.device == "cuda"
+        scratch_root = resolve_scratch_root(self.ws.root)
+        drive_syncer = AsyncDriveSyncer() if scratch_root is not None else None
+        local_work_dir = (scratch_root / project_id / "stage2") if scratch_root is not None else None
+        if local_work_dir is not None:
+            local_work_dir.mkdir(parents=True, exist_ok=True)
+            read_video_path = stage_file_to_scratch(video_path, scratch_root / project_id / "source")
+        else:
+            read_video_path = video_path
+
         cur_chunk_idx = (start_frame - win_start) // chunk_frames
-        writer: ChunkedVideoWriter | None = None
+        writer: AsyncVideoWriter | None = None
         last_seen_frame = start_frame - 1
         t_start = time.perf_counter()
         last_report = t_start
 
-        def open_writer(cidx: int) -> ChunkedVideoWriter:
-            return ChunkedVideoWriter(
-                output_path=swap_chunks_dir / f"swap_{cidx:04d}.mp4",
+        def open_writer(cidx: int) -> AsyncVideoWriter:
+            drive_chunk_path = swap_chunks_dir / f"swap_{cidx:04d}.mp4"
+            if local_work_dir is not None:
+                encode_path = local_work_dir / f"swap_{cidx:04d}.mp4"
+                final_sync = drive_chunk_path
+            else:
+                encode_path = drive_chunk_path
+                final_sync = None
+            return AsyncVideoWriter(
+                output_path=encode_path,
                 width=manifest.video.width,
                 height=manifest.video.height,
                 fps=manifest.video.fps,
                 crf=cfg.output_crf,
                 prefer_nvenc=prefer_nvenc,
+                preset=cfg.encoder_preset,
+                final_sync_path=final_sync,
+                drive_syncer=drive_syncer,
             )
 
         def flush_chunk(cidx: int, last_fidx: int) -> None:
@@ -459,72 +490,156 @@ class Stage2Runner:
             if writer is not None:
                 writer.close()
                 writer = None
+            if drive_syncer is not None:
+                drive_syncer.flush()
             completed_chunks.add(cidx)
             ckpt.completed_chunks = sorted(completed_chunks)
             ckpt.last_frame_idx = last_fidx
             self.ws.save_checkpoint(ckpt_path, ckpt)
 
-        try:
-            writer = open_writer(cur_chunk_idx) if start_frame < win_end else None
-            for df in iter_video_frames(
-                video_path,
+        def _blend_single_face_cpu(frame_bgr: np.ndarray, prep: PreparedCompositeInput) -> np.ndarray:
+            rx1, ry1, rx2, ry2, blended_roi = compositor.composite_cpu_stage(prep)
+            out = frame_bgr.copy()
+            out[ry1:ry2, rx1:rx2] = blended_roi
+            return out
+
+        vfx_workers = min(4, max(2, (os.cpu_count() or 2) // 2)) if cfg.enable_async_pipeline else 1
+        max_in_flight = vfx_workers * 2
+        # Strict FIFO queue of (fidx, rel_idx, orig_bgr, rec_or_none, future_or_frame)
+        in_flight: deque[
+            tuple[int, int, np.ndarray, FrameRecord | None, Future[np.ndarray] | np.ndarray]
+        ] = deque()
+
+        def _drain_one() -> None:
+            nonlocal last_seen_frame, last_report
+            fidx_q, rel_q, orig_q, rec_q, item = in_flight.popleft()
+            frame_out = item.result() if isinstance(item, Future) else item
+            if rec_q is not None:
+                for face in rec_q.faces:
+                    if face.track_id in per_track_swappers:
+                        frame_out = stabilizer.stabilize(
+                            face.track_id,
+                            fidx_q,
+                            orig_q,
+                            frame_out,
+                            np.asarray(face.bbox, dtype=np.float32),
+                            is_scene_cut=rec_q.is_scene_cut,
+                        )
+            assert writer is not None
+            writer.write_frame(frame_out)
+            last_seen_frame = fidx_q
+
+            done_frames = rel_q + 1
+            now = time.perf_counter()
+            if progress_cb and (now - last_report >= 1.5 or done_frames == total_frames):
+                elapsed = max(1e-3, now - t_start)
+                fps_now = max(0.0, (fidx_q + 1 - start_frame) / elapsed)
+                progress_cb(
+                    min(0.95, done_frames / total_frames),
+                    cur_chunk_idx + 1,
+                    total_chunks,
+                    done_frames,
+                    total_frames,
+                    fps_now,
+                    f"Swapping chunk {cur_chunk_idx + 1}/{total_chunks} ({done_frames}/{total_frames} frames)",
+                )
+                last_report = now
+
+        def _drain_all() -> None:
+            while in_flight:
+                _drain_one()
+
+        frame_iter = (
+            iter_video_frames_prefetched(
+                read_video_path,
                 start_frame=start_frame,
                 end_frame=win_end,
                 fps_hint=manifest.video.fps,
-            ):
+                prefetch_size=16,
+            )
+            if cfg.enable_async_pipeline
+            else iter_video_frames(
+                read_video_path,
+                start_frame=start_frame,
+                end_frame=win_end,
+                fps_hint=manifest.video.fps,
+            )
+        )
+
+        vfx_pool = (
+            ThreadPoolExecutor(max_workers=vfx_workers, thread_name_prefix="stage2-vfx")
+            if cfg.enable_async_pipeline
+            else None
+        )
+        try:
+            writer = open_writer(cur_chunk_idx) if start_frame < win_end else None
+            for df in frame_iter:
                 fidx = df.frame_idx
                 rel_idx = fidx - win_start
                 target_chunk = rel_idx // chunk_frames
                 if target_chunk != cur_chunk_idx:
+                    _drain_all()
                     flush_chunk(cur_chunk_idx, last_seen_frame)
                     cur_chunk_idx = target_chunk
                     writer = open_writer(cur_chunk_idx)
 
-                frame_out = df.bgr
                 rec = resolved_by_frame.get(fidx)
-                if rec is not None:
-                    frame_out = df.bgr.copy()
-                    for face in rec.faces:
-                        entry = per_track_swappers.get(face.track_id)
-                        if entry is None:
-                            continue
-                        swapper, prepared = entry
+                if rec is None:
+                    in_flight.append((fidx, rel_idx, df.bgr, None, df.bgr))
+                else:
+                    active_faces = [f for f in rec.faces if f.track_id in per_track_swappers]
+                    if len(active_faces) == 1 and vfx_pool is not None:
+                        # Common 1-face fast path: GPU stage on main thread -> GIL-free CPU VFX in thread pool
+                        face = active_faces[0]
+                        swapper, prepared = per_track_swappers[face.track_id]
                         kps_raw = np.asarray(face.kps, dtype=np.float32).reshape(5, 2)
                         kps_smooth = smoother.smooth(face.track_id, fidx, kps_raw)
                         bbox = np.asarray(face.bbox, dtype=np.float32)
 
-                        res = swapper.swap_face(frame_out, bbox, kps_smooth, prepared)
+                        res = swapper.swap_face(df.bgr, bbox, kps_smooth, prepared)
                         swapped_crop = enhancer.enhance(res.swapped_crop_bgr)
-                        frame_out = compositor.composite(
-                            frame_out,
+                        prep = compositor.prepare_gpu_stage(
+                            df.bgr,
                             swapped_crop,
                             res.target_crop_bgr,
                             res.affine_matrix,
                             pred_mask=res.pred_mask,
+                            target_mask=res.target_mask,
                             track_id=face.track_id,
                             frame_idx=fidx,
                         )
+                        if prep is not None:
+                            fut = vfx_pool.submit(_blend_single_face_cpu, df.bgr, prep)
+                            in_flight.append((fidx, rel_idx, df.bgr, rec, fut))
+                        else:
+                            in_flight.append((fidx, rel_idx, df.bgr, rec, df.bgr))
+                    else:
+                        # Multi-face or synchronous fallback: composite each face sequentially onto frame_out
+                        frame_out = df.bgr.copy()
+                        for face in active_faces:
+                            swapper, prepared = per_track_swappers[face.track_id]
+                            kps_raw = np.asarray(face.kps, dtype=np.float32).reshape(5, 2)
+                            kps_smooth = smoother.smooth(face.track_id, fidx, kps_raw)
+                            bbox = np.asarray(face.bbox, dtype=np.float32)
 
-                assert writer is not None
-                writer.write_frame(frame_out)
-                last_seen_frame = fidx
+                            res = swapper.swap_face(frame_out, bbox, kps_smooth, prepared)
+                            swapped_crop = enhancer.enhance(res.swapped_crop_bgr)
+                            frame_out = compositor.composite(
+                                frame_out,
+                                swapped_crop,
+                                res.target_crop_bgr,
+                                res.affine_matrix,
+                                pred_mask=res.pred_mask,
+                                target_mask=res.target_mask,
+                                track_id=face.track_id,
+                                frame_idx=fidx,
+                            )
+                        in_flight.append((fidx, rel_idx, df.bgr, rec, frame_out))
 
-                done_frames = rel_idx + 1
-                now = time.perf_counter()
-                if progress_cb and (now - last_report >= 1.5 or done_frames == total_frames):
-                    elapsed = max(1e-3, now - t_start)
-                    fps_now = max(0.0, (fidx + 1 - start_frame) / elapsed)
-                    progress_cb(
-                        min(0.95, done_frames / total_frames),
-                        cur_chunk_idx + 1,
-                        total_chunks,
-                        done_frames,
-                        total_frames,
-                        fps_now,
-                        f"Swapping chunk {cur_chunk_idx + 1}/{total_chunks} ({done_frames}/{total_frames} frames)",
-                    )
-                    last_report = now
+                while len(in_flight) >= max_in_flight:
+                    _drain_one()
 
+            _drain_all()
             if writer is not None:
                 flush_chunk(cur_chunk_idx, last_seen_frame)
 
@@ -540,13 +655,25 @@ class Stage2Runner:
             audio_end = (win_end / fps) if trim_window is not None else None
 
             out_mp4 = self.ws.stage2_dir(project_id) / "output_swapped.mp4"
-            concat_video_chunks_with_audio(
-                chunk_mp4s,
-                out_mp4,
-                source_audio_video_path=video_path,
-                audio_start_sec=audio_start,
-                audio_end_sec=audio_end,
-            )
+            if local_work_dir is not None:
+                local_out_mp4 = local_work_dir / "output_swapped.mp4"
+                concat_video_chunks_with_audio(
+                    chunk_mp4s,
+                    local_out_mp4,
+                    source_audio_video_path=read_video_path,
+                    audio_start_sec=audio_start,
+                    audio_end_sec=audio_end,
+                )
+                copy_file_atomic(local_out_mp4, out_mp4)
+                local_out_mp4.unlink(missing_ok=True)
+            else:
+                concat_video_chunks_with_audio(
+                    chunk_mp4s,
+                    out_mp4,
+                    source_audio_video_path=read_video_path,
+                    audio_start_sec=audio_start,
+                    audio_end_sec=audio_end,
+                )
             ckpt_path.unlink(missing_ok=True)
             manifest.swapped_output_rel_path = "stage2/output_swapped.mp4"
             manifest.stage2_status = "completed"
@@ -558,3 +685,8 @@ class Stage2Runner:
             manifest.stage2_status = "failed"
             self.ws.save_project(manifest)
             raise
+        finally:
+            if vfx_pool is not None:
+                vfx_pool.shutdown(wait=True)
+            if drive_syncer is not None:
+                drive_syncer.close()

@@ -297,54 +297,186 @@
 ## Phase 10: V2 FastAPI Training / Diversity / Merge-Tuner APIs & Colab Pro Worker Upgrade (`server/`, `notebooks/`)
 
 ### Subphase 10.1 — Worker Dispatch & CLI Commands for Dense Extraction, Training & Merge Preview (`worker.py`, `cli.py`)
-- [ ] Wire `EXTRACT_DENSE_FACESET`, `TRAIN_LIAE_MODEL`, and `RENDER_MERGE_PREVIEW` into `PipelineWorker.execute_job()` and `AppState._run_local_job()`
-- [ ] Add Typer CLI commands: `face-pipeline extract-dense`, `face-pipeline train`, and `face-pipeline merge-preview`
-- [ ] **Unit Tests** (`tests/test_v2_worker_cli.py`): CLI `--help` & flag validation for new V2 commands, worker job dispatch routing
-- [ ] **Smoke Test**: Run `face-pipeline train --help` and `face-pipeline extract-dense --help` inside `.venv`
-- [ ] **Integration Test**: Enqueue `TRAIN_LIAE_MODEL` micro-job and run `PipelineWorker.run_once()` end-to-end
+- [x] Wire `EXTRACT_DENSE_FACESET`, `TRAIN_LIAE_MODEL`, and `RENDER_MERGE_PREVIEW` into `PipelineWorker.execute_job()` and `AppState._run_local_job()`
+- [x] Add Typer CLI commands: `face-pipeline extract-dense`, `face-pipeline train`, and `face-pipeline merge-preview`
+- [x] **Unit Tests** (`tests/test_v2_worker_cli.py`): CLI `--help` & flag validation for new V2 commands, worker job dispatch routing
+- [x] **Smoke Test**: Run `face-pipeline train --help` and `face-pipeline extract-dense --help` inside `.venv`
+- [x] **Integration Test**: Enqueue `TRAIN_LIAE_MODEL` micro-job and run `PipelineWorker.run_once()` end-to-end
 
 ### Subphase 10.2 — FastAPI V2 Training, Source Diversity, Extend/Retrain & Merge Tuner Routes (`server/routes/training.py`)
-- [ ] Implement `server/routes/training.py`:
-  - `POST /api/projects/{id}/source-datasets` (multi-photo + optional short source video upload + `SourceDiversityReport`)
+- [x] Implement `server/routes/training.py`:
+  - `POST /api/projects/{id}/source-datasets` (multi-photo + multiple source reference videos upload + `SourceDiversityReport`, plus `POST .../media` incremental append)
   - `GET/POST /api/projects/{id}/training/runs` & `POST /api/projects/{id}/training/runs/{run_id}/extend` (enforces ≤ 5-min duration/trim window, serves `metrics.jsonl` + live preview grid PNGs)
   - `POST /api/projects/{id}/merge-preview` (renders 6 tuned before/after sample frames with `VFXBlendConfig`)
-- [ ] Wire `training_router` into `server/app.py`
-- [ ] **Unit Tests** (`tests/test_api_v2_training.py`): 5-minute cap HTTP `400` enforcement (rejects >300s without trim, accepts valid ≤300s trim), diversity report response schema, extend-batch payload validation
-- [ ] **Smoke Test**: Hit `/api/projects/{id}/training/runs` and `/api/projects/{id}/source-datasets` via FastAPI TestClient
-- [ ] **Integration Test**: Full API flow: upload source dataset → inspect diversity audit → enqueue training run → extend/retrain batch → generate sample-frame merge previews
+- [x] Wire `training_router` into `server/app.py`
+- [x] **Unit Tests** (`tests/test_api_v2_training.py`): 5-minute cap HTTP `400` enforcement (rejects >300s without trim, accepts valid ≤300s trim), diversity report response schema, extend-batch payload validation
+- [x] **Smoke Test**: Hit `/api/projects/{id}/training/runs` and `/api/projects/{id}/source-datasets` via FastAPI TestClient
+- [x] **Integration Test**: Full API flow: upload source dataset → inspect diversity audit → enqueue training run → extend/retrain batch → generate sample-frame merge previews
 
 ### Subphase 10.3 — Google Colab Pro PyTorch + MediaPipe + BiSeNet Notebook Upgrade (`notebooks/colab_worker.ipynb`)
-- [ ] Update `notebooks/colab_worker.ipynb` Cell 2 & Cell 3 to verify CUDA PyTorch (`torch.cuda.is_available()`), `mediapipe`, `onnxruntime-gpu`, `ml_dtypes.float4_e2m1fn`, and pre-warm `face_landmarker` + `bisenet_resnet_34` in Drive `models_cache/`
-- [ ] **Unit Tests** (`tests/test_colab_notebook.py`): Update notebook AST & capability assertions for PyTorch CUDA, MediaPipe, and BiSeNet verification
-- [ ] **Smoke Test**: Validate notebook JSON (`nbformat` 4) and dry-run worker CLI `--once --device cpu`
-- [ ] **Integration Test**: Verify Colab heartbeat + V2 capability check against FastAPI `/api/workspace`
+- [x] Update `notebooks/colab_worker.ipynb` Cell 2 & Cell 3 to verify CUDA PyTorch (`torch.cuda.is_available()`), `mediapipe`, `onnxruntime-gpu`, `ml_dtypes.float4_e2m1fn`, and pre-warm `face_landmarker` + `bisenet_resnet_34` in Drive `models_cache/`
+- [x] **Unit Tests** (`tests/test_colab_notebook.py`): Update notebook AST & capability assertions for PyTorch CUDA, MediaPipe, and BiSeNet verification
+- [x] **Smoke Test**: Validate notebook JSON (`nbformat` 4) and dry-run worker CLI `--once --device cpu`
+- [x] **Integration Test**: Verify Colab heartbeat + V2 capability check against FastAPI `/api/workspace`
 
 ---
 
 ## Phase 11: React V2 Neural Studio UI, Full Regression & Release Readiness (`web/`, `docs/`)
 
 ### Subphase 11.1 — Source Dataset Intake & Live Diversity Coverage Meter (`SourceDatasetPanel.tsx`)
-- [ ] Implement `web/src/utils/v2Studio.ts` + Vitest tests (trim-window ≤ 300s math, diversity coverage scoring & missing-angle labels, VFX blend defaults)
-- [ ] Implement `web/src/components/SourceDatasetPanel.tsx` (upload 20–50+ photos + optional short source clip, live Yaw/Pitch/Expression/Lighting coverage bars & actionable feedback)
-- [ ] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
-- [ ] **Smoke Test**: `npm run build` succeeds cleanly
-- [ ] **Integration Test**: Verify source dataset upload & diversity report rendering contract against FastAPI
+- [x] Implement `web/src/utils/v2Studio.ts` + Vitest tests (trim-window ≤ 300s math, diversity coverage scoring & missing-angle labels, VFX blend defaults)
+- [x] Implement `web/src/components/SourceDatasetPanel.tsx` (upload 20–50+ photos + multiple reference videos across folders, live Yaw/Pitch/Expression/Lighting coverage bars & actionable feedback)
+- [x] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
+- [x] **Smoke Test**: `npm run build` succeeds cleanly
+- [x] **Integration Test**: Verify source dataset upload & diversity report rendering contract against FastAPI
 
 ### Subphase 11.2 — Neural Training Studio & Live Preview Grid Monitor (`TrainingStudioPanel.tsx`)
-- [ ] Implement `web/src/components/TrainingStudioPanel.tsx` (5-min trim window guard, `Quick 192` / `Standard 256` / `Cinema 384` preset cards, SVG loss curve chart, 4-column live preview grid step scrubber, and **Extend / Retrain Batch** button)
-- [ ] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
-- [ ] **Smoke Test**: `npm run build` succeeds cleanly
-- [ ] **Integration Test**: Verify training run creation, live metrics/preview grid polling, and extend/retrain API round-trip
+- [x] Implement `web/src/components/TrainingStudioPanel.tsx` (5-min trim window guard, preset cards, SVG loss curve chart, 4-column live preview grid step scrubber, and **Extend / Retrain Batch** button)
+- [x] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
+- [x] **Smoke Test**: `npm run build` succeeds cleanly
+- [x] **Integration Test**: Verify training run creation, live metrics/preview grid polling, and extend/retrain API round-trip
 
 ### Subphase 11.3 — Interactive Sample-Frame VFX Merge Tuner & V2 Studio Flow (`MergeTunerPanel.tsx`, `ReviewStudio.tsx`)
-- [ ] Implement `web/src/components/MergeTunerPanel.tsx` (6-frame before/after viewer, Blend Mode `Laplacian`/`Poisson`/`Feathered`, Color Transfer `LCT`/`SOT`/`LAB`, Directional Relighting strength, Mask erosion/blur, BiSeNet hair/glasses toggle, Grain Match, subtle CodeFormer slider, and Final Render dispatch)
-- [ ] Update `ReviewStudio.tsx` to promote the V2 3-step workflow (`1. Track Repair` → `2. Source & Train (V2)` → `3. Merge Tuner & Render`) with `inswapper_128` Fast Draft available as a secondary option
-- [ ] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
-- [ ] **Smoke Test**: Full `npm run build` succeeds with zero warnings/errors
-- [ ] **Integration Test**: Verify live FastAPI serves compiled V2 `web/dist/` alongside all V2 training & merge-tuner endpoints
+- [x] Implement `web/src/components/MergeTunerPanel.tsx` (6-frame before/after viewer, Blend Mode `Laplacian`/`Poisson`/`Feathered`, Color Transfer `LCT`/`SOT`/`LAB`, Directional Relighting strength, Mask erosion/blur, BiSeNet hair/glasses toggle, Grain Match, subtle CodeFormer slider, and Final Render dispatch)
+- [x] Update `ReviewStudio.tsx` to promote the V2 3-step workflow (`1. Track Repair` → `2. Source & Train` → `3. Merge Tuner & Render`) with `inswapper_128` Fast Draft available as a secondary option
+- [x] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
+- [x] **Smoke Test**: Full `npm run build` succeeds with zero warnings/errors
+- [x] **Integration Test**: Verify live FastAPI serves compiled V2 `web/dist/` alongside all V2 training & merge-tuner endpoints
 
 ### Subphase 11.4 — Full V2 Automated Regression, End-to-End Micro-Train + VFX Render & Walkthrough
-- [ ] Run full Python regression suite (`pytest -v tests/`) + `ruff check face_pipeline server tests` — 100% pass
-- [ ] Run full frontend suite (`vitest run` + `tsc --noEmit` + `vite build`) — 0 errors
-- [ ] Run automated V2 E2E verification: multi-shot ≤ 5-min video → Stage 1 → Dense 478-pt faceset → CPU LIAE-UD Stage A→B→C micro-train + Extend batch → Sample-Frame VFX Merge Previews → Final Swapped MP4 with audio preserved
-- [ ] Update `docs/PRD.MD`, `docs/Architecture.MD`, `README.md`, and final `walkthrough.md` artifact
+- [x] Run full Python regression suite (`pytest -v tests/`) + `ruff check face_pipeline server tests` — 100% pass
+- [x] Run full frontend suite (`vitest run` + `tsc --noEmit` + `vite build`) — 0 errors
+- [x] Run automated V2 E2E verification: multi-shot ≤ 5-min video → Stage 1 → Dense 478-pt faceset → CPU micro-train + Extend batch → Sample-Frame VFX Merge Previews → Final Swapped MP4 with audio preserved
+- [x] Update `docs/PRD.MD`, `docs/Architecture.MD`, `README.md`, and `walkthrough.md` artifact
+
+---
+
+# V3 Upgrade: Real DeepFaceLab (`WF` Pretrained + `.dfm`), LaMa Jaw/Neck Shape Inpainting & Optical-Flow Temporal Stabilization
+
+## Phase 12: V3 Model Registry (`LaMa` + Pretrained DFL WF Catalog), Schemas & PyTorch Trainer Removal (`face_pipeline/`)
+
+### Subphase 12.1 — Model Registry (`lama_inpaint` + `DFL_PRETRAINED_SPECS`) & Lean Packaging (`registry.py`, `pyproject.toml`)
+- [x] Update `pyproject.toml` to remove heavy local `torch`/`torchvision` requirement from main env (DFL TensorFlow 2.15 runs strictly inside Colab's isolated `dfl` Micromamba env)
+- [x] Register `lama_inpaint` (`lama_fp32.onnx`, `Carve/LaMa-ONNX`) in `MODEL_SPECS`
+- [x] Add `DFL_PRETRAINED_SPECS` (`dfl_wf_224_fast`, `dfl_wf_256_rtm`, `dfl_wf_320_cinema`) + `ModelRegistry.list_dfl_pretrained()` (catalog + custom Drive drop-in folders under `models_cache/dfl_pretrained/`) and `ensure_dfl_pretrained()`
+- [x] **Unit Tests** (`tests/test_v3_dfl_registry.py`): `lama_inpaint` registry entry, `DFL_PRETRAINED_SPECS` lookup, custom drop-in folder discovery, zip extraction atomicity
+- [x] **Smoke Test**: Instantiate `ModelRegistry` on temp workspace and inspect `status()` + `list_dfl_pretrained()`
+- [x] **Integration Test**: Mocked zip download & extraction into `models_cache/dfl_pretrained/<key>/` with idempotent cache reuse
+
+### Subphase 12.2 — V3 DFL & VFX Schemas + Clean Removal of From-Scratch PyTorch `LIAE-UD` (`schemas.py`, `workspace.py`)
+- [x] Update `TrainingConfig` for Real DFL SAEHD (`pretrained_model`, `face_type`, `archi`, `resolution`, `eyes_mouth_prio`, `uniform_yaw`, `true_face_power`, `gan_power`, `ct_mode`, `use_xseg`, `extend_steps`, `force_stage`)
+- [x] Update `TrainingRunMeta` (`dfm_rel_path`, `pretrained_model`) and `VFXBlendConfig` (`jaw_inpaint_enabled`, `jaw_inpaint_dilate_px`, `temporal_deflicker_strength`, `temporal_color_stabilize`)
+- [x] Switch `JobType` from `TRAIN_LIAE_MODEL` to `TRAIN_DFL_MODEL` (`train_dfl_model`)
+- [x] Remove obsolete native PyTorch `face_pipeline/training/*`, `face_pipeline/stage2/liae_swapper.py`, and PyTorch-only unit tests
+- [x] **Unit Tests** (`tests/test_v3_dfl_registry.py`): V3 `TrainingConfig`, `VFXBlendConfig`, `TrainingRunMeta`, and `JobSpec` serialization & validation bounds
+- [x] **Smoke Test**: Verify clean package import (`import face_pipeline, server.app`) with zero `torch` imports remaining
+- [x] **Integration Test**: Round-trip `TrainingRunMeta` & `JobSpec` persistence via `WorkspaceManager` and `JobQueue`
+
+---
+
+## Phase 13: Real DeepFaceLab Integration Package (`face_pipeline/dfl/`)
+
+### Subphase 13.1 — DFL Whole-Face Presets & Multi-Video/Track Workspace Exporter (`presets.py`, `exporter.py`)
+- [x] Implement `face_pipeline/dfl/presets.py` (`DFL_PRESETS` for `dfl_wf_224_fast`, `dfl_wf_256_rtm`, `dfl_wf_320_cinema`, plus Stage A → B → C SAEHD option builder)
+- [x] Implement `face_pipeline/dfl/exporter.py` preparing real DFL `data_src/raw/` (all source photos + multi-video extracted frames) and `data_dst/raw/` (verified Stage 1 Track ID frames within ≤ 5-min `TrimWindow`), invoking DFL `extract --face-type whole_face` + `xseg apply` inside the isolated `dfl` env
+- [x] **Unit Tests** (`tests/test_dfl_runner.py`): Stage A/B/C SAEHD option schedule (`random_warp`, `eyes_mouth_prio`, `true_face_power`, `gan_power`), `data_src`/`data_dst` frame staging respecting `track_edits.json` and `TrimWindow`
+- [x] **Smoke Test**: Export a synthetic multi-video source dataset + tracked target video into `dfl_workspace/data_{src,dst}/raw/`
+- [x] **Integration Test**: Verify exporter command invocation contract against a stubbed DFL CLI runner & atomic `export_manifest.json` output
+
+### Subphase 13.2 — Headless DFL SAEHD Driver & `DFLTrainerRunner` (`dfl_headless_driver.py`, `runner.py`)
+- [x] Implement `face_pipeline/dfl/dfl_headless_driver.py` (standalone TF 2.15 / NumPy 1.26 shimmed script run inside Colab's isolated `dfl` Micromamba env: copies pretrained WF weights on fresh run, drives SAEHD non-interactively across Stages A→B→C, saves live 4-column preview PNGs + `metrics.jsonl`, and exports atomic `model.dfm` via `export_dfm()`)
+- [x] Implement `face_pipeline/dfl/runner.py` (`DFLTrainerRunner`: discovers isolated `dfl` Python binary, provisions pretrained WF base model, streams live `metrics.jsonl` progress to `JobQueue`, and supports unlimited **Extend / Retrain** batches resuming existing `dfl_workspace/model/`)
+- [x] **Unit Tests** (`tests/test_dfl_runner.py`): Driver script AST validity, `dfl` Python discovery (`FACE_PIPELINE_DFL_PYTHON`), progress/metrics log parsing, Extend/Retrain step calculation
+- [x] **Smoke Test**: Execute `DFLTrainerRunner` with a mocked headless driver emitting `metrics.jsonl`, `previews/step_*.png`, and a valid synthetic `.dfm` ONNX file
+- [x] **Integration Test**: Run initial DFL training job (steps 0→1000) followed by an **Extend / Retrain** batch (steps 1000→2000, `force_stage="C"`), verifying preserved workspace state, continuous metrics, and updated `model.dfm`
+
+---
+
+## Phase 14: `DFMSwapperPlugin`, `LaMaInpainter` (Face-Shape Editing) & `OpticalFlowTemporalStabilizer` (`face_pipeline/stage2/`)
+
+### Subphase 14.1 — DeepFaceLive `.dfm` ONNX Swapper Plugin (`dfm_swapper.py`)
+- [x] Extend `SwapperResult` in `face_pipeline/stage2/base.py` with `target_mask: np.ndarray | None = None` (`out_face_mask` alongside `pred_mask` = `out_celeb_face_mask`)
+- [x] Implement `face_pipeline/stage2/dfm_swapper.py` (`@swapper_registry.register class DFMSwapperPlugin(BaseFaceSwapper)`, `name="dfm"`, auto-detecting `NHWC`/`NCHW` & resolution from `in_face`, DFL Whole-Face alignment, BGR float32 `[0, 1]` I/O, optional AMP `morph_value`, dual `pred_mask` + `target_mask` outputs)
+- [x] **Unit Tests** (`tests/test_dfm_inpaint_temporal.py`): `SwapperRegistry.get("dfm")` lookup, NHWC & NCHW synthetic `.dfm` ONNX graph inference, exact output shapes and `[0, 1]` mask bounds
+- [x] **Smoke Test**: Build a synthetic ONNX `.dfm` file via `onnx.helper`, load with `DFMSwapperPlugin`, and swap a single BGR frame
+- [x] **Integration Test**: Verify `DFMSwapperPlugin` integrates with `Stage2Runner.render_sample_merge_previews()` using both 478-pt rigid-skull WF alignment and 5-pt fallback
+
+### Subphase 14.2 — `LaMa` Neural Jaw/Neck Silhouette Inpainting (`inpainting.py`, `vfx_compositor.py`)
+- [x] Implement `face_pipeline/stage2/inpainting.py` (`LaMaInpainter` loading `lama_fp32.onnx` with clean `cv2.INPAINT_TELEA` offline fallback, plus `compute_exposed_jaw_mask(target_mask, celeb_mask, dilate_px)` isolating the lower-jaw/chin silhouette delta)
+- [x] Integrate `LaMaInpainter` into `VFXCompositor.composite()` to inpaint protruding target jaw/chin pixels on `bg_roi` *before* multi-band Laplacian/Poisson compositing whenever `jaw_inpaint_enabled=True`
+- [x] **Unit Tests** (`tests/test_dfm_inpaint_temporal.py`): `compute_exposed_jaw_mask()` isolates narrower/pointed source chin delta while protecting eyes/forehead, `LaMaInpainter` mocked ONNX + OpenCV fallback remove target jaw strip cleanly
+- [x] **Smoke Test**: Composite a synthetic narrower pointed-chin swap onto a wider-jawed target frame and verify zero "double-chin / ghost-jaw" ring outside `celeb_mask`
+- [x] **Integration Test**: Verify `VFXCompositor` with `LaMaInpainter` produces zero NaN/border artifacts across all 3 blend modes (`laplacian`, `poisson`, `feathered`)
+
+### Subphase 14.3 — Optical-Flow Temporal Deflicker & Skin-Tone Color Stabilizer (`temporal_stabilizer.py`, `pipeline.py`)
+- [x] Implement `face_pipeline/stage2/temporal_stabilizer.py` (`OpticalFlowTemporalStabilizer` using `cv2.DISOpticalFlow` dense flow warp + occlusion/rapid-motion confidence gating to prevent blink/speech ghosting + per-track EMA LAB skin-tone color stabilizer + automatic scene-cut reset)
+- [x] Wire `OpticalFlowTemporalStabilizer` and `LaMaInpainter` into `Stage2Runner.run()` (passing Stage 1 `is_scene_cut` flags into the stabilizer)
+- [x] **Unit Tests** (`tests/test_dfm_inpaint_temporal.py`): Flicker variance reduction on 10-frame alternating-brightness moving sequence, anti-ghosting preservation on sudden mouth/eye change, exact reset on `is_scene_cut=True`
+- [x] **Smoke Test**: Run `OpticalFlowTemporalStabilizer` over a 10-frame synthetic BGR sequence and verify background pixels remain untouched
+- [x] **Integration Test**: End-to-end `Stage2Runner.run()` with synthetic `.dfm` + `LaMaInpainter` + `OpticalFlowTemporalStabilizer` + `TrimWindow`, verifying output MP4 frame count and preserved trimmed audio
+
+---
+
+## Phase 15: V3 Worker/CLI Dispatch, FastAPI DFL Routes & Colab Isolated Micromamba Upgrade (`server/`, `notebooks/`)
+
+### Subphase 15.1 — Worker Dispatch, CLI & FastAPI V3 Routes (`worker.py`, `cli.py`, `training.py`, `workspace.py`)
+- [x] Update `execute_pipeline_job()` in `face_pipeline/worker.py` and `face-pipeline train` in `face_pipeline/cli.py` to dispatch `TRAIN_DFL_MODEL` to `DFLTrainerRunner`
+- [x] Expose `dfl_pretrained` catalog & custom drop-in folders in `GET /api/workspace` and `GET /api/workspace/dfl-pretrained`
+- [x] Update `server/routes/training.py` (`POST /training/runs`, `POST /training/runs/{run_id}/extend`, `POST /merge-preview`) for DFL SAEHD configs, `.dfm` assignments, and V3 `VFXBlendConfig`
+- [x] **Unit Tests** (`tests/test_v2_worker_cli.py`, `tests/test_api_v2_training.py`): CLI `--help` flags, `/api/workspace` `dfl_pretrained` payload, 5-min cap HTTP `400` enforcement, DFL run creation & extend payload validation
+- [x] **Smoke Test**: Run `face-pipeline train --help` and `face-pipeline models status` inside `.venv`
+- [x] **Integration Test**: Full FastAPI V3 flow: upload multi-video source dataset → create DFL run → extend batch → sync `.dfm` + LaMa merge previews
+
+### Subphase 15.2 — Google Colab Pro Isolated Micromamba DFL Notebook (`notebooks/colab_worker.ipynb`)
+- [x] Upgrade `notebooks/colab_worker.ipynb` Cell 2 to install lean `face_pipeline[colab]` (ONNX-GPU + MediaPipe) in main env **and** provision isolated Micromamba `dfl` env (`python=3.10`, `tensorflow[and-cuda]==2.15.1`, `numpy<2.0`) + clone `iperov/DeepFaceLab` + verify `tf.config.list_physical_devices('GPU')`
+- [x] Upgrade Cell 3 to pre-warm `face_landmarker`, `bisenet_resnet_34`, `face_occluder`, `lama_inpaint`, `inswapper_128`, and optional `PREWARM_DFL_BASE = 'dfl_wf_256_rtm'` in Drive `models_cache/`
+- [x] **Unit Tests** (`tests/test_colab_notebook.py`): Assert `nbformat` 4, valid Python AST on every cell, `micromamba`, `tensorflow`, `DeepFaceLab`, `lama_inpaint`, `FACE_PIPELINE_DFL_PYTHON`, `float4_e2m1fn`, and `onnxruntime-gpu`
+- [x] **Smoke Test**: Dry-run `face-pipeline worker --once --device cpu` locally
+- [x] **Integration Test**: Verify Colab heartbeat + `/api/workspace` reporting `dfm` & `inswapper_128` backends + `dfl_pretrained` catalog
+
+---
+
+## Phase 16: React V3 DFL & VFX Studio UI, Full Regression & Release Readiness (`web/`, `docs/`)
+
+### Subphase 16.1 — V3 Types, API Client, DFL Training Studio & Merge Tuner UI (`web/src/`)
+- [x] Update `web/src/types.ts`, `web/src/api/client.ts`, `web/src/utils/v2Studio.ts` + Vitest tests for DFL WF presets (`DFL WF 224 Fast`, `DFL WF 256 RTM`, `DFL WF 320 Cinema`), `dfl_pretrained` selector, and V3 VFX defaults (`jaw_inpaint_enabled`, `temporal_deflicker_strength`, `temporal_color_stabilize`)
+- [x] Update `TrainingStudioPanel.tsx` with Pretrained Whole-Face Base Model selector (catalog + custom Drive drop-in), SAEHD toggles (`True Face Power`, `GAN Power`, `Eyes & Mouth Priority`, `Uniform Yaw`), live loss curve, 4-column DFL preview scrubber, and Extend/Retrain batch
+- [x] Update `MergeTunerPanel.tsx`, `ReviewStudio.tsx`, and `JobMonitorDrawer.tsx` to select exported `.dfm` models (`trained_backend="dfm"`), expose **LaMa Jaw/Neck Shape Inpainting** + **Optical-Flow Temporal Deflicker** + **Skin-Tone Stabilizer** sliders, and keep `inswapper_128` as Fast Draft
+- [x] **Unit / Type Tests**: `vitest run` + `npx tsc --noEmit`
+- [x] **Smoke Test**: `npm run build` succeeds cleanly into `web/dist/`
+- [x] **Integration Test**: Verify FastAPI serves compiled V3 `web/dist/` alongside all V3 DFL & Merge Tuner APIs
+
+### Subphase 16.2 — Full V3 Automated Regression, Synthetic `.dfm` E2E Pipeline & Docs Update (`tests/test_v3_e2e.py`, `docs/`)
+- [x] Implement & pass `tests/test_v3_e2e.py`: ≤ 5-min video → Stage 1 → Multi-video Source Diversity Audit → DFL Training (mocked headless driver emitting real ONNX `.dfm`) → Extend batch → Merge Previews (`.dfm` + LaMa Jaw Inpaint) → Final Swapped MP4 (Optical-Flow Temporal Deflicker + preserved audio + HTTP 206 streaming)
+- [x] Run full Python regression suite (`pytest -v tests/`) + `ruff check face_pipeline server tests` — 100% pass, 0 errors
+- [x] Run full frontend suite (`vitest run` + `tsc --noEmit` + `vite build`) — 0 errors
+- [x] Update `docs/PRD.MD`, `docs/Architecture.MD`, `README.md`, and final `walkthrough.md` artifact
+
+---
+
+## Phase 17: Full-Pipeline GPU Utilization, Local NVMe Scratchpad & Async Encoding Optimization (`face_pipeline/`, `notebooks/`)
+
+### Subphase 17.1 — Local NVMe Scratchpad, Async Drive Sync & ONNX CUDA Tuning (`scratch.py`, `config.py`)
+- [x] Implement `face_pipeline/storage/scratch.py` (`resolve_scratch_root`, `stage_file_to_scratch`, `AsyncDriveSyncer` with atomic Drive sync & zero-copy local SSD pass-through)
+- [x] Add `create_onnx_session()` (graph opt `ORT_ENABLE_ALL`, CUDA arena & cuDNN heuristic tuning) and `detect_gpu_vram_mb()` to `face_pipeline/config.py`, and wire `create_onnx_session()` across all ONNX model loaders (`dfm_swapper`, `inpainting`, `parser`, `blending`, `inswapper`, `enhancer`)
+- [x] **Unit Tests** (`tests/test_gpu_async_pipeline.py`): `resolve_scratch_root`, `stage_file_to_scratch`, `AsyncDriveSyncer`, and `create_onnx_session`
+- [x] **Smoke Test**: Run `AsyncDriveSyncer` directory & file sync to temp Drive dir with atomic replacement
+- [x] **Integration Test**: Verify all ONNX plugins load cleanly via `create_onnx_session()`
+
+### Subphase 17.2 — Smart 3-Tier Auto-Encoder & Async Bounded Video Writer/Reader (`writer.py`, `reader.py`)
+- [x] Upgrade `ChunkedVideoWriter` with Tier 1 PyAV `h264_nvenc` → Tier 2 system `ffmpeg` `h264_nvenc` pipe → Tier 3 all-core multi-threaded `libx264` (`thread_type="AUTO"`, `thread_count=cpu_count`, `preset="fast"`)
+- [x] Implement `AsyncVideoWriter` (bounded background encoder thread, deterministic exception propagation, optional NVMe-to-Drive atomic flush) and `iter_video_frames_prefetched` (bounded decode thread)
+- [x] **Unit / Smoke / Integration Tests** (`tests/test_gpu_async_pipeline.py`): Multi-threaded `libx264`, mocked system FFmpeg NVENC tier, `AsyncVideoWriter` frame parity & error propagation, `iter_video_frames_prefetched` order parity & early-stop cleanup
+
+### Subphase 17.3 — 4-Stage Async Stage 2 Pipeline & 3-Stage Async Stage 1 Pipeline (`vfx_compositor.py`, `stage2/pipeline.py`, `stage1/pipeline.py`)
+- [x] Split `VFXCompositor` GPU masking/inpainting from GIL-free parallel CPU VFX blending (`prepare_gpu_stage` + `composite_cpu_stage`) while keeping `composite()` 100% backward-compatible
+- [x] Upgrade `Stage2Runner.run()` to bounded 4-stage async pipeline (`Prefetch Decode → GPU Inference → Parallel CPU VFX Pool → In-Order Temporal Stabilizer → Async Encoder`) with local NVMe scratchpad staging
+- [x] Upgrade `Stage1Runner.run()` & `render_annotated_qa_video()` to use prefetched decode, `AsyncVideoWriter`, and NVMe scratchpad
+- [x] **Integration Tests** (`tests/test_gpu_async_pipeline.py`): End-to-end async Stage 1 & Stage 2 runs with scratchpad enabled verifying exact frame counts, FIFO ordering, trimmed audio, and Drive chunk sync
+
+### Subphase 17.4 — DFL VRAM Batch Auto-Scaling, Parallel NVMe Staging & Async Checkpoint Sync (`dfl/`, `colab_worker.ipynb`)
+- [x] Add `auto_scale_dfl_batch_size()` in `face_pipeline/dfl/presets.py` (T4 16GB / L4 24GB / A100 40–80GB)
+- [x] Upgrade `face_pipeline/dfl/exporter.py` for NVMe workspace staging and parallel JPEG frame writing
+- [x] Upgrade `dfl_headless_driver.py` (`TF_FORCE_GPU_ALLOW_GROWTH`, `TF_GPU_THREAD_MODE=gpu_private`, non-blocking background Drive checkpoint/preview/`.dfm` sync) and `DFLTrainerRunner` (NVMe re-hydration on Extend/Retrain + VRAM auto-scaling)
+- [x] Update `notebooks/colab_worker.ipynb` Cell 4 to export `FACE_PIPELINE_SCRATCH_DIR` and log GPU VRAM / NVENC status
+- [x] **Unit / Integration / Regression Tests**: Verify DFL VRAM scaling, NVMe train + Extend resume after fresh scratch, full `pytest -v tests/`, and `ruff check` (0 errors)

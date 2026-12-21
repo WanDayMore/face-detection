@@ -1,4 +1,4 @@
-"""Phase 4.3 & 10.3 tests: Colab Pro notebook schema, V2 PyTorch/MediaPipe/BiSeNet checks & heartbeat."""
+"""Phase 4.3, 10.3 & 15.2 tests: Colab Pro isolated Micromamba DFL notebook, V3 models & heartbeat."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from server.app import create_app
 NOTEBOOK_PATH = Path(__file__).resolve().parent.parent / "notebooks" / "colab_worker.ipynb"
 
 
-def test_colab_notebook_nbformat_ast_and_cli_flags():
+def test_colab_notebook_nbformat_ast_and_v3_dfl_stack():
     assert NOTEBOOK_PATH.is_file(), f"Missing notebook at {NOTEBOOK_PATH}"
     nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
 
@@ -37,21 +37,27 @@ def test_colab_notebook_nbformat_ast_and_cli_flags():
     assert "face_pipeline[colab]" in combined or "[colab]" in combined
     assert "float4_e2m1fn" in combined
     assert "onnxruntime-gpu" in combined
-    # Phase 10.3 V2 capability assertions: CUDA PyTorch, MediaPipe, BiSeNet & FaceLandmarker pre-warm
-    assert "torch.cuda.is_available()" in combined
-    assert "mediapipe" in combined
+    # Phase 15.2 V3 capability assertions: isolated Micromamba DFL env + TF 2.15 + DeepFaceLab + LaMa + pre-warm
+    assert "micromamba" in combined
+    assert "tensorflow[and-cuda]==2.15.1" in combined
+    assert "DeepFaceLab" in combined
+    assert "tf.config.list_physical_devices" in combined
+    assert "FACE_PIPELINE_DFL_PYTHON" in combined
+    assert "FACE_PIPELINE_DFL_REPO" in combined
+    assert "lama_inpaint" in combined
     assert "face_landmarker" in combined
     assert "bisenet_resnet_34" in combined
+    assert "download-dfl" in combined
     for flag in ("--workspace", "--target", "--device", "--worker-id", "--poll-interval"):
         assert flag in combined
 
-    # Ensure pyproject.toml allows NumPy 2.x alongside ml_dtypes>=0.5.4 (float4_e2m1fn) and mediapipe
+    # Ensure pyproject.toml keeps lean NumPy 2.x + ml_dtypes>=0.5.4 + mediapipe (zero torch in main env)
     pyproject_text = (NOTEBOOK_PATH.parent.parent / "pyproject.toml").read_text(encoding="utf-8")
     assert "numpy>=1.26,<3.0" in pyproject_text
     assert "ml_dtypes>=0.5.4" in pyproject_text
     assert "mediapipe" in pyproject_text
 
-    # Confirm CLI `worker --help` actually accepts every flag referenced by the notebook
+    # Confirm CLI `worker --help` accepts every flag referenced by the notebook
     runner = CliRunner()
     help_res = runner.invoke(cli_app, ["worker", "--help"])
     assert help_res.exit_code == 0
@@ -59,7 +65,7 @@ def test_colab_notebook_nbformat_ast_and_cli_flags():
         assert flag in help_res.stdout
 
 
-def test_colab_worker_command_smoke_and_fastapi_online_integration(tmp_path: Path):
+def test_colab_worker_command_smoke_and_fastapi_v3_workspace_integration(tmp_path: Path):
     ws_dir = tmp_path / "drive_workspace"
     runner = CliRunner()
 
@@ -84,12 +90,17 @@ def test_colab_worker_command_smoke_and_fastapi_online_integration(tmp_path: Pat
     assert res.exit_code == 0
     assert "No matching pending jobs" in res.stdout
 
-    # FastAPI /api/workspace/workers & /api/workspace recognize the Colab heartbeat as online
+    # FastAPI /api/workspace reports colab_online, dfm & inswapper_128 backends, and dfl_pretrained catalog
     app = create_app(workspace_root=ws_dir)
     client = TestClient(app)
     r_ws = client.get("/api/workspace")
     assert r_ws.status_code == 200
-    assert r_ws.json()["colab_online"] is True
+    ws_payload = r_ws.json()
+    assert ws_payload["colab_online"] is True
+    backend_names = {b["name"] for b in ws_payload["swapper_backends"]}
+    assert "dfm" in backend_names
+    assert "inswapper_128" in backend_names
+    assert len(ws_payload["dfl_pretrained"]) >= 3
 
     r_workers = client.get("/api/workspace/workers")
     assert r_workers.status_code == 200

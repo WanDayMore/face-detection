@@ -29,9 +29,11 @@ class AppState:
         workspace_root: Path | str | None = None,
         detector_factory: Callable[[ModelRegistry], Any] | None = None,
         swapper_factory: Callable[[], Any] | None = None,
+        dfl_trainer_factory: Callable[[WorkspaceManager], Any] | None = None,
     ) -> None:
         self._detector_factory = detector_factory
         self._swapper_factory = swapper_factory
+        self._dfl_trainer_factory = dfl_trainer_factory
         self._cached_detector: Any | None = None
         self._worker_lock = threading.Lock()
         self._local_worker_thread: threading.Thread | None = None
@@ -90,6 +92,7 @@ class AppState:
         try:
             det = self._detector_factory(self.registry) if self._detector_factory else None
             custom_sw = self._swapper_factory() if self._swapper_factory else None
+            custom_dfl = self._dfl_trainer_factory(self.ws) if self._dfl_trainer_factory else None
             return execute_pipeline_job(
                 self.ws,
                 self.queue,
@@ -98,6 +101,7 @@ class AppState:
                 on_progress=on_progress,
                 custom_detector=det,
                 custom_swapper=custom_sw,
+                custom_dfl_trainer=custom_dfl,
             )
         except Exception as exc:  # noqa: BLE001 — Background worker isolation
             return self.queue.fail_job(job, str(exc))

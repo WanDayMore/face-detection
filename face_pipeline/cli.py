@@ -1,4 +1,4 @@
-"""Typer CLI for serving the local Web UI, running Colab/local workers, and executing V1 & V2 stages."""
+"""Typer CLI for serving the local Web UI, running Colab/local workers, and executing V1–V3 DFL/VFX stages."""
 
 from __future__ import annotations
 
@@ -22,7 +22,13 @@ from face_pipeline.dense.dataset_builder import (
     extract_dense_source_faceset,
     extract_dense_target_faceset,
 )
-from face_pipeline.models.registry import MODEL_SPECS, ModelRegistry
+from face_pipeline.dfl.presets import build_dfl_training_config
+from face_pipeline.dfl.runner import DFLTrainerRunner
+from face_pipeline.models.registry import (
+    DFL_PRETRAINED_SPECS,
+    MODEL_SPECS,
+    ModelRegistry,
+)
 from face_pipeline.stage1.detector import InsightFaceDetector
 from face_pipeline.stage1.pipeline import Stage1Runner, render_annotated_qa_video
 from face_pipeline.stage2.faceset_exporter import AlignedFacesetExporter
@@ -30,12 +36,11 @@ from face_pipeline.stage2.pipeline import Stage2Runner
 from face_pipeline.storage import (
     JobTarget,
     TrackSwapAssignment,
+    TrainingPresetName,
     TrimWindow,
     VFXBlendConfig,
     WorkspaceManager,
 )
-from face_pipeline.training.presets import build_training_config
-from face_pipeline.training.trainer import LIAEUDTrainer
 from face_pipeline.video import probe_video
 from face_pipeline.worker import PipelineWorker
 
@@ -218,62 +223,69 @@ def cli_extract_dense(
 
 
 @app.command("train")
-def cli_train_liae(
+def cli_train_dfl(
     project_id: Annotated[str, typer.Argument()],
     source_dataset_id: Annotated[str, typer.Option("--source-dataset-id")],
     track_id: Annotated[int, typer.Option("--track-id")] = 1,
     run_id: Annotated[str | None, typer.Option("--run-id", help="Existing run ID to resume/extend, or new ID.")] = None,
     preset: Annotated[
-        str, typer.Option("--preset", help="quick_192, standard_256, or cinema_384")
-    ] = "standard_256",
+        str, typer.Option("--preset", help="dfl_wf_224_fast, dfl_wf_256_rtm, or dfl_wf_320_cinema")
+    ] = "dfl_wf_256_rtm",
+    pretrained_model: Annotated[
+        str | None,
+        typer.Option("--pretrained-model", help="Pretrained WF catalog key or custom folder name under models_cache/dfl_pretrained/."),
+    ] = None,
     steps: Annotated[int | None, typer.Option("--steps", help="Override total training steps.")] = None,
     extend_steps: Annotated[int, typer.Option("--extend-steps", help="Additional steps for Extend/Retrain batch.")] = 0,
     force_stage: Annotated[str, typer.Option("--force-stage", help="auto, A, B, or C")] = "auto",
+    batch_size: Annotated[int | None, typer.Option("--batch-size", help="Override SAEHD batch size.")] = None,
+    true_face_power: Annotated[float | None, typer.Option("--true-face-power", help="True Face power [0.0..0.5].")] = None,
+    gan_power: Annotated[float | None, typer.Option("--gan-power", help="GAN detail power [0.0..1.0].")] = None,
     start_sec: Annotated[float | None, typer.Option("--start-sec")] = None,
     end_sec: Annotated[float | None, typer.Option("--end-sec")] = None,
     workspace: Annotated[Path | None, typer.Option("--workspace", "-w")] = None,
     device: Annotated[str, typer.Option("--device")] = "auto",
 ) -> None:
-    """Train or Extend/Retrain a per-subject V2 PyTorch LIAE-UD model (Stages A -> B -> C)."""
-    preset_lit: Literal["quick_192", "standard_256", "cinema_384"] = (
-        preset if preset in ("quick_192", "standard_256", "cinema_384") else "standard_256"  # type: ignore[assignment]
+    """Train or Extend/Retrain a Real DeepFaceLab (DFL) Whole-Face SAEHD model and export `.dfm` ONNX."""
+    ws = WorkspaceManager(workspace or resolve_default_workspace())
+    trim = _parse_trim_window(start_sec, end_sec)
+    preset_lit: TrainingPresetName = (
+        preset
+        if preset in ("dfl_wf_224_fast", "dfl_wf_256_rtm", "dfl_wf_320_cinema")
+        else "dfl_wf_256_rtm"  # type: ignore[assignment]
     )
     stage_lit: Literal["auto", "A", "B", "C"] = (
         force_stage if force_stage in ("auto", "A", "B", "C") else "auto"  # type: ignore[assignment]
     )
-    overrides: dict[str, object] = {"extend_steps": extend_steps, "force_stage": stage_lit}
+    overrides: dict[str, object] = {
+        "extend_steps": extend_steps,
+        "force_stage": stage_lit,
+    }
+    if pretrained_model:
+        overrides["pretrained_model"] = pretrained_model
     if steps is not None:
         overrides["total_steps"] = steps
-    cfg = build_training_config(preset_lit, **overrides)
+    if batch_size is not None:
+        overrides["batch_size"] = batch_size
+    if true_face_power is not None:
+        overrides["true_face_power"] = true_face_power
+    if gan_power is not None:
+        overrides["gan_power"] = gan_power
 
-    ws = WorkspaceManager(workspace or resolve_default_workspace())
-    dev = _normalize_device(device)
-    trim = _parse_trim_window(start_sec, end_sec)
-    rid = run_id or f"run_{uuid.uuid4().hex[:8]}"
-
-    src_dir = ws.dense_facesets_dir(project_id) / f"src_{source_dataset_id}_{cfg.resolution}"
-    dst_dir = ws.dense_facesets_dir(project_id) / f"dst_track_{track_id}_{cfg.resolution}"
-    if not (src_dir / "dense_meta.json").is_file():
-        det = InsightFaceDetector(model_registry=ModelRegistry(ws.models_dir), device=dev)
-        det.load()
-        extract_dense_source_faceset(ws, project_id, source_dataset_id, det, resolution=cfg.resolution, device=dev)
-    if not (dst_dir / "dense_meta.json").is_file():
-        extract_dense_target_faceset(ws, project_id, track_id, trim_window=trim, resolution=cfg.resolution, device=dev)
-
-    trainer = LIAEUDTrainer(ws, device=dev)
-    meta = trainer.train(
+    cfg = build_dfl_training_config(preset_lit, **overrides)
+    effective_run_id = run_id or f"run_{uuid.uuid4().hex[:8]}"
+    runner = DFLTrainerRunner(ws, device=_normalize_device(device))
+    meta = runner.train(
         project_id,
-        rid,
-        src_dir,
-        dst_dir,
-        track_id=track_id,
+        effective_run_id,
         source_dataset_id=source_dataset_id,
+        track_id=track_id,
         config=cfg,
         trim_window=trim,
     )
     console.print(
-        f"[bold green]LIAE-UD Training Complete[/bold green] — Run: [cyan]{meta.run_id}[/cyan], "
-        f"Step: {meta.current_step}/{meta.target_steps}, Inference: {meta.inference_rel_path}"
+        f"[bold green]DFL SAEHD Training Complete[/bold green] — Run: [cyan]{meta.run_id}[/cyan], "
+        f"Step: {meta.current_step}, Stage: {meta.current_stage}, DFM: {meta.dfm_rel_path or 'pending'}"
     )
 
 
@@ -281,19 +293,20 @@ def cli_train_liae(
 def cli_merge_preview(
     project_id: Annotated[str, typer.Argument()],
     track_id: Annotated[int, typer.Option("--track-id")] = 1,
-    model_path: Annotated[str | None, typer.Option("--model-path", help="Trained LIAE-UD inference.pt path.")] = None,
+    model_path: Annotated[str | None, typer.Option("--model-path", help="Exported DeepFaceLive .dfm ONNX model path.")] = None,
     ref_set_id: Annotated[str | None, typer.Option("--ref-set-id", help="Fast Draft reference set ID.")] = None,
     blend_mode: Annotated[str, typer.Option("--blend-mode", help="laplacian, poisson, or feathered")] = "laplacian",
     color_mode: Annotated[str, typer.Option("--color-mode", help="lct, sot, lab, or none")] = "lct",
     relight: Annotated[float, typer.Option("--relight", help="Directional relight strength [0.0..1.0]")] = 0.65,
     grain: Annotated[float, typer.Option("--grain", help="Sensor grain match strength [0.0..1.0]")] = 0.35,
+    jaw_inpaint: Annotated[bool, typer.Option("--jaw-inpaint/--no-jaw-inpaint", help="Enable LaMa jaw/neck silhouette inpainting.")] = True,
     samples: Annotated[int, typer.Option("--samples", help="Number of sample preview frames.")] = 6,
     start_sec: Annotated[float | None, typer.Option("--start-sec")] = None,
     end_sec: Annotated[float | None, typer.Option("--end-sec")] = None,
     workspace: Annotated[Path | None, typer.Option("--workspace", "-w")] = None,
     device: Annotated[str, typer.Option("--device")] = "auto",
 ) -> None:
-    """Render side-by-side sample merge preview frames to tune Cinema VFX settings before full export."""
+    """Render side-by-side sample merge preview frames to tune Cinema VFX & LaMa jaw settings before full export."""
     ws = WorkspaceManager(workspace or resolve_default_workspace())
     trim = _parse_trim_window(start_sec, end_sec)
     blend_lit: Literal["laplacian", "poisson", "feathered"] = (
@@ -307,6 +320,7 @@ def cli_merge_preview(
         color_transfer_mode=color_lit,
         directional_relight_strength=relight,
         grain_match_strength=grain,
+        jaw_inpaint_enabled=jaw_inpaint,
     )
     if model_path:
         assigns = [
@@ -314,7 +328,7 @@ def cli_merge_preview(
                 track_id=track_id,
                 enabled=True,
                 mode="trained_model",
-                trained_backend="liae_ud",
+                trained_backend="dfm",
                 trained_model_path=model_path,
             )
         ]
@@ -325,7 +339,7 @@ def cli_merge_preview(
             )
         ]
     else:
-        raise typer.BadParameter("Provide either --model-path (V2 LIAE-UD) or --ref-set-id (Fast Draft).")
+        raise typer.BadParameter("Provide either --model-path (DFL .dfm model) or --ref-set-id (Fast Draft).")
 
     runner = Stage2Runner(ws, device=_normalize_device(device))
     previews = runner.render_sample_merge_previews(
@@ -344,28 +358,34 @@ def cli_merge_preview(
 def cli_swap(
     project_id: Annotated[str, typer.Argument()],
     ref_set_id: Annotated[str | None, typer.Option("--ref-set-id")] = None,
-    model_path: Annotated[str | None, typer.Option("--model-path", help="V2 LIAE-UD inference.pt path.")] = None,
+    model_path: Annotated[str | None, typer.Option("--model-path", help="Exported DeepFaceLive .dfm ONNX model path.")] = None,
     track_id: Annotated[int, typer.Option("--track-id")] = 1,
     workspace: Annotated[Path | None, typer.Option("--workspace", "-w")] = None,
     enhancer: Annotated[str, typer.Option("--enhancer", help="none, gfpgan, or codeformer")] = "none",
+    jaw_inpaint: Annotated[bool, typer.Option("--jaw-inpaint/--no-jaw-inpaint")] = True,
+    deflicker: Annotated[float, typer.Option("--deflicker", help="Optical-flow temporal deflicker [0.0..0.85].")] = 0.35,
     start_sec: Annotated[float | None, typer.Option("--start-sec")] = None,
     end_sec: Annotated[float | None, typer.Option("--end-sec")] = None,
     device: Annotated[str, typer.Option("--device")] = "auto",
 ) -> None:
-    """Run Stage 2 face swapping (V2 LIAE-UD via --model-path or Fast Draft via --ref-set-id)."""
+    """Run Stage 2 face swapping (Real DFL .dfm via --model-path or Fast Draft via --ref-set-id)."""
     ws = WorkspaceManager(workspace or resolve_default_workspace())
     trim = _parse_trim_window(start_sec, end_sec)
     enh_lit: Literal["none", "gfpgan", "codeformer"] = (
         enhancer if enhancer in ("none", "gfpgan", "codeformer") else "none"  # type: ignore[assignment]
     )
     cfg = Stage2Config(enhancer_backend=enh_lit)
+    vfx_cfg = VFXBlendConfig(
+        jaw_inpaint_enabled=jaw_inpaint,
+        temporal_deflicker_strength=deflicker,
+    )
     if model_path:
         assigns = [
             TrackSwapAssignment(
                 track_id=track_id,
                 enabled=True,
                 mode="trained_model",
-                trained_backend="liae_ud",
+                trained_backend="dfm",
                 trained_model_path=model_path,
             )
         ]
@@ -376,7 +396,7 @@ def cli_swap(
     else:
         raise typer.BadParameter("Provide either --model-path or --ref-set-id.")
     runner = Stage2Runner(ws, device=_normalize_device(device))
-    out = runner.run(project_id, assignments=assigns, config=cfg, trim_window=trim)
+    out = runner.run(project_id, assignments=assigns, config=cfg, vfx_config=vfx_cfg, trim_window=trim)
     console.print(f"[bold green]Stage 2 Swap Complete:[/bold green] {out}")
 
 
@@ -384,7 +404,7 @@ def cli_swap(
 def models_status(
     workspace: Annotated[Path | None, typer.Option("--workspace", "-w")] = None,
 ) -> None:
-    """Show cached ONNX & MediaPipe model availability in `<workspace>/models_cache/`."""
+    """Show cached ONNX, MediaPipe & Pretrained DFL Whole-Face models in `<workspace>/models_cache/`."""
     ws = WorkspaceManager(workspace or resolve_default_workspace())
     reg = ModelRegistry(ws.models_dir)
     table = Table(title=f"Model Cache ({ws.models_dir})")
@@ -403,18 +423,34 @@ def models_status(
         )
     console.print(table)
 
+    dfl_table = Table(title=f"Pretrained DFL Whole-Face Models ({reg.dfl_pretrained_dir})")
+    dfl_table.add_column("Key", style="cyan")
+    dfl_table.add_column("Archi / Res")
+    dfl_table.add_column("Source")
+    dfl_table.add_column("Installed")
+    dfl_table.add_column("Approx MB")
+    for item in reg.list_dfl_pretrained():
+        dfl_table.add_row(
+            item["key"],
+            f"{item['archi']} {item['resolution']}px" if item["resolution"] else "custom",
+            item["source"],
+            "[green]YES[/green]" if item["installed"] else "[yellow]NO[/yellow]",
+            str(item["size_mb_approx"]),
+        )
+    console.print(dfl_table)
+
 
 @models_app.command("download")
 def models_download(
     key: Annotated[
         str,
         typer.Argument(
-            help="Model key (face_landmarker, bisenet_resnet_34, inswapper_128, gfpgan_1.4, codeformer, face_occluder, or all)."
+            help="Model key (face_landmarker, bisenet_resnet_34, lama_inpaint, inswapper_128, gfpgan_1.4, codeformer, face_occluder, or all)."
         ),
     ],
     workspace: Annotated[Path | None, typer.Option("--workspace", "-w")] = None,
 ) -> None:
-    """Download model weights into the shared workspace cache."""
+    """Download ONNX/MediaPipe model weights into the shared workspace cache."""
     ws = WorkspaceManager(workspace or resolve_default_workspace())
     reg = ModelRegistry(ws.models_dir)
     if key != "all" and key not in MODEL_SPECS:
@@ -425,3 +461,26 @@ def models_download(
         console.print(f"[cyan]Downloading {k}...[/cyan]")
         path = reg.ensure_model(k, auto_download=True)
         console.print(f"[green]Cached {k} -> {path}[/green]")
+
+
+@models_app.command("download-dfl")
+def models_download_dfl(
+    key: Annotated[
+        str,
+        typer.Argument(
+            help="Pretrained DFL Whole-Face key (dfl_wf_224_fast, dfl_wf_256_rtm, dfl_wf_320_cinema, or all)."
+        ),
+    ],
+    workspace: Annotated[Path | None, typer.Option("--workspace", "-w")] = None,
+) -> None:
+    """Download and extract Pretrained DeepFaceLab Whole-Face base model weights into models_cache/dfl_pretrained/."""
+    ws = WorkspaceManager(workspace or resolve_default_workspace())
+    reg = ModelRegistry(ws.models_dir)
+    if key != "all" and key not in DFL_PRETRAINED_SPECS:
+        valid = ", ".join(sorted(DFL_PRETRAINED_SPECS.keys()))
+        raise typer.BadParameter(f"Unknown DFL pretrained key '{key}'. Valid keys: {valid}, all")
+    keys = list(DFL_PRETRAINED_SPECS.keys()) if key == "all" else [key]
+    for k in keys:
+        console.print(f"[cyan]Downloading Pretrained DFL Whole-Face model '{k}'...[/cyan]")
+        path = reg.ensure_dfl_pretrained(k, auto_download=True)
+        console.print(f"[green]Cached DFL base '{k}' -> {path}[/green]")

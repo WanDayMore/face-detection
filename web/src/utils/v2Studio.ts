@@ -11,7 +11,8 @@ export const MAX_V2_DURATION_SEC = 300;
 export interface TrainingPresetCardInfo {
   id: TrainingPresetName;
   label: string;
-  resolution: 192 | 256 | 384;
+  resolution: 224 | 256 | 320;
+  archi: "liae-ud" | "liae-udt";
   defaultSteps: number;
   estimatedTime: string;
   vramHint: string;
@@ -20,31 +21,34 @@ export interface TrainingPresetCardInfo {
 
 export const TRAINING_PRESETS: TrainingPresetCardInfo[] = [
   {
-    id: "quick_192",
-    label: "Quick 192",
-    resolution: 192,
-    defaultSteps: 25000,
-    estimatedTime: "~45–75 min (L4/T4)",
+    id: "dfl_wf_224_fast",
+    label: "DFL WF 224 Fast",
+    resolution: 224,
+    archi: "liae-ud",
+    defaultSteps: 15000,
+    estimatedTime: "~25–45 min (T4/L4)",
     vramHint: "T4 / L4 (12GB+)",
-    summary: "Fast expression & lighting check before committing to a full cinema run.",
+    summary: "Fast Pretrained Whole-Face SAEHD fine-tuning for rapid lip/eye/expression checks.",
   },
   {
-    id: "standard_256",
-    label: "Standard 256",
+    id: "dfl_wf_256_rtm",
+    label: "DFL WF 256 RTM",
     resolution: 256,
-    defaultSteps: 50000,
-    estimatedTime: "~2–3.5 hrs (L4)",
+    archi: "liae-udt",
+    defaultSteps: 25000,
+    estimatedTime: "~1–2 hrs (L4)",
     vramHint: "L4 / A100 (16GB+)",
-    summary: "Recommended cinema balance: sharp eyes, teeth, skin pores & full relighting.",
+    summary: "Recommended cinema balance: Pretrained LIAE-UDT Whole-Face with sharp teeth, gaze & chin shape.",
   },
   {
-    id: "cinema_384",
-    label: "Cinema 384",
-    resolution: 384,
-    defaultSteps: 90000,
-    estimatedTime: "~5–8 hrs (L4/A100)",
+    id: "dfl_wf_320_cinema",
+    label: "DFL WF 320 Cinema",
+    resolution: 320,
+    archi: "liae-udt",
+    defaultSteps: 35000,
+    estimatedTime: "~2.5–4 hrs (L4/A100)",
     vramHint: "A100 / L4 (24GB+)",
-    summary: "Maximum close-up realism with 384px decoder & extended multi-stage refinement.",
+    summary: "Maximum close-up realism at 320px Whole-Face with extended GAN & micro-expression polish.",
   },
 ];
 
@@ -56,8 +60,12 @@ export const DEFAULT_VFX_CONFIG: VFXBlendConfig = {
   mask_blur_px: 11,
   use_bisenet_parsing: true,
   use_xseg_occluder: true,
+  jaw_inpaint_enabled: true,
+  jaw_inpaint_dilate_px: 10,
   grain_match_strength: 0.35,
   temporal_mask_smoothing: 0.35,
+  temporal_deflicker_strength: 0.35,
+  temporal_color_stabilize: 0.45,
   codeformer_strength: 0.0,
 };
 
@@ -158,11 +166,13 @@ export function buildLossSparklinePoints(
   width = 320,
   height = 96,
 ): { path: string; minLoss: number; maxLoss: number; latestLoss: number | null } {
-  const valid = metrics.filter((m) => Number.isFinite(m.total_loss));
+  const getLoss = (m: TrainingMetricPoint): number =>
+    typeof m.loss_total === "number" ? m.loss_total : (m.total_loss ?? Number.NaN);
+  const valid = metrics.filter((m) => Number.isFinite(getLoss(m)));
   if (valid.length === 0) {
     return { path: "", minLoss: 0, maxLoss: 0, latestLoss: null };
   }
-  const losses = valid.map((m) => m.total_loss);
+  const losses = valid.map((m) => getLoss(m));
   const minLoss = Math.min(...losses);
   const maxLoss = Math.max(...losses);
   const span = Math.max(1e-5, maxLoss - minLoss);
@@ -174,7 +184,7 @@ export function buildLossSparklinePoints(
   const coords = valid.map((m, idx) => {
     const x =
       valid.length === 1 ? padX + innerW / 2 : padX + (idx / (valid.length - 1)) * innerW;
-    const norm = (m.total_loss - minLoss) / span;
+    const norm = (getLoss(m) - minLoss) / span;
     const y = padY + (1 - norm) * innerH;
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
@@ -183,6 +193,6 @@ export function buildLossSparklinePoints(
     path: `M ${coords.join(" L ")}`,
     minLoss,
     maxLoss,
-    latestLoss: valid[valid.length - 1].total_loss,
+    latestLoss: getLoss(valid[valid.length - 1]),
   };
 }

@@ -8,6 +8,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from face_pipeline.config import create_onnx_session
+
 logger = logging.getLogger(__name__)
 
 
@@ -82,9 +84,8 @@ class FaceCompositor:
         """Load optional ONNX face occluder (e.g., XSeg). Falls back gracefully to soft elliptical mask."""
         if not self.use_occlusion_mask or model_path is None or not Path(model_path).is_file():
             return False
-        import onnxruntime as ort
 
-        self._occluder_session = ort.InferenceSession(str(model_path), providers=providers)
+        self._occluder_session = create_onnx_session(model_path, providers=providers)
         inp = self._occluder_session.get_inputs()[0]
         self._occ_input_name = inp.name
         if len(inp.shape) == 4:

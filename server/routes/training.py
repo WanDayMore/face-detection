@@ -1,4 +1,4 @@
-"""FastAPI V2 routes: Source Diversity Intake, 5-Min Cap Training Runs, Extend/Retrain & Sample Merge Previews."""
+"""FastAPI V3 routes: Source Diversity Intake, 5-Min Cap DFL SAEHD Training Runs, Extend/Retrain & Sample Merge Previews."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from face_pipeline.dense.dataset_builder import (
     validate_v2_duration_or_trim,
 )
 from face_pipeline.dense.landmarker import DenseFaceLandmarker
+from face_pipeline.models.registry import DFL_PRETRAINED_SPECS
 from face_pipeline.stage2.pipeline import Stage2Runner
 from face_pipeline.stage2.reference_fusion import IMAGE_EXTENSIONS
 from face_pipeline.storage.schemas import (
@@ -27,12 +28,12 @@ from face_pipeline.storage.schemas import (
     ProjectManifest,
     SourceDiversityReport,
     TrackSwapAssignment,
+    TrainingConfig,
     TrainingPresetName,
     TrainingRunMeta,
     TrimWindow,
     VFXBlendConfig,
 )
-from face_pipeline.training.presets import build_training_config
 from server.state import AppState, get_state
 
 logger = logging.getLogger(__name__)
@@ -42,14 +43,20 @@ router = APIRouter(prefix="/api/projects/{project_id}", tags=["v2-training"])
 class CreateTrainingRunRequest(BaseModel):
     track_id: int = Field(ge=1)
     source_dataset_id: str = Field(min_length=1)
-    preset: TrainingPresetName = Field(default="standard_256")
+    preset: TrainingPresetName = Field(default="dfl_wf_256_rtm")
+    pretrained_model: str | None = None
+    face_type: Literal["wf", "head"] | None = None
+    archi: Literal["liae-ud", "liae-udt", "df-ud", "df-udt"] | None = None
     total_steps: int | None = Field(default=None, ge=1, le=500_000)
     batch_size: int | None = Field(default=None, ge=2, le=64)
-    lr: float | None = Field(default=None, gt=0.0, le=1e-2)
+    eyes_mouth_prio: bool | None = None
+    uniform_yaw: bool | None = None
+    true_face_power: float | None = Field(default=None, ge=0.0, le=0.5)
+    gan_power: float | None = Field(default=None, ge=0.0, le=1.0)
+    ct_mode: Literal["lct", "rct", "sot", "mkl", "none"] | None = None
+    use_xseg: bool | None = None
     preview_interval: int | None = Field(default=None, ge=1)
     checkpoint_interval: int | None = Field(default=None, ge=1)
-    use_vgg_loss: bool | None = None
-    use_gan_loss: bool | None = None
     trim_window: TrimWindow | None = None
     target: JobTarget = JobTarget.COLAB
     auto_run_local: bool = True
@@ -58,11 +65,11 @@ class CreateTrainingRunRequest(BaseModel):
 class ExtendTrainingRunRequest(BaseModel):
     extend_steps: int = Field(ge=1, le=200_000)
     force_stage: Literal["auto", "A", "B", "C"] = "auto"
-    lr: float | None = Field(default=None, gt=0.0, le=1e-2)
+    true_face_power: float | None = Field(default=None, ge=0.0, le=0.5)
+    gan_power: float | None = Field(default=None, ge=0.0, le=1.0)
+    ct_mode: Literal["lct", "rct", "sot", "mkl", "none"] | None = None
     preview_interval: int | None = Field(default=None, ge=1)
     checkpoint_interval: int | None = Field(default=None, ge=1)
-    use_vgg_loss: bool | None = None
-    use_gan_loss: bool | None = None
     target: JobTarget = JobTarget.COLAB
     auto_run_local: bool = True
 
@@ -316,7 +323,7 @@ def create_training_run(
     body: CreateTrainingRunRequest,
     state: Annotated[AppState, Depends(get_state)],
 ) -> dict:
-    """Enforce the <= 5-minute V2 duration cap and enqueue a LIAE-UD training run."""
+    """Enforce the <= 5-minute V3 duration cap and enqueue a Real DeepFaceLab Whole-Face SAEHD training run."""
     proj = _load_project_or_404(state, project_id)
 
     # Hard <= 5-minute (300s) enforcement
@@ -334,27 +341,47 @@ def create_training_run(
             detail=f"Source dataset not found: {body.source_dataset_id}",
         ) from exc
 
-    overrides: dict[str, object] = {}
+    spec = DFL_PRETRAINED_SPECS.get(body.preset)
+    cfg_kwargs: dict[str, object] = {
+        "preset": body.preset,
+        "pretrained_model": body.pretrained_model or body.preset,
+    }
+    if spec is not None:
+        cfg_kwargs.update(
+            {
+                "resolution": spec.resolution,
+                "archi": spec.archi,
+                "face_type": spec.face_type,
+                "batch_size": spec.default_batch_size,
+                "total_steps": spec.default_steps,
+            }
+        )
     for field_name in (
+        "face_type",
+        "archi",
         "total_steps",
         "batch_size",
-        "lr",
+        "eyes_mouth_prio",
+        "uniform_yaw",
+        "true_face_power",
+        "gan_power",
+        "ct_mode",
+        "use_xseg",
         "preview_interval",
         "checkpoint_interval",
-        "use_vgg_loss",
-        "use_gan_loss",
     ):
         val = getattr(body, field_name)
         if val is not None:
-            overrides[field_name] = val
+            cfg_kwargs[field_name] = val
 
-    cfg = build_training_config(body.preset, **overrides)
+    cfg = TrainingConfig(**cfg_kwargs)  # type: ignore[arg-type]
     run_id = f"run_{uuid.uuid4().hex[:8]}"
     meta = TrainingRunMeta(
         run_id=run_id,
         project_id=project_id,
         track_id=body.track_id,
         source_dataset_id=body.source_dataset_id,
+        pretrained_model=cfg.pretrained_model,
         status="queued",
         current_step=0,
         target_steps=cfg.total_steps,
@@ -366,7 +393,7 @@ def create_training_run(
 
     job = state.queue.create_and_enqueue(
         project_id=project_id,
-        job_type=JobType.TRAIN_LIAE_MODEL,
+        job_type=JobType.TRAIN_DFL_MODEL,
         target=body.target,
         training_config=cfg,
         training_run_id=run_id,
@@ -387,25 +414,25 @@ def extend_training_run(
     body: ExtendTrainingRunRequest,
     state: Annotated[AppState, Depends(get_state)],
 ) -> dict:
-    """Queue an Extend / Retrain batch resuming weights, EMA & optimizers from an existing checkpoint."""
+    """Queue an Extend / Retrain batch resuming weights from an existing DFL SAEHD model workspace."""
     _load_project_or_404(state, project_id)
     try:
         meta = state.ws.load_training_run(project_id, run_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"Training run not found: {run_id}") from exc
 
-    ckpt_disk = state.ws.training_run_dir(project_id, run_id) / "checkpoint.pt"
-    if not meta.checkpoint_rel_path and not ckpt_disk.is_file():
+    dfl_model_dir = state.ws.training_run_dir(project_id, run_id) / "dfl_workspace" / "model"
+    if not meta.checkpoint_rel_path and not dfl_model_dir.is_dir():
         raise HTTPException(
             status_code=400,
-            detail=f"Training run '{run_id}' has no checkpoint yet; wait for initial training to save a checkpoint.",
+            detail=f"Training run '{run_id}' has no saved DFL checkpoint yet; wait for initial training to save a checkpoint.",
         )
 
     cfg_updates: dict[str, object] = {
         "extend_steps": body.extend_steps,
         "force_stage": body.force_stage,
     }
-    for field_name in ("lr", "preview_interval", "checkpoint_interval", "use_vgg_loss", "use_gan_loss"):
+    for field_name in ("true_face_power", "gan_power", "ct_mode", "preview_interval", "checkpoint_interval"):
         val = getattr(body, field_name)
         if val is not None:
             cfg_updates[field_name] = val
@@ -418,7 +445,7 @@ def extend_training_run(
 
     job = state.queue.create_and_enqueue(
         project_id=project_id,
-        job_type=JobType.TRAIN_LIAE_MODEL,
+        job_type=JobType.TRAIN_DFL_MODEL,
         target=body.target,
         training_config=new_cfg,
         training_run_id=run_id,

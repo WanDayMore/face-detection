@@ -1,8 +1,13 @@
-"""Chunked H.264 video writer, lossless stream concatenation, and audio remuxing via PyAV."""
+"""Chunked H.264 video writer (3-tier NVENC/multi-core x264), AsyncVideoWriter, lossless concat & audio remux."""
 
 from __future__ import annotations
 
 import logging
+import os
+import queue
+import shutil
+import subprocess
+import threading
 from fractions import Fraction
 from pathlib import Path
 
@@ -10,7 +15,48 @@ import av
 import numpy as np
 from typing_extensions import Self
 
+from face_pipeline.storage.scratch import AsyncDriveSyncer, copy_file_atomic
+
 logger = logging.getLogger(__name__)
+
+_FFMPEG_NVENC_CACHE: dict[str, bool] = {}
+
+
+def probe_system_ffmpeg_nvenc(ffmpeg_bin: str | None = None) -> str | None:
+    """Return path to system `ffmpeg` if it can execute `h264_nvenc` at runtime, else `None` (cached)."""
+    resolved = ffmpeg_bin or shutil.which("ffmpeg")
+    if not resolved:
+        return None
+    if resolved in _FFMPEG_NVENC_CACHE:
+        return resolved if _FFMPEG_NVENC_CACHE[resolved] else None
+    try:
+        res = subprocess.run(
+            [
+                resolved,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.04:r=25",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "h264_nvenc",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            timeout=8,
+            check=False,
+        )
+        ok = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _FFMPEG_NVENC_CACHE[resolved] = ok
+    return resolved if ok else None
 
 
 def _choose_video_codec(prefer_nvenc: bool) -> str:
@@ -19,12 +65,17 @@ def _choose_video_codec(prefer_nvenc: bool) -> str:
             av.codec.Codec("h264_nvenc", "w")
             return "h264_nvenc"
         except (av.AVError, ValueError, RuntimeError) as exc:
-            logger.debug("NVENC codec unavailable, falling back to libx264: %s", exc)
+            logger.debug("NVENC codec unavailable in PyAV, will check fallback tiers: %s", exc)
     return "libx264"
 
 
 class ChunkedVideoWriter:
-    """Writes a video segment to MP4 using NVENC (when available & requested) or libx264."""
+    """Writes a video segment to MP4 using a 3-tier smart encoder:
+
+    1. PyAV `h264_nvenc` (zero-copy in-process NVENC when bundled FFmpeg supports it)
+    2. System `ffmpeg` `h264_nvenc` pipe (unlocks hardware NVENC on Colab L4/T4 when PyAV lacks NVENC)
+    3. All-core multi-threaded PyAV `libx264` (`thread_type="AUTO"`, `thread_count=cpu_count`, `preset="fast"`)
+    """
 
     def __init__(
         self,
@@ -34,6 +85,9 @@ class ChunkedVideoWriter:
         fps: float,
         crf: int = 18,
         prefer_nvenc: bool = False,
+        *,
+        preset: str = "fast",
+        ffmpeg_nvenc_bin: str | None = None,
     ) -> None:
         self.output_path = Path(output_path)
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -43,12 +97,19 @@ class ChunkedVideoWriter:
         self.fps = fps if fps > 0 else 30.0
         self.crf = crf
         self.prefer_nvenc = prefer_nvenc
+        self.preset = preset
+        self._ffmpeg_nvenc_bin = ffmpeg_nvenc_bin
 
         self._container: av.container.OutputContainer | None = None
         self._stream: av.video.stream.VideoStream | None = None
+        self._ffmpeg_proc: subprocess.Popen[bytes] | None = None
         self._codec_name: str = "libx264"
         self._frames_written = 0
         self._open()
+
+    @property
+    def codec_name(self) -> str:
+        return self._codec_name
 
     def _init_with_codec(self, name: str) -> None:
         rate = Fraction(self.fps).limit_denominator(10000)
@@ -61,9 +122,12 @@ class ChunkedVideoWriter:
             if name == "h264_nvenc":
                 stream.options = {"preset": "p4", "cq": str(self.crf), "rc": "vbr"}
             else:
-                stream.options = {"crf": str(self.crf), "preset": "medium"}
+                # Enable full multi-core CPU encoding so A100/CPU software encoding never stalls the pipeline
+                stream.codec_context.thread_type = "AUTO"
+                stream.codec_context.thread_count = max(1, os.cpu_count() or 1)
+                stream.options = {"crf": str(self.crf), "preset": self.preset, "threads": "0"}
             # Eagerly open codec context (avcodec_open2) so NVENC init failures on A100/Colab
-            # trigger immediate libx264 fallback here instead of crashing lazily on write_frame().
+            # trigger immediate fallback here instead of crashing lazily on write_frame().
             stream.codec_context.open()
             self._container = container
             self._stream = stream
@@ -76,25 +140,91 @@ class ChunkedVideoWriter:
             self.output_path.unlink(missing_ok=True)
             raise
 
+    def _init_ffmpeg_nvenc_pipe(self, ffmpeg_bin: str) -> None:
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-s",
+            f"{self.width}x{self.height}",
+            "-r",
+            f"{self.fps:.6f}",
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p4",
+            "-rc",
+            "vbr",
+            "-cq",
+            str(self.crf),
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(self.output_path),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        self._ffmpeg_proc = proc
+        self._codec_name = "ffmpeg_h264_nvenc"
+
     def _open(self) -> None:
-        codec_name = _choose_video_codec(self.prefer_nvenc)
-        try:
-            self._init_with_codec(codec_name)
-        except Exception as exc:
-            if codec_name != "libx264":
-                logger.info(
-                    "Hardware encoder '%s' unavailable at runtime (%s); falling back to libx264.",
-                    codec_name,
-                    exc,
-                )
-                self._init_with_codec("libx264")
-            else:
-                raise
+        if self.prefer_nvenc:
+            # Tier 1: PyAV in-process h264_nvenc
+            codec_name = _choose_video_codec(True)
+            if codec_name == "h264_nvenc":
+                try:
+                    self._init_with_codec("h264_nvenc")
+                    return
+                except Exception as exc:  # noqa: BLE001 — Graceful encoder tier fallback
+                    logger.info("PyAV h264_nvenc unavailable at runtime (%s); checking system FFmpeg NVENC.", exc)
+
+            # Tier 2: System FFmpeg h264_nvenc pipe (common on Colab L4/T4)
+            ffmpeg_bin = self._ffmpeg_nvenc_bin or probe_system_ffmpeg_nvenc()
+            if ffmpeg_bin:
+                try:
+                    self._init_ffmpeg_nvenc_pipe(ffmpeg_bin)
+                    return
+                except (OSError, subprocess.SubprocessError) as exc:
+                    logger.info("System FFmpeg h264_nvenc pipe failed (%s); falling back to all-core libx264.", exc)
+
+        # Tier 3: All-core multi-threaded PyAV libx264
+        self._init_with_codec("libx264")
 
     def write_frame(self, bgr: np.ndarray) -> None:
-        assert self._container is not None and self._stream is not None
         if bgr.shape[1] != self.width or bgr.shape[0] != self.height:
             bgr = bgr[: self.height, : self.width]
+
+        if self._ffmpeg_proc is not None:
+            assert self._ffmpeg_proc.stdin is not None
+            raw = np.ascontiguousarray(bgr, dtype=np.uint8).tobytes()
+            try:
+                self._ffmpeg_proc.stdin.write(raw)
+            except (BrokenPipeError, OSError) as exc:
+                if self._frames_written == 0:
+                    logger.info("System FFmpeg NVENC pipe failed on frame 0 (%s); falling back to libx264.", exc)
+                    self._close_ffmpeg_pipe(ignore_error=True)
+                    self.output_path.unlink(missing_ok=True)
+                    self._init_with_codec("libx264")
+                    self.write_frame(bgr)
+                    return
+                raise RuntimeError(f"FFmpeg NVENC pipe write failed at frame {self._frames_written}: {exc}") from exc
+            self._frames_written += 1
+            return
+
+        assert self._container is not None and self._stream is not None
         frame = av.VideoFrame.from_ndarray(bgr, format="bgr24")
         frame.pts = self._frames_written
         try:
@@ -113,7 +243,32 @@ class ChunkedVideoWriter:
                 raise
         self._frames_written += 1
 
+    def _close_ffmpeg_pipe(self, *, ignore_error: bool = False) -> None:
+        proc = self._ffmpeg_proc
+        self._ffmpeg_proc = None
+        if proc is None:
+            return
+        stderr_out = b""
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+            if proc.stderr is not None:
+                stderr_out = proc.stderr.read()
+                proc.stderr.close()
+            rc = proc.wait(timeout=120)
+            if not ignore_error and self._frames_written > 0 and rc != 0:
+                msg = stderr_out.decode("utf-8", errors="ignore").strip()
+                raise RuntimeError(f"FFmpeg NVENC exited with code {rc}: {msg}")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+            if not ignore_error:
+                raise
+
     def close(self) -> None:
+        if self._ffmpeg_proc is not None:
+            self._close_ffmpeg_pipe(ignore_error=False)
+            return
         if self._container is not None:
             try:
                 if self._stream is not None and self._frames_written > 0:
@@ -130,7 +285,134 @@ class ChunkedVideoWriter:
     def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+
+class AsyncVideoWriter:
+    """Dedicated bounded background encoder thread overlapping H.264 encoding with GPU inference.
+
+    Drop-in replacement for `ChunkedVideoWriter`. Optionally writes to a local NVMe scratch file
+    and atomically syncs to `final_sync_path` (e.g., Google Drive) on `close()`.
+    """
+
+    def __init__(
+        self,
+        output_path: Path | str,
+        width: int,
+        height: int,
+        fps: float,
+        crf: int = 18,
+        prefer_nvenc: bool = False,
+        *,
+        preset: str = "fast",
+        max_queue_size: int = 24,
+        final_sync_path: Path | None = None,
+        drive_syncer: AsyncDriveSyncer | None = None,
+        writer_instance: ChunkedVideoWriter | None = None,
+    ) -> None:
+        self.output_path = Path(output_path)
+        self._final_sync_path = Path(final_sync_path) if final_sync_path else None
+        self._drive_syncer = drive_syncer
+        self._writer = writer_instance or ChunkedVideoWriter(
+            output_path=self.output_path,
+            width=width,
+            height=height,
+            fps=fps,
+            crf=crf,
+            prefer_nvenc=prefer_nvenc,
+            preset=preset,
+        )
+        self._queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=max(2, max_queue_size))
+        self._error: BaseException | None = None
+        self._error_lock = threading.Lock()
+        self._closed = False
+        self._thread = threading.Thread(target=self._run, name="async-video-writer", daemon=True)
+        self._thread.start()
+
+    @property
+    def codec_name(self) -> str:
+        return self._writer.codec_name
+
+    def _record_error(self, exc: BaseException) -> None:
+        with self._error_lock:
+            if self._error is None:
+                self._error = exc
+
+    def _raise_if_failed(self) -> None:
+        with self._error_lock:
+            err = self._error
+        if err is not None:
+            raise err
+
+    def _run(self) -> None:
+        try:
+            while True:
+                frame = self._queue.get()
+                try:
+                    if frame is None:
+                        return
+                    self._writer.write_frame(frame)
+                finally:
+                    self._queue.task_done()
+        except BaseException as exc:  # noqa: BLE001 — Propagate background encoder failure deterministically
+            self._record_error(exc)
+            # Drain remaining queued items so producer never deadlocks waiting on a full queue
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                    self._queue.task_done()
+                    if item is None:
+                        break
+                except queue.Empty:
+                    break
+        finally:
+            try:
+                self._writer.close()
+            except BaseException as close_exc:  # noqa: BLE001
+                self._record_error(close_exc)
+
+    def write_frame(self, bgr: np.ndarray) -> None:
+        self._raise_if_failed()
+        if self._closed:
+            raise RuntimeError("Cannot write_frame() on a closed AsyncVideoWriter.")
+        # Put with periodic timeout so an encoder failure wakes the producer immediately
+        while True:
+            self._raise_if_failed()
+            try:
+                self._queue.put(bgr, timeout=0.5)
+                return
+            except queue.Full:
+                continue
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            while True:
+                if not self._thread.is_alive():
+                    break
+                try:
+                    self._queue.put(None, timeout=0.5)
+                    break
+                except queue.Full:
+                    continue
+            self._thread.join(timeout=300.0)
+        self._raise_if_failed()
+        if (
+            self._final_sync_path is not None
+            and self._final_sync_path.resolve() != self.output_path.resolve()
+            and self.output_path.is_file()
+        ):
+            if self._drive_syncer is not None:
+                self._drive_syncer.enqueue_file(self.output_path, self._final_sync_path, delete_src=True)
+            else:
+                copy_file_atomic(self.output_path, self._final_sync_path)
+                self.output_path.unlink(missing_ok=True)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
 

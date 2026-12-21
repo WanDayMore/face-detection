@@ -8,6 +8,8 @@ from typing import Literal
 import cv2
 import numpy as np
 
+from face_pipeline.config import create_onnx_session
+
 
 class FaceEnhancer:
     """Restores crisp facial details on swapped crops using GFPGAN or CodeFormer ONNX."""
@@ -29,9 +31,8 @@ class FaceEnhancer:
             return
         if model_path is None or not Path(model_path).is_file():
             raise FileNotFoundError(f"Enhancer model '{self.backend}' not found at {model_path}")
-        import onnxruntime as ort
 
-        self._session = ort.InferenceSession(str(model_path), providers=providers)
+        self._session = create_onnx_session(model_path, providers=providers)
         self._input_names = [inp.name for inp in self._session.get_inputs()]
         self._output_names = [out.name for out in self._session.get_outputs()]
         shape = self._session.get_inputs()[0].shape

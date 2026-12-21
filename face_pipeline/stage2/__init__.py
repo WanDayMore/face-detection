@@ -9,12 +9,14 @@ from .base import (
     swapper_registry,
 )
 from .blending import FaceCompositor, LandmarkSmoother, lab_color_transfer
+from .dfm_swapper import DFMSwapperPlugin
 from .enhancer import FaceEnhancer
 from .faceset_exporter import AlignedFacesetExporter
+from .inpainting import LaMaInpainter, compute_exposed_jaw_mask
 from .inswapper import InSwapper128Swapper
-from .liae_swapper import LIAEUDSwapperPlugin
 from .pipeline import Stage2Runner
 from .reference_fusion import analyze_reference_set, fuse_embeddings
+from .temporal_stabilizer import OpticalFlowTemporalStabilizer
 from .vfx_compositor import (
     TemporalMaskSmoother,
     VFXCompositor,
@@ -29,12 +31,14 @@ from .vfx_compositor import (
 __all__ = [
     "AlignedFacesetExporter",
     "BaseFaceSwapper",
+    "DFMSwapperPlugin",
     "FaceCompositor",
     "FaceEnhancer",
     "IdentitySpec",
     "InSwapper128Swapper",
-    "LIAEUDSwapperPlugin",
+    "LaMaInpainter",
     "LandmarkSmoother",
+    "OpticalFlowTemporalStabilizer",
     "PreparedIdentity",
     "Stage2Runner",
     "SwapperRegistry",
@@ -43,6 +47,7 @@ __all__ = [
     "VFXCompositor",
     "analyze_reference_set",
     "apply_directional_relighting",
+    "compute_exposed_jaw_mask",
     "fuse_embeddings",
     "lab_color_transfer",
     "laplacian_pyramid_blend",

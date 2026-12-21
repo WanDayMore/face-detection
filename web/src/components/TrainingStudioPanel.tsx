@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import type {
+  DFLPretrainedItem,
   JobTarget,
   ProjectManifest,
   SourceDiversityReport,
@@ -29,6 +30,30 @@ import {
   validateTrimWindow,
 } from "../utils/v2Studio";
 
+export interface StartDFLTrainingPayload {
+  track_id: number;
+  source_dataset_id: string;
+  preset: TrainingPresetName;
+  pretrained_model?: string;
+  total_steps?: number;
+  eyes_mouth_prio?: boolean;
+  uniform_yaw?: boolean;
+  true_face_power?: number;
+  gan_power?: number;
+  ct_mode?: "lct" | "rct" | "sot" | "mkl" | "none";
+  use_xseg?: boolean;
+  trim_window?: TrimWindow | null;
+  target: JobTarget;
+}
+
+export interface ExtendDFLTrainingPayload {
+  extend_steps: number;
+  force_stage: "auto" | "A" | "B" | "C";
+  true_face_power?: number;
+  gan_power?: number;
+  target: JobTarget;
+}
+
 interface TrainingStudioPanelProps {
   project: ProjectManifest;
   index: TracksIndex | null;
@@ -36,26 +61,13 @@ interface TrainingStudioPanelProps {
   selectedDatasetId: string | null;
   runs: TrainingRunMeta[];
   selectedRunId: string | null;
+  dflPretrained: DFLPretrainedItem[];
   trimWindow: TrimWindow | null;
   colabOnline: boolean;
   onSelectRun: (runId: string) => void;
   onChangeTrimWindow: (trim: TrimWindow | null) => void;
-  onStartTraining: (payload: {
-    track_id: number;
-    source_dataset_id: string;
-    preset: TrainingPresetName;
-    total_steps?: number;
-    trim_window?: TrimWindow | null;
-    target: JobTarget;
-  }) => Promise<void>;
-  onExtendTraining: (
-    runId: string,
-    payload: {
-      extend_steps: number;
-      force_stage: "auto" | "A" | "B" | "C";
-      target: JobTarget;
-    },
-  ) => Promise<void>;
+  onStartTraining: (payload: StartDFLTrainingPayload) => Promise<void>;
+  onExtendTraining: (runId: string, payload: ExtendDFLTrainingPayload) => Promise<void>;
   onRefreshRuns: () => Promise<void>;
 }
 
@@ -66,6 +78,7 @@ export function TrainingStudioPanel({
   selectedDatasetId,
   runs,
   selectedRunId,
+  dflPretrained,
   trimWindow,
   colabOnline,
   onSelectRun,
@@ -79,8 +92,15 @@ export function TrainingStudioPanel({
     [index],
   );
   const [trackId, setTrackId] = useState<number>(activeTracks[0]?.track_id ?? 1);
-  const [preset, setPreset] = useState<TrainingPresetName>("standard_256");
+  const [preset, setPreset] = useState<TrainingPresetName>("dfl_wf_256_rtm");
+  const [pretrainedModel, setPretrainedModel] = useState<string>("dfl_wf_256_rtm");
   const [customSteps, setCustomSteps] = useState<string>("");
+  const [trueFacePower, setTrueFacePower] = useState<number>(0.01);
+  const [ganPower, setGanPower] = useState<number>(0.1);
+  const [eyesMouthPrio, setEyesMouthPrio] = useState<boolean>(true);
+  const [uniformYaw, setUniformYaw] = useState<boolean>(true);
+  const [useXseg, setUseXseg] = useState<boolean>(true);
+  const [ctMode, setCtMode] = useState<"lct" | "rct" | "sot" | "mkl" | "none">("lct");
   const [target, setTarget] = useState<JobTarget>(colabOnline ? "colab" : "local");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -88,7 +108,7 @@ export function TrainingStudioPanel({
   // Live run monitor state
   const [runDetail, setRunDetail] = useState<TrainingRunDetailResponse | null>(null);
   const [previewIdx, setPreviewIdx] = useState(0);
-  const [extendSteps, setExtendSteps] = useState(15000);
+  const [extendSteps, setExtendSteps] = useState(10000);
   const [extendStage, setExtendStage] = useState<"auto" | "A" | "B" | "C">("C");
   const [extending, setExtending] = useState(false);
 
@@ -135,6 +155,15 @@ export function TrainingStudioPanel({
     onChangeTrimWindow(clampTrimWindow(videoDur, 0, Math.min(videoDur, MAX_V2_DURATION_SEC)));
   };
 
+  const handleSelectPreset = (nextPreset: TrainingPresetName) => {
+    setPreset(nextPreset);
+    // Keep pretrained model aligned with chosen preset unless user picked a custom Drive drop-in
+    const isCustom = dflPretrained.some((m) => m.key === pretrainedModel && m.source === "custom");
+    if (!isCustom) {
+      setPretrainedModel(nextPreset);
+    }
+  };
+
   const handleStart = async () => {
     if (!effectiveDatasetId) {
       setError("Upload or select a Source Identity dataset above first.");
@@ -152,7 +181,14 @@ export function TrainingStudioPanel({
         track_id: trackId,
         source_dataset_id: effectiveDatasetId,
         preset,
+        pretrained_model: pretrainedModel,
         total_steps: parsedSteps && Number.isFinite(parsedSteps) && parsedSteps > 0 ? parsedSteps : undefined,
+        eyes_mouth_prio: eyesMouthPrio,
+        uniform_yaw: uniformYaw,
+        true_face_power: trueFacePower,
+        gan_power: ganPower,
+        ct_mode: ctMode,
+        use_xseg: useXseg,
         trim_window: trimWindow,
         target,
       });
@@ -171,6 +207,8 @@ export function TrainingStudioPanel({
       await onExtendTraining(runDetail.run_id, {
         extend_steps: Math.max(100, extendSteps),
         force_stage: extendStage,
+        true_face_power: trueFacePower,
+        gan_power: ganPower,
         target,
       });
     } catch (err: unknown) {
@@ -186,6 +224,9 @@ export function TrainingStudioPanel({
   );
   const previewList = runDetail?.preview_rel_paths ?? [];
   const activePreviewRel = previewList[previewIdx] ?? runDetail?.latest_preview_rel_path ?? null;
+  const canExtend = Boolean(
+    runDetail && (runDetail.checkpoint_rel_path || runDetail.dfm_rel_path || runDetail.current_step > 0),
+  );
 
   return (
     <section className="bg-studio-card border border-studio-border rounded-lg p-3 space-y-3">
@@ -193,7 +234,7 @@ export function TrainingStudioPanel({
         <div className="flex items-center gap-1.5">
           <Sparkles className="w-4 h-4 text-emerald-400" />
           <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-200">
-            LIAE-UD Neural Training Studio (Stages A → B → C)
+            Real DeepFaceLab WF SAEHD Studio
           </h3>
         </div>
         <button
@@ -217,7 +258,7 @@ export function TrainingStudioPanel({
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 font-medium text-slate-200">
             <Scissors className="w-3.5 h-3.5 text-sky-400" />
-            V2 5-Min Window ({formatDurationMMSS(trimCheck.spanSec)} / 5:00 max)
+            5-Min Window ({formatDurationMMSS(trimCheck.spanSec)} / 5:00 max)
           </span>
           {trimWindow ? (
             <button
@@ -284,7 +325,7 @@ export function TrainingStudioPanel({
         )}
       </div>
 
-      {/* Target Track & Preset Cards */}
+      {/* Target Track, DFL Presets & Pretrained WF Base Model Selector */}
       <div className="space-y-2">
         <label className="text-[11px] text-slate-400 block">Target Face Track to Replace</label>
         <select
@@ -310,7 +351,7 @@ export function TrainingStudioPanel({
               <button
                 key={card.id}
                 type="button"
-                onClick={() => setPreset(card.id)}
+                onClick={() => handleSelectPreset(card.id)}
                 className={`text-left p-2 rounded-lg border transition ${
                   active
                     ? "bg-emerald-500/15 border-emerald-400 text-white"
@@ -318,36 +359,142 @@ export function TrainingStudioPanel({
                 }`}
               >
                 <div className="text-xs font-semibold">{card.label}</div>
-                <div className="text-[10px] text-slate-400 mt-0.5">{card.defaultSteps.toLocaleString()} steps</div>
+                <div className="text-[10px] text-slate-400 mt-0.5">
+                  {card.archi.toUpperCase()} · {card.defaultSteps.toLocaleString()}
+                </div>
                 <div className="text-[10px] text-emerald-300/90 mt-0.5">{card.estimatedTime}</div>
               </button>
             );
           })}
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
-          <label className="text-[11px] text-slate-400 space-y-1">
-            <span>Custom Steps (optional)</span>
-            <input
-              type="number"
-              min={100}
-              placeholder="Preset default"
-              value={customSteps}
-              onChange={(e) => setCustomSteps(e.target.value)}
-              className="w-full bg-studio-bg border border-studio-border rounded px-2 py-1 text-xs text-slate-100"
-            />
-          </label>
-          <label className="text-[11px] text-slate-400 space-y-1">
-            <span>Compute Target</span>
-            <select
-              value={target}
-              onChange={(e) => setTarget(e.target.value as JobTarget)}
-              className="w-full bg-studio-bg border border-studio-border rounded px-2 py-1 text-xs text-slate-100"
-            >
-              <option value="colab">Colab Pro GPU {colabOnline ? "(Online)" : "(Queued)"}</option>
-              <option value="local">Local CPU (Test Only)</option>
-            </select>
-          </label>
+        {/* Pretrained Whole-Face Base Model (Catalog + Custom Drive Drop-Ins) */}
+        <label className="text-[11px] text-slate-400 block space-y-1">
+          <span>Pretrained Whole-Face Base Model (Auto-Cached or Drive Drop-In)</span>
+          <select
+            value={pretrainedModel}
+            onChange={(e) => setPretrainedModel(e.target.value)}
+            className="w-full bg-studio-bg border border-studio-border rounded-md px-2.5 py-1.5 text-xs text-slate-100"
+          >
+            {dflPretrained.length > 0 ? (
+              dflPretrained.map((m) => (
+                <option key={m.key} value={m.key}>
+                  {m.label} ({m.source === "custom" ? "Custom Drive" : m.installed ? "Cached" : `~${m.size_mb_approx}MB`})
+                </option>
+              ))
+            ) : (
+              <>
+                <option value="dfl_wf_224_fast">DFL WF 224 Fast (LIAE-UD)</option>
+                <option value="dfl_wf_256_rtm">DFL WF 256 RTM (LIAE-UDT)</option>
+                <option value="dfl_wf_320_cinema">DFL WF 320 Cinema (LIAE-UDT)</option>
+              </>
+            )}
+          </select>
+        </label>
+
+        {/* SAEHD Tuning Controls */}
+        <div className="bg-studio-bg border border-studio-border rounded-lg p-2.5 space-y-2 text-[11px]">
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="block space-y-0.5">
+              <div className="flex justify-between text-slate-300">
+                <span>True Face Power</span>
+                <span className="font-mono">{trueFacePower.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={0.25}
+                step={0.01}
+                value={trueFacePower}
+                onChange={(e) => setTrueFacePower(Number(e.target.value))}
+                className="w-full accent-sky-400"
+              />
+            </label>
+            <label className="block space-y-0.5">
+              <div className="flex justify-between text-slate-300">
+                <span>GAN Detail Power</span>
+                <span className="font-mono">{ganPower.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={0.5}
+                step={0.05}
+                value={ganPower}
+                onChange={(e) => setGanPower(Number(e.target.value))}
+                className="w-full accent-emerald-400"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap gap-x-3 gap-y-1.5 text-slate-200">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={eyesMouthPrio}
+                onChange={(e) => setEyesMouthPrio(e.target.checked)}
+                className="accent-emerald-400"
+              />
+              <span>Eyes &amp; Mouth Priority</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={uniformYaw}
+                onChange={(e) => setUniformYaw(e.target.checked)}
+                className="accent-emerald-400"
+              />
+              <span>Uniform Yaw</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={useXseg}
+                onChange={(e) => setUseXseg(e.target.checked)}
+                className="accent-emerald-400"
+              />
+              <span>XSeg Masking</span>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 pt-0.5">
+            <label className="text-[11px] text-slate-400 space-y-1">
+              <span>Color Mode</span>
+              <select
+                value={ctMode}
+                onChange={(e) => setCtMode(e.target.value as typeof ctMode)}
+                className="w-full bg-studio-card border border-studio-border rounded px-2 py-1 text-xs text-slate-100"
+              >
+                <option value="lct">LCT</option>
+                <option value="sot">SOT</option>
+                <option value="rct">RCT</option>
+                <option value="mkl">MKL</option>
+                <option value="none">None</option>
+              </select>
+            </label>
+            <label className="text-[11px] text-slate-400 space-y-1">
+              <span>Custom Steps</span>
+              <input
+                type="number"
+                min={100}
+                placeholder="Default"
+                value={customSteps}
+                onChange={(e) => setCustomSteps(e.target.value)}
+                className="w-full bg-studio-card border border-studio-border rounded px-2 py-1 text-xs text-slate-100"
+              />
+            </label>
+            <label className="text-[11px] text-slate-400 space-y-1">
+              <span>Compute</span>
+              <select
+                value={target}
+                onChange={(e) => setTarget(e.target.value as JobTarget)}
+                className="w-full bg-studio-card border border-studio-border rounded px-2 py-1 text-xs text-slate-100"
+              >
+                <option value="colab">Colab GPU {colabOnline ? "(On)" : "(Q)"}</option>
+                <option value="local">Local CPU</option>
+              </select>
+            </label>
+          </div>
         </div>
 
         <button
@@ -357,7 +504,7 @@ export function TrainingStudioPanel({
           className="w-full py-2 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-slate-950 font-semibold text-xs inline-flex items-center justify-center gap-1.5 transition"
         >
           <Play className="w-3.5 h-3.5" />
-          {submitting ? "Queuing LIAE-UD Run..." : "Train Cinema LIAE-UD Model"}
+          {submitting ? "Queuing DFL SAEHD Run..." : "Train Real DeepFaceLab WF Model (.dfm)"}
         </button>
 
         {error && <p className="text-xs text-rose-400">{error}</p>}
@@ -369,7 +516,7 @@ export function TrainingStudioPanel({
           <div className="flex items-center justify-between gap-2">
             <label className="text-[11px] font-semibold text-slate-300 inline-flex items-center gap-1">
               <Activity className="w-3.5 h-3.5 text-sky-400" />
-              Training Run Monitor
+              DFL Run Monitor
             </label>
             <select
               value={activeRunId ?? ""}
@@ -391,6 +538,11 @@ export function TrainingStudioPanel({
                   Step {runDetail.current_step.toLocaleString()} / {runDetail.target_steps.toLocaleString()}
                 </span>
                 <div className="flex items-center gap-1.5">
+                  {runDetail.dfm_rel_path && (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-semibold">
+                      .dfm Ready
+                    </span>
+                  )}
                   <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 font-semibold">
                     Stage {runDetail.current_stage}
                   </span>
@@ -404,7 +556,7 @@ export function TrainingStudioPanel({
               {spark.path && (
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[10px] text-slate-400">
-                    <span>Loss Curve ({runDetail.metrics.length} pts)</span>
+                    <span>SAEHD Loss Curve ({runDetail.metrics.length} pts)</span>
                     <span className="font-mono text-emerald-300">
                       Latest: {spark.latestLoss?.toFixed(4)}
                     </span>
@@ -429,14 +581,14 @@ export function TrainingStudioPanel({
               {activePreviewRel && (
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[10px] text-slate-400">
-                    <span>Live 4-Col Preview (Orig | Recon | Swap | Mask)</span>
+                    <span>Live DFL 4-Col Preview (Src | Dst | Swap | Mask)</span>
                     <span className="font-mono text-slate-300">
                       {previewIdx + 1}/{Math.max(1, previewList.length)}
                     </span>
                   </div>
                   <img
                     src={`${api.assetUrl(project.project_id, activePreviewRel)}?t=${runDetail.current_step}`}
-                    alt="Training live preview grid"
+                    alt="DFL live preview grid"
                     className="w-full rounded border border-studio-border bg-black"
                   />
                   {previewList.length > 1 && (
@@ -453,11 +605,11 @@ export function TrainingStudioPanel({
               )}
 
               {/* Extend / Retrain Batch */}
-              {runDetail.checkpoint_rel_path && (
+              {canExtend && (
                 <div className="border-t border-studio-border pt-2 space-y-2">
                   <p className="text-[11px] font-semibold text-slate-200 inline-flex items-center gap-1">
                     <RotateCw className="w-3 h-3 text-amber-400" />
-                    Extend / Retrain Batch (Resume Checkpoint)
+                    Extend / Retrain Batch (Resume DFL Workspace)
                   </p>
                   <div className="grid grid-cols-2 gap-2">
                     <label className="text-[10px] text-slate-400 space-y-0.5">
@@ -479,10 +631,10 @@ export function TrainingStudioPanel({
                         onChange={(e) => setExtendStage(e.target.value as "auto" | "A" | "B" | "C")}
                         className="w-full bg-studio-card border border-studio-border rounded px-2 py-1 text-xs text-slate-100"
                       >
-                        <option value="C">Stage C (Fine Lighting Polish)</option>
-                        <option value="B">Stage B (VGG + PatchGAN Sharpness)</option>
+                        <option value="C">Stage C (Fine Polish + Re-export .dfm)</option>
+                        <option value="B">Stage B (Unwarp + True Face + GAN)</option>
                         <option value="auto">Auto Curriculum</option>
-                        <option value="A">Stage A (Warp Generalization)</option>
+                        <option value="A">Stage A (Warp + Eyes/Mouth Lock)</option>
                       </select>
                     </label>
                   </div>

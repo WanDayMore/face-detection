@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -10,6 +11,7 @@ import numpy as np
 
 from face_pipeline.dense.parser import BiSeNetFaceParser
 from face_pipeline.stage2.blending import FaceCompositor, lab_color_transfer
+from face_pipeline.stage2.inpainting import LaMaInpainter, compute_exposed_jaw_mask
 from face_pipeline.storage.schemas import VFXBlendConfig
 
 logger = logging.getLogger(__name__)
@@ -304,8 +306,25 @@ def _shape_mask(mask: np.ndarray, erode_px: int, blur_px: int) -> np.ndarray:
     return np.clip(m, 0.0, 1.0).astype(np.float32)
 
 
+@dataclass
+class PreparedCompositeInput:
+    """Thread-safe payload handed from the GPU masking/inpainting stage to the parallel CPU VFX pool."""
+
+    swapped_crop_bgr: np.ndarray
+    target_crop_bgr: np.ndarray
+    crop_mask: np.ndarray
+    bg_roi: np.ndarray
+    roi_inv_M: np.ndarray
+    rx1: int
+    ry1: int
+    rx2: int
+    ry2: int
+    track_id: int
+    frame_idx: int
+
+
 class VFXCompositor:
-    """Full V2 Cinema VFX Compositor uniting BiSeNet, XSeg, Relighting, LCT/SOT, Grain & Multi-Band Blend."""
+    """Full V3 Cinema VFX Compositor uniting BiSeNet, XSeg, LaMa Jaw Inpainting, Relighting, LCT/SOT, Grain & Multi-Band Blend."""
 
     def __init__(
         self,
@@ -313,6 +332,7 @@ class VFXCompositor:
         *,
         bisenet_parser: BiSeNetFaceParser | None = None,
         xseg_compositor: FaceCompositor | None = None,
+        inpainter: LaMaInpainter | None = None,
     ) -> None:
         self.cfg = config or VFXBlendConfig()
         self.bisenet = bisenet_parser or BiSeNetFaceParser()
@@ -320,6 +340,7 @@ class VFXCompositor:
             use_occlusion_mask=self.cfg.use_xseg_occluder,
             color_transfer=False,
         )
+        self.inpainter = inpainter or LaMaInpainter()
         self.mask_smoother = TemporalMaskSmoother(alpha=self.cfg.temporal_mask_smoothing)
 
     def load_models(
@@ -328,11 +349,14 @@ class VFXCompositor:
         *,
         bisenet_path: Path | None = None,
         xseg_path: Path | None = None,
+        lama_path: Path | None = None,
     ) -> None:
         if self.cfg.use_bisenet_parsing and bisenet_path and bisenet_path.is_file():
             self.bisenet.load(providers, bisenet_path)
         if self.cfg.use_xseg_occluder and xseg_path and xseg_path.is_file():
             self.xseg.load_occluder(providers, xseg_path)
+        if self.cfg.jaw_inpaint_enabled and lama_path and lama_path.is_file():
+            self.inpainter.load(providers, lama_path)
 
     def build_crop_mask(
         self,
@@ -368,7 +392,7 @@ class VFXCompositor:
         shaped = _shape_mask(base, erode_px=self.cfg.mask_erode_px, blur_px=self.cfg.mask_blur_px)
         return self.mask_smoother.smooth(track_id, frame_idx, shaped)
 
-    def composite(
+    def prepare_gpu_stage(
         self,
         frame_bgr: np.ndarray,
         swapped_crop_bgr: np.ndarray,
@@ -376,10 +400,14 @@ class VFXCompositor:
         affine_matrix: np.ndarray,
         *,
         pred_mask: np.ndarray | None = None,
+        target_mask: np.ndarray | None = None,
         track_id: int = 0,
         frame_idx: int = 0,
-    ) -> np.ndarray:
-        """Apply VFX color/relighting/grain in crop space, warp onto tight ROI, and multi-band blend."""
+    ) -> PreparedCompositeInput | None:
+        """Run GPU-bound semantic/occlusion masking and LaMa jaw inpainting on the main GPU thread.
+
+        Returns a self-contained `PreparedCompositeInput` safe for GIL-free parallel CPU VFX blending.
+        """
         ch, cw = target_crop_bgr.shape[:2]
         if swapped_crop_bgr.shape[:2] != (ch, cw):
             swapped_crop_bgr = cv2.resize(swapped_crop_bgr, (cw, ch), interpolation=cv2.INTER_CUBIC)
@@ -388,32 +416,6 @@ class VFXCompositor:
             target_crop_bgr, pred_mask=pred_mask, track_id=track_id, frame_idx=frame_idx
         )
 
-        # 1. Color transfer (LCT / SOT / LAB / none)
-        styled = swapped_crop_bgr
-        if self.cfg.color_transfer_mode == "lct":
-            styled = lct_color_transfer(styled, target_crop_bgr, mask=crop_mask)
-        elif self.cfg.color_transfer_mode == "sot":
-            styled = sot_color_transfer(styled, target_crop_bgr, mask=crop_mask)
-        elif self.cfg.color_transfer_mode == "lab":
-            styled = lab_color_transfer(styled, target_crop_bgr, mask=crop_mask)
-
-        # 2. Spatial directional relighting (shadows & highlights)
-        if self.cfg.directional_relight_strength > 1e-4:
-            styled = apply_directional_relighting(
-                styled, target_crop_bgr, mask=crop_mask, strength=self.cfg.directional_relight_strength
-            )
-
-        # 3. Sensor grain matching
-        if self.cfg.grain_match_strength > 1e-4:
-            styled = match_sensor_grain(
-                styled,
-                target_crop_bgr,
-                mask=crop_mask,
-                strength=self.cfg.grain_match_strength,
-                seed=(frame_idx * 31 + track_id),
-            )
-
-        # 4. Warp onto full-frame coordinates (cropped to tight padded ROI for 4K speed)
         fh, fw = frame_bgr.shape[:2]
         inv_M = cv2.invertAffineTransform(np.asarray(affine_matrix, dtype=np.float32))
         corners = np.array([[0, 0, 1], [cw, 0, 1], [cw, ch, 1], [0, ch, 1]], dtype=np.float32)
@@ -424,35 +426,129 @@ class VFXCompositor:
         rx2 = min(fw, int(np.ceil(warped_corners[:, 0].max())) + pad)
         ry2 = min(fh, int(np.ceil(warped_corners[:, 1].max())) + pad)
         if rx2 - rx1 < 8 or ry2 - ry1 < 8:
-            return frame_bgr
+            return None
 
-        # Shift inverse affine matrix into ROI coordinates
         roi_inv_M = inv_M.copy()
         roi_inv_M[0, 2] -= rx1
         roi_inv_M[1, 2] -= ry1
         rw, rh = rx2 - rx1, ry2 - ry1
 
-        bg_roi = frame_bgr[ry1:ry2, rx1:rx2]
-        warped_face = cv2.warpAffine(
-            styled, roi_inv_M, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101
-        )
-        warped_mask = cv2.warpAffine(
-            crop_mask, roi_inv_M, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+        bg_roi = frame_bgr[ry1:ry2, rx1:rx2].copy()
+
+        # LaMa Neural Jaw/Neck Silhouette Inpainting runs on GPU stage before handing off to CPU VFX workers
+        if self.cfg.jaw_inpaint_enabled and target_mask is not None and pred_mask is not None:
+            exposed_crop = compute_exposed_jaw_mask(
+                target_mask,
+                pred_mask,
+                dilate_px=self.cfg.jaw_inpaint_dilate_px,
+            )
+            if float((exposed_crop > 0.25).sum()) >= 16.0:
+                if exposed_crop.shape[:2] != (ch, cw):
+                    exposed_crop = cv2.resize(exposed_crop, (cw, ch), interpolation=cv2.INTER_LINEAR)
+                warped_exposed = cv2.warpAffine(
+                    exposed_crop,
+                    roi_inv_M,
+                    (rw, rh),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0.0,
+                )
+                bg_roi = self.inpainter.inpaint(bg_roi, warped_exposed)
+
+        return PreparedCompositeInput(
+            swapped_crop_bgr=swapped_crop_bgr,
+            target_crop_bgr=target_crop_bgr,
+            crop_mask=crop_mask,
+            bg_roi=bg_roi,
+            roi_inv_M=roi_inv_M,
+            rx1=rx1,
+            ry1=ry1,
+            rx2=rx2,
+            ry2=ry2,
+            track_id=track_id,
+            frame_idx=frame_idx,
         )
 
-        # 5. Seamless blending mode
+    def composite_cpu_stage(self, prep: PreparedCompositeInput) -> tuple[int, int, int, int, np.ndarray]:
+        """Pure GIL-free CPU VFX stage: 3D LCT/SOT, directional relighting, grain match & multi-band blend."""
+        styled = prep.swapped_crop_bgr
+        if self.cfg.color_transfer_mode == "lct":
+            styled = lct_color_transfer(styled, prep.target_crop_bgr, mask=prep.crop_mask)
+        elif self.cfg.color_transfer_mode == "sot":
+            styled = sot_color_transfer(styled, prep.target_crop_bgr, mask=prep.crop_mask)
+        elif self.cfg.color_transfer_mode == "lab":
+            styled = lab_color_transfer(styled, prep.target_crop_bgr, mask=prep.crop_mask)
+
+        if self.cfg.directional_relight_strength > 1e-4:
+            styled = apply_directional_relighting(
+                styled,
+                prep.target_crop_bgr,
+                mask=prep.crop_mask,
+                strength=self.cfg.directional_relight_strength,
+            )
+
+        if self.cfg.grain_match_strength > 1e-4:
+            styled = match_sensor_grain(
+                styled,
+                prep.target_crop_bgr,
+                mask=prep.crop_mask,
+                strength=self.cfg.grain_match_strength,
+                seed=(prep.frame_idx * 31 + prep.track_id),
+            )
+
+        rw, rh = prep.rx2 - prep.rx1, prep.ry2 - prep.ry1
+        warped_face = cv2.warpAffine(
+            styled, prep.roi_inv_M, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101
+        )
+        warped_mask = cv2.warpAffine(
+            prep.crop_mask,
+            prep.roi_inv_M,
+            (rw, rh),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0.0,
+        )
+
         if self.cfg.blend_mode == "laplacian":
-            blended_roi = laplacian_pyramid_blend(warped_face, bg_roi, warped_mask, levels=5)
+            blended_roi = laplacian_pyramid_blend(warped_face, prep.bg_roi, warped_mask, levels=5)
         elif self.cfg.blend_mode == "poisson":
-            blended_roi = poisson_seamless_blend(warped_face, bg_roi, warped_mask)
+            blended_roi = poisson_seamless_blend(warped_face, prep.bg_roi, warped_mask)
         else:
             alpha = np.clip(warped_mask, 0.0, 1.0)[..., None]
             blended_roi = np.clip(
-                alpha * warped_face.astype(np.float32) + (1.0 - alpha) * bg_roi.astype(np.float32),
+                alpha * warped_face.astype(np.float32) + (1.0 - alpha) * prep.bg_roi.astype(np.float32),
                 0.0,
                 255.0,
             ).astype(np.uint8)
 
+        return prep.rx1, prep.ry1, prep.rx2, prep.ry2, blended_roi
+
+    def composite(
+        self,
+        frame_bgr: np.ndarray,
+        swapped_crop_bgr: np.ndarray,
+        target_crop_bgr: np.ndarray,
+        affine_matrix: np.ndarray,
+        *,
+        pred_mask: np.ndarray | None = None,
+        target_mask: np.ndarray | None = None,
+        track_id: int = 0,
+        frame_idx: int = 0,
+    ) -> np.ndarray:
+        """Apply VFX color/relighting/grain in crop space, warp onto tight ROI, and multi-band blend."""
+        prep = self.prepare_gpu_stage(
+            frame_bgr,
+            swapped_crop_bgr,
+            target_crop_bgr,
+            affine_matrix,
+            pred_mask=pred_mask,
+            target_mask=target_mask,
+            track_id=track_id,
+            frame_idx=frame_idx,
+        )
+        if prep is None:
+            return frame_bgr
+        rx1, ry1, rx2, ry2, blended_roi = self.composite_cpu_stage(prep)
         out = frame_bgr.copy()
         out[ry1:ry2, rx1:rx2] = blended_roi
         return out

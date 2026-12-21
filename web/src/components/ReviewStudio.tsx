@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw, Sliders, Sparkles, Wrench } from "lucide-react";
 import { api } from "../api/client";
 import type {
+  DFLPretrainedItem,
   FrameRecord,
   JobTarget,
   ProjectManifest,
@@ -13,7 +14,6 @@ import type {
   TrackEditOp,
   TracksIndex,
   TrackSwapAssignment,
-  TrainingPresetName,
   TrainingRunMeta,
   TrimWindow,
   VFXBlendConfig,
@@ -26,13 +26,18 @@ import { MultiTrackTimeline } from "./MultiTrackTimeline";
 import { SourceDatasetPanel } from "./SourceDatasetPanel";
 import { SwapConfiguratorPanel } from "./SwapConfiguratorPanel";
 import { TrackInspectorPanel } from "./TrackInspectorPanel";
-import { TrainingStudioPanel } from "./TrainingStudioPanel";
+import {
+  type ExtendDFLTrainingPayload,
+  type StartDFLTrainingPayload,
+  TrainingStudioPanel,
+} from "./TrainingStudioPanel";
 import { VideoCanvasPlayer } from "./VideoCanvasPlayer";
 
 interface ReviewStudioProps {
   project: ProjectManifest;
   colabOnline: boolean;
   swapperBackends: SwapperBackendInfo[];
+  dflPretrained: DFLPretrainedItem[];
   onProjectMutated: () => void;
   onOpenJobs: () => void;
 }
@@ -43,6 +48,7 @@ export function ReviewStudio({
   project,
   colabOnline,
   swapperBackends,
+  dflPretrained,
   onProjectMutated,
   onOpenJobs,
 }: ReviewStudioProps) {
@@ -219,14 +225,7 @@ export function ReviewStudio({
     setTrainingRuns(res.runs);
   };
 
-  const handleStartTraining = async (payload: {
-    track_id: number;
-    source_dataset_id: string;
-    preset: TrainingPresetName;
-    total_steps?: number;
-    trim_window?: TrimWindow | null;
-    target: JobTarget;
-  }) => {
+  const handleStartTraining = async (payload: StartDFLTrainingPayload) => {
     const res = await api.createTrainingRun(project.project_id, {
       ...payload,
       auto_run_local: true,
@@ -239,11 +238,7 @@ export function ReviewStudio({
 
   const handleExtendTraining = async (
     runId: string,
-    payload: {
-      extend_steps: number;
-      force_stage: "auto" | "A" | "B" | "C";
-      target: JobTarget;
-    },
+    payload: ExtendDFLTrainingPayload,
   ) => {
     await api.extendTrainingRun(project.project_id, runId, {
       ...payload,
@@ -381,7 +376,7 @@ export function ReviewStudio({
                 }`}
               >
                 <Sparkles className="w-3 h-3" />
-                2. Train (V2)
+                2. Train (DFL)
               </button>
               <button
                 type="button"
@@ -441,6 +436,7 @@ export function ReviewStudio({
                 selectedDatasetId={selectedDatasetId}
                 runs={trainingRuns}
                 selectedRunId={selectedRunId}
+                dflPretrained={dflPretrained}
                 trimWindow={trimWindow}
                 colabOnline={colabOnline}
                 onSelectRun={setSelectedRunId}
@@ -465,7 +461,7 @@ export function ReviewStudio({
                       : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  Cinema V2 (LIAE-UD + VFX)
+                  Cinema V3 (DFL .dfm + VFX)
                 </button>
                 <button
                   type="button"

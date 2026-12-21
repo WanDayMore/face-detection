@@ -17,10 +17,16 @@ logger = logging.getLogger(__name__)
 from face_pipeline.config import Stage1Config
 from face_pipeline.models.registry import ModelRegistry
 from face_pipeline.storage.schemas import ChunkCheckpoint, FrameRecord, TracksIndex
+from face_pipeline.storage.scratch import (
+    AsyncDriveSyncer,
+    copy_file_atomic,
+    resolve_scratch_root,
+    stage_file_to_scratch,
+)
 from face_pipeline.storage.workspace import WorkspaceManager, atomic_write_bytes
-from face_pipeline.video.reader import iter_video_frames
+from face_pipeline.video.reader import iter_video_frames_prefetched
 from face_pipeline.video.writer import (
-    ChunkedVideoWriter,
+    AsyncVideoWriter,
     concat_video_chunks_with_audio,
 )
 
@@ -196,23 +202,41 @@ class Stage1Runner:
 
         cur_chunk_idx = start_frame // chunk_frames
         chunk_lines: list[str] = []
-        qa_writer: ChunkedVideoWriter | None = None
+        qa_writer: AsyncVideoWriter | None = None
         processed_count = start_frame
         t_start = time.perf_counter()
         last_report_t = t_start
         last_seen_frame = start_frame - 1
         prefer_nvenc = self.device == "cuda"
 
-        def open_qa_writer(cidx: int) -> ChunkedVideoWriter | None:
+        scratch_root = resolve_scratch_root(self.ws.root)
+        drive_syncer = AsyncDriveSyncer() if scratch_root is not None else None
+        local_qa_dir = (scratch_root / project_id / "stage1") if scratch_root is not None else None
+        if local_qa_dir is not None:
+            local_qa_dir.mkdir(parents=True, exist_ok=True)
+            read_video_path = stage_file_to_scratch(video_path, scratch_root / project_id / "source")
+        else:
+            read_video_path = video_path
+
+        def open_qa_writer(cidx: int) -> AsyncVideoWriter | None:
             if not cfg.render_annotated_qa:
                 return None
-            return ChunkedVideoWriter(
-                output_path=qa_chunks_dir / f"qa_{cidx:04d}.mp4",
+            drive_qa = qa_chunks_dir / f"qa_{cidx:04d}.mp4"
+            if local_qa_dir is not None:
+                enc_path = local_qa_dir / f"qa_{cidx:04d}.mp4"
+                final_sync = drive_qa
+            else:
+                enc_path = drive_qa
+                final_sync = None
+            return AsyncVideoWriter(
+                output_path=enc_path,
                 width=manifest.video.width,
                 height=manifest.video.height,
                 fps=manifest.video.fps,
                 crf=cfg.qa_video_crf,
                 prefer_nvenc=prefer_nvenc,
+                final_sync_path=final_sync,
+                drive_syncer=drive_syncer,
             )
 
         def flush_chunk(cidx: int, last_fidx: int) -> None:
@@ -224,6 +248,8 @@ class Stage1Runner:
             if qa_writer is not None:
                 qa_writer.close()
                 qa_writer = None
+            if drive_syncer is not None:
+                drive_syncer.flush()
             completed_chunks.add(cidx)
             ckpt.completed_chunks = sorted(completed_chunks)
             ckpt.last_frame_idx = last_fidx
@@ -232,7 +258,9 @@ class Stage1Runner:
 
         try:
             qa_writer = open_qa_writer(cur_chunk_idx) if start_frame < total_frames else None
-            for df in iter_video_frames(video_path, start_frame=start_frame, fps_hint=manifest.video.fps):
+            for df in iter_video_frames_prefetched(
+                read_video_path, start_frame=start_frame, fps_hint=manifest.video.fps, prefetch_size=16
+            ):
                 fidx = df.frame_idx
                 target_chunk = fidx // chunk_frames
                 if target_chunk != cur_chunk_idx:
@@ -315,7 +343,17 @@ class Stage1Runner:
                     if progress_cb:
                         progress_cb(0.97, total_chunks, total_chunks, actual_total, actual_total, 0.0, "Muxing annotated QA MP4 with original audio")
                     out_qa = self.ws.stage1_dir(project_id) / "annotated_qa.mp4"
-                    concat_video_chunks_with_audio(qa_files, out_qa, source_audio_video_path=video_path)
+                    if local_qa_dir is not None:
+                        local_out_qa = local_qa_dir / "annotated_qa.mp4"
+                        concat_video_chunks_with_audio(
+                            qa_files, local_out_qa, source_audio_video_path=read_video_path
+                        )
+                        copy_file_atomic(local_out_qa, out_qa)
+                        local_out_qa.unlink(missing_ok=True)
+                    else:
+                        concat_video_chunks_with_audio(
+                            qa_files, out_qa, source_audio_video_path=read_video_path
+                        )
                     manifest.annotated_qa_rel_path = "stage1/annotated_qa.mp4"
 
             manifest.stage1_status = "completed"
@@ -327,6 +365,9 @@ class Stage1Runner:
             manifest.stage1_status = "failed"
             self.ws.save_project(manifest)
             raise
+        finally:
+            if drive_syncer is not None:
+                drive_syncer.close()
 
 
 def render_annotated_qa_video(
@@ -354,7 +395,7 @@ def render_annotated_qa_video(
     t_start = time.perf_counter()
     last_report = t_start
 
-    with ChunkedVideoWriter(
+    with AsyncVideoWriter(
         output_path=qa_out_chunk,
         width=manifest.video.width,
         height=manifest.video.height,
@@ -362,7 +403,7 @@ def render_annotated_qa_video(
         crf=manifest.stage1_config.qa_video_crf,
         prefer_nvenc=(device == "cuda"),
     ) as writer:
-        for df in iter_video_frames(video_path, fps_hint=manifest.video.fps):
+        for df in iter_video_frames_prefetched(video_path, fps_hint=manifest.video.fps, prefetch_size=16):
             rec = records_by_frame.get(df.frame_idx)
             if rec is not None:
                 frame_out = draw_frame_annotations(df.bgr, rec, resolver=resolver, draw_landmarks=True)

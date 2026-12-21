@@ -139,6 +139,7 @@ export default function App() {
           project={activeProject}
           colabOnline={Boolean(workspace?.colab_online)}
           swapperBackends={workspace?.swapper_backends ?? []}
+          dflPretrained={workspace?.dfl_pretrained ?? []}
           onProjectMutated={refreshAll}
           onOpenJobs={() => setJobsDrawerOpen(true)}
         />

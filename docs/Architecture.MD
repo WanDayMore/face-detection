@@ -1,194 +1,109 @@
-# System Architecture: Video Face Detection & Swapping Pipeline
+# System Architecture: Hybrid Face Detection, Re-ID Tracking & V3 Real DeepFaceLab Studio
 
 ## 1. Architectural Principles
 
-1. **Streaming Over Materialization:** Decode frames sequentially via `PyAV`, process in small in-memory batches, and encode directly to chunk files. Never unpack a video into PNG/JPG sequences.
-2. **Drive as Cold Storage, Local SSD as Scratchpad:** Google Drive stores persistent inputs, cached ONNX weights, checkpoints, and final outputs. All heavy read/write loops execute on Colab's local NVMe (`/content/work/`).
-3. **Thin Notebook, Versioned Package:** All computer vision logic lives in an installable, unit-tested Python package (`src/faceswap/`). Colab runs a 4-cell launcher notebook that pulls from GitHub and invokes the CLI.
-4. **Swappable Model Interfaces:** Detectors, recognizers, swappers, maskers, and enhancers implement strict abstract base classes so models (e.g., `HyperSwap` vs. `inswapper_128`, or `SCRFD` vs. `YuNet`) can be switched purely via YAML configuration.
-5. **Deterministic Chunk Checkpointing:** Long videos are processed as independent keyframe-aligned chunks tracked in `state.json`, guaranteeing idempotent retries after Colab session interruptions.
+1. **Hybrid Compute Separation:** The local Windows PC runs a lightweight CPU-only FastAPI control plane (`server/`) and desktop-style React/Vite QA & Training Studio (`web/dist/`), with zero local PyTorch/TensorFlow requirement. Heavy GPU tracking, isolated Real DeepFaceLab SAEHD training, and final cinema renders execute on **Google Colab Pro** (`notebooks/colab_worker.ipynb`).
+2. **Drive-Safe Atomic Persistence:** Both machines share a single Google Drive folder (`<workspace>/`). All manifests, job queue specs, worker heartbeats, checkpoints, and non-destructive track edits use atomic temp-file + `os.replace()` JSON writes and immutable chunk files (zero SQLite lock conflicts across Drive sync).
+3. **Isolated Real DeepFaceLab Runtime:** Classic `iperov/DeepFaceLab` requires TensorFlow 2.15 + `numpy<2.0` + Python 3.10, while modern ONNX-GPU + MediaPipe requires `numpy>=1.26,<3.0` + `ml_dtypes>=0.5.4`. Colab Cell 2 provisions an isolated Micromamba `dfl` environment (`/content/micromamba/envs/dfl/bin/python`) invoked via subprocess from `DFLTrainerRunner`, keeping both stacks completely conflict-free.
+4. **O(1)-RAM Chunked Video Streaming:** `PyAV` decodes and encodes arbitrary-length videos in resumable chunks (`chunk_XXXX.jsonl` / `swap_XXXX.mp4`), verifies `h264_nvenc` eagerly at open time with automatic `libx264` fallback, and preserves original (or trimmed) audio losslessly.
+5. **Pluggable Swapper Contract:** `BaseFaceSwapper` + `SwapperRegistry` unifies Stage 2B Real DFL `.dfm` ONNX models (`DFMSwapperPlugin`) and Stage 2A Fast Draft (`InSwapper128Swapper`) behind the same Cinema VFX compositor and temporal stabilizer.
 
 ---
 
-## 2. Repository & Google Drive Directory Layout
+## 2. Repository & Shared Workspace Layout
 
-### 2.1 GitHub Repository (`video-faceswap/`)
+### 2.1 Repository (`face-detection/`)
 
 ```text
-video-faceswap/
-├── configs/
-│   ├── colab_l4.yaml            # Default: FP16/FP32, batched, HyperSwap 256 + CodeFormer + NVENC
-│   ├── colab_a100.yaml          # High-throughput 4K / large-batch profile
-│   └── local_gtx1650.yaml       # 4 GB VRAM budget: FP16, batch_size=1, lightweight enhancer
+face-detection/
+├── face_pipeline/
+│   ├── config.py                     # Stage1Config, Stage2Config, ONNX provider resolution
+│   ├── cli.py                        # Typer CLI (serve, worker, track, train, merge-preview, swap, models)
+│   ├── worker.py                     # Headless polling worker & execute_pipeline_job() dispatcher
+│   ├── storage/
+│   │   ├── schemas.py                # Pydantic V1–V3 schemas (JobSpec, TrainingConfig, VFXBlendConfig, etc.)
+│   │   ├── workspace.py              # Atomic JSON & project directory management
+│   │   └── queue.py                  # Drive-safe file-based JobQueue & worker heartbeats
+│   ├── models/
+│   │   └── registry.py               # ONNX/MediaPipe cache (incl. lama_inpaint) + DFL_PRETRAINED_SPECS + custom drop-in discovery
+│   ├── video/
+│   │   ├── reader.py                 # Streaming PyAV frame reader + probe_video()
+│   │   └── writer.py                 # ChunkedVideoWriter (eager NVENC check + libx264 fallback) + lossless audio mux
+│   ├── stage1/
+│   │   ├── detector.py               # SCRFD-10G + ArcFace (buffalo_l) + 5-pt alignment + scene-cut detector
+│   │   ├── tracker.py                # Kalman/IoU + ArcFace gallery Re-ID tracker
+│   │   ├── edits.py                  # Non-destructive TrackResolver (rename, ignore, merge, split, reassign)
+│   │   └── pipeline.py               # Resumable chunked Stage1Runner + annotated QA MP4 renderer
+│   ├── dense/
+│   │   ├── landmarker.py             # 478-pt MediaPipe FaceLandmarker + 52 ARKit blendshapes + rigid-skull alignment
+│   │   ├── parser.py                 # BiSeNet 19-class hair/glasses/skin semantic face parser
+│   │   └── dataset_builder.py        # Multi-video + photo Source Diversity Audit & dense faceset extraction
+│   ├── dfl/
+│   │   ├── presets.py                # WF SAEHD presets (224/256/320) & Stage A -> B -> C option schedule
+│   │   ├── exporter.py               # Multi-video data_src & verified-track data_dst staging + DFL extract/xseg
+│   │   ├── dfl_headless_driver.py    # Standalone TF 2.15 / NumPy 1.26 shimmed DFL driver + atomic .dfm export
+│   │   └── runner.py                 # Host-side DFLTrainerRunner (pretrained cache, live metrics/previews, Extend/Retrain)
+│   └── stage2/
+│       ├── base.py                   # BaseFaceSwapper, SwapperResult (pred_mask + target_mask), SwapperRegistry
+│       ├── dfm_swapper.py            # DFMSwapperPlugin (NHWC/NCHW auto-detect, dual masks for LaMa jaw inpaint)
+│       ├── inswapper.py              # InSwapper128Swapper (Fast Draft multi-reference mode)
+│       ├── inpainting.py             # compute_exposed_jaw_mask() + LaMaInpainter (lama_fp32.onnx + Telea fallback)
+│       ├── vfx_compositor.py         # BiSeNet*XSeg, LaMa jaw inpaint, 3D LCT/SOT, directional relight, grain, Laplacian/Poisson
+│       ├── temporal_stabilizer.py    # OpticalFlowTemporalStabilizer (DIS flow + anti-ghosting + EMA LAB + scene-cut reset)
+│       ├── blending.py               # FaceCompositor (XSeg occluder), LandmarkSmoother, LAB transfer
+│       ├── enhancer.py               # GFPGAN v1.4 & CodeFormer blended restoration
+│       ├── reference_fusion.py       # Multi-photo outlier rejection & centroid ArcFace fusion
+│       ├── faceset_exporter.py       # 256/512 aligned faceset exporter
+│       └── pipeline.py               # Stage2Runner (6-frame sample merge previews + resumable chunked MP4 render)
+├── server/
+│   ├── app.py                        # FastAPI app factory + compiled web/dist SPA mount
+│   ├── state.py                      # AppState (runtime workspace switching + local CPU background worker)
+│   └── routes/                       # workspace.py, projects.py, media.py (HTTP 206), tracks.py, training.py, jobs.py (SSE)
+├── web/                              # React 18 + Vite + TypeScript + Tailwind desktop-style Studio UI
 ├── notebooks/
-│   └── run_colab.ipynb          # Thin 4-cell launcher (Mount -> Pull/Install -> Stage -> Run CLI)
-├── src/
-│   └── faceswap/
-│       ├── __init__.py
-│       ├── cli.py               # CLI entrypoint & argument parsing
-│       ├── config.py            # Pydantic config models & YAML loader
-│       ├── types.py             # Dataclasses (DetectedFace, EnrolledIdentity, TrackedFace, ChunkState)
-│       ├── io/
-│       │   ├── storage.py       # Drive <-> local SSD staging, model cache sync, atomic copies
-│       │   ├── chunker.py       # FFmpeg keyframe segmentation, concat demuxer, audio remux
-│       │   ├── checkpoint.py    # state.json manager (resume tracking & integrity checks)
-│       │   └── video_stream.py  # PyAV streaming decoder/encoder + NVENC fallback
-│       ├── vision/
-│       │   ├── alignment.py     # 5-point Umeyama affine warp & inverse warp helpers
-│       │   ├── detector.py      # BaseDetector + SCRFDDetector (ONNX)
-│       │   ├── recognizer.py    # BaseRecognizer + ArcFaceRecognizer (ONNX)
-│       │   ├── enroller.py      # Reference folder ingestion & mean embedding builder
-│       │   └── tracker.py       # 1-to-1 identity matcher + IoU/ByteTrack + EMA landmark smoother
-│       ├── synthesis/
-│       │   ├── swapper.py       # BaseSwapper + HyperSwap256 / InSwapper128 (ONNX)
-│       │   ├── masker.py        # BiSeNet / DFL-XSeg occlusion & face-region mask generator
-│       │   ├── enhancer.py      # CodeFormer / GFPGAN face restoration with opacity blending
-│       │   └── blender.py       # LAB color transfer, feathered alpha compositing, debug overlay
-│       └── pipeline.py          # Orchestrator tying chunking, tracking, swapping & checkpointing
-├── tests/
-│   ├── unit/                    # Alignment, matcher, EMA smoother, checkpoint state tests
-│   └── integration/             # 5-second synthetic/clip end-to-end tests
-├── pyproject.toml
-├── requirements.txt
-├── PRD.md
-├── ARCHITECTURE.md
-└── PROGRESS.md
+│   └── colab_worker.ipynb            # 4-cell Colab Pro GPU worker (lean main env + isolated Micromamba `dfl` env)
+├── tests/                            # 77 Python unit/smoke/integration/E2E tests
+└── docs/                             # PRD.MD, Architecture.MD, Progress.MD
 ```
 
-### 2.2 Google Drive Workspace (`MyDrive/FaceSwapPipeline/`)
+### 2.2 Shared Google Drive Workspace (`<workspace>/`)
 
 ```text
-MyDrive/FaceSwapPipeline/
-├── models/                      # Cached ONNX weights (copied to /content/work/models on boot)
-├── inputs/                      # Raw input videos
-├── references/
-│   ├── swap_1/
-│   │   ├── target/              # 1-5 photos of Person A (identity to find)
-│   │   └── source/              # 5-15 photos of replacement face for Person A
-│   └── swap_2/                  # Optional second identity pair
-│       ├── target/
-│       └── source/
-├── checkpoints/
-│   └── <job_id>/
-│       ├── state.json           # Chunk manifest & resume metadata
-│       └── chunk_0000.mp4 ...   # Completed rendered chunks
-└── outputs/                     # Final concatenated videos with original audio
+<workspace>/
+├── models_cache/
+│   ├── face_landmarker.task          # MediaPipe 478-pt 3D landmarker
+│   ├── bisenet_resnet_34.onnx        # 19-class semantic face parser
+│   ├── face_occluder.onnx            # DFL XSeg occlusion model
+│   ├── lama_fp32.onnx                # Big-LaMa neural jaw/neck inpainter
+│   ├── inswapper_128.onnx            # Fast Draft swapper
+│   └── dfl_pretrained/
+│       ├── dfl_wf_224_fast/          # Auto-cached or custom dropped Pretrained WF base weights
+│       ├── dfl_wf_256_rtm/
+│       └── dfl_wf_320_cinema/
+├── jobs/
+│   ├── pending/ | running/ | completed/ | failed/
+│   └── workers/                      # Per-worker heartbeat JSON files
+└── projects/<project_id>/
+    ├── project.json                  # ProjectManifest
+    ├── source/                       # Original video
+    ├── stage1/                       # chunks/chunk_*.jsonl, tracks_index.json, thumbnails/
+    ├── edits/track_edits.json        # Declarative non-destructive track edits
+    ├── source_datasets/<ds_id>/      # Source photos + multiple reference training videos + diversity report
+    ├── training_runs/<run_id>/       # run_meta.json, metrics.jsonl, previews/, dfl_workspace/, model.dfm
+    └── stage2/                       # merge_previews/, chunks/swap_*.mp4, output_swapped.mp4
 ```
 
 ---
 
-## 3. End-to-End Processing Flow
+## 3. End-to-End V3 Processing Pipeline
 
-1. **Job Initialization & Staging (`storage.py`, `checkpoint.py`):**
-   * Generate a deterministic `job_id` from input video filename + file size + reference folder hash.
-   * Copy required ONNX models, input video, and reference images from Drive to `/content/work/`.
-   * Load existing `state.json` from Drive checkpoints if present; otherwise create a new manifest.
-2. **Reference Enrollment (`enroller.py`):**
-   * For each active slot (`swap_1`, optional `swap_2`), detect the primary face in every image under `target/` and `source/`.
-   * Compute L2-normalized 512-D ArcFace embeddings, average them per folder, and re-normalize to unit length.
-   * Result: up to 2 `EnrolledIdentity(slot_id, target_embedding, source_embedding)` records.
-3. **Keyframe Segmentation (`chunker.py`):**
-   * Probe input video metadata (FPS, resolution, VFR check, audio codecs) via `ffprobe`.
-   * If duration exceeds `chunk_duration_sec` (default `300s`), split video-only into keyframe-aligned chunks on local SSD using `ffmpeg -an -c:v copy -f segment`.
-   * Extract original audio stream once (or reference directly during final mux).
-4. **Per-Chunk Streaming Loop (`pipeline.py`, `video_stream.py`):**
-   * Skip any chunk marked `status == "done"` in `state.json` whose output file exists in Drive checkpoints.
-   * Reset tracker state cleanly at chunk start (with brief warm-up or carry-over matching via ArcFace).
-   * Stream frames from `PyAV` in rolling micro-batches (e.g., `batch_size=8` on L4, `1` on GTX 1650):
-     1. **Detect (`detector.py`):** `SCRFD-10GF` finds all faces + 5-point landmarks.
-     2. **Recognize (`recognizer.py`):** `ArcFace` extracts 512-D embeddings for detected faces.
-     3. **Match & Track (`tracker.py`):** Match detections to active tracks (IoU + embedding distance), assign tracks to `swap_1`/`swap_2` via 1-to-1 linear assignment with threshold hysteresis, and smooth 5-point landmarks via EMA.
-     4. **Swap (`swapper.py`):** For matched tracks only, align face to swapper template (256×256 or 128×128), inject `source_embedding`, run ONNX forward pass.
-     5. **Mask & Enhance (`masker.py`, `enhancer.py`):** Predict foreground occlusion mask (`BiSeNet` / `DFL-XSeg`) on the original aligned crop; run `CodeFormer`/`GFPGAN` on the swapped crop and alpha-blend with raw swap output (`blend_ratio=0.45`).
-     6. **Composite (`blender.py`):** Apply LAB color transfer from target crop to swapped crop inside the inner face mask, erode/feather mask edges, and inverse-affine-warp onto the original frame.
-   * Stream processed frames directly to chunk output encoder (`h264_nvenc` on Colab, `libx264` fallback).
-5. **Atomic Checkpoint Sync (`storage.py`, `checkpoint.py`):**
-   * Copy completed chunk to Drive as `chunk_XXXX.mp4.tmp`, verify file size matches local file, atomically rename to `chunk_XXXX.mp4`, update `state.json`, and delete local chunk intermediates to keep Colab disk usage low.
-6. **Final Concatenation & Audio Mux (`chunker.py`):**
-   * Once all chunks are `done`, stage chunks (or concat list) locally, concatenate with `ffmpeg -f concat -safe 0 -c copy`, mux original audio with `-map 0:v:0 -map 1:a? -c copy`, and copy the final output to Drive `outputs/`.
-
----
-
-## 4. Key Technical Designs & Data Contracts
-
-### 4.1 Identity Matching & Anti-Flicker Tracking (1–2 Faces)
-
-Because up to two swapped subjects may cross paths or turn away briefly, naive per-frame argmax matching causes flickering and identity swaps.
-
-* **1-to-1 Assignment Matrix:** Build an `N_detections × M_targets` (`M <= 2`) cosine similarity matrix and solve with `scipy.optimize.linear_sum_assignment` on `-similarity`.
-* **Hysteresis Thresholds:**
-  * `acquire_threshold = 0.48` — cosine similarity required to assign a new track to a target slot.
-  * `retain_threshold = 0.36` — lower threshold allowed while an existing track maintains high spatial IoU (`>= 0.40`) from the previous frame, keeping the swap locked during side profiles or motion blur.
-  * `max_missed_frames = 15` — retire lost tracks cleanly so new entrances re-acquire fresh embeddings.
-* **EMA Landmark Smoothing:**
-  * `smoothed_kps[t] = alpha * raw_kps[t] + (1 - alpha) * smoothed_kps[t-1]` (default `alpha = 0.70`, dynamically increasing toward `0.95` during fast head motion when landmark displacement exceeds a pixel velocity threshold, preventing lag).
-
-### 4.2 Checkpoint Manifest Schema (`state.json`)
-
-```json
-{
-  "job_id": "interview_clip_8f3a1c2d",
-  "input_video": "interview_clip.mp4",
-  "fps": 29.97,
-  "width": 1920,
-  "height": 1080,
-  "chunk_duration_sec": 300,
-  "total_chunks": 4,
-  "chunks": [
-    {
-      "index": 0,
-      "filename": "chunk_0000.mp4",
-      "status": "done",
-      "frames_processed": 8991,
-      "bytes": 148291042,
-      "elapsed_sec": 312.4
-    },
-    {
-      "index": 1,
-      "filename": "chunk_0001.mp4",
-      "status": "pending",
-      "frames_processed": 0,
-      "bytes": 0,
-      "elapsed_sec": 0.0
-    }
-  ]
-}
-```
-
-### 4.3 Hardware Execution Profiles
-
-| Parameter | `local_gtx1650.yaml` | `colab_l4.yaml` | `colab_a100.yaml` |
-| :--- | :--- | :--- | :--- |
-| **ONNX Providers** | `CUDAExecutionProvider` (FP16) | `CUDAExecutionProvider` (FP16/FP32) | `CUDAExecutionProvider` (FP32/FP16) |
-| **Detector** | `scrfd_10g_bnkps` (640×640) | `scrfd_10g_bnkps` (640×640) | `scrfd_10g_bnkps` (640×640) |
-| **Swapper** | `inswapper_128_fp16` (or `hyperswap_1b_256` FP16) | `hyperswap_1b_256` | `hyperswap_1b_256` |
-| **Masker** | `bisenet_resnet_34` | `dfl_xseg` + `bisenet_resnet_34` | `dfl_xseg` + `bisenet_resnet_34` |
-| **Enhancer** | Disabled or `gfpgan_1.4` (2nd pass) | `codeformer` (`blend=0.45`) | `codeformer` (`blend=0.50`) |
-| **Frame Batch Size** | `1` | `8` | `16` |
-| **Video Encoder** | `libx264` (`crf=18`) | `h264_nvenc` (`cq=19`) | `h264_nvenc` (`cq=18`) |
-| **Target Peak VRAM** | <= 3.5 GB | ~6–10 GB | ~12–18 GB |
-
----
-
-## 5. Model Registry & Licensing Notes
-
-| Stage | Model Artifact | Resolution / Dim | Est. VRAM (FP16) | License Note |
-| :--- | :--- | :--- | :--- | :--- |
-| Detection | `det_10g.onnx` (SCRFD-10GF) | 640×640 input | ~300 MB | InsightFace weights: non-commercial research |
-| Recognition | `w600k_r50.onnx` (ArcFace) | 112×112 → 512-D | ~400 MB | InsightFace weights: non-commercial research |
-| Swapping (Primary) | `hyperswap_1b_256.onnx` | 256×256 | ~800 MB | Verify upstream model license before commercial use |
-| Swapping (Light) | `inswapper_128.onnx` | 128×128 | ~550 MB | Non-commercial research |
-| Occlusion Masking | `xseg_1.onnx` / `bisenet.onnx` | 256×256 / 512×512 | ~350 MB | Open-source model weights |
-| Restoration | `codeformer.onnx` / `gfpgan_1.4.onnx` | 512×512 | ~700–1100 MB | S-Lab / Apache-2.0 (check model card) |
-
-*Extension hook:* Because `BaseDetector` and `BaseRecognizer` isolate ONNX wrappers, swapping in OpenCV's `FaceDetectorYN` (YuNet) + `FaceRecognizerSF` (SFace) requires adding one class per module without modifying `tracker.py` or `pipeline.py`.
-
----
-
-## 6. Edge Cases & Failure Modes
-
-* **Variable Frame Rate (VFR) Input (e.g., phone recordings):** `chunker.py` detects VFR via `ffprobe` (`r_frame_rate` vs. `avg_frame_rate`) and optionally normalizes timestamps to CFR during segmentation to prevent audio drift after chunk concatenation.
-* **Zero Faces in Frame:** Bypass recognition, swapping, and enhancement completely; write original frame straight to encoder at full decode speed.
-* **3+ People in Frame:** Run detection and recognition on all faces, match only against enrolled `swap_1` and `swap_2` vectors, and leave all unmatched bystanders untouched.
-* **Colab Local Disk Exhaustion:** Delete each local input chunk and local rendered chunk immediately after verified upload to Drive checkpoints.
-* **ONNX CUDA OOM Fallback:** Configure `onnxruntime` session options (`arena_extend_strategy="kSameAsRequested"`, memory limit cap on `local_gtx1650`) and log VRAM telemetry per chunk.
+1. **Stage 1 Tracking (`Stage1Runner`):** Streams video in chunks via `PyAV`, runs `SCRFD-10G` + selective `ArcFace` Re-ID tracking + scene-cut detection, writes immutable `chunk_*.jsonl` + `tracks_index.json`, and streams via HTTP 206 into the React QA Studio for instant non-destructive Track Repair.
+2. **Multi-Video Source Diversity Intake (`dataset_builder.py`):** Users upload 20–50+ photos and/or multiple reference videos (appendable anytime). Frames are extracted with collision-free filenames and audited across Yaw, Pitch, Expression, and Lighting.
+3. **Real DeepFaceLab Whole-Face Training (`DFLTrainerRunner`):**
+   - Enforces the hard `<= 300s` (5:00) clip/trim window.
+   - Stages `data_src/raw` (all source media) and `data_dst/raw` (verified Stage 1 Track ID frames, masking non-target faces in multi-person frames so `s3fd` extracts only the target subject) and runs DFL `extract --face-type whole_face` + `xseg apply` inside the isolated `dfl` Micromamba env.
+   - Seeds `dfl_workspace/model/` from the selected Pretrained Whole-Face base model on fresh runs, executes progressive **Stage A (warp + eyes/mouth lock) → Stage B (unwarp + True Face + GAN + LCT) → Stage C (fine lighting polish)** via `dfl_headless_driver.py`, streams live `metrics.jsonl` and 4-column preview PNGs back to Drive, supports unlimited **Extend / Retrain** batches, and atomically exports `model.dfm`.
+4. **V3 Face-Shape Editing, Cinema VFX & Optical-Flow Stabilization (`Stage2Runner`):**
+   - `DFMSwapperPlugin` runs real ONNX inference on `model.dfm`, returning `swapped_crop_bgr`, `pred_mask` (`out_celeb_face_mask`), and `target_mask` (`out_face_mask`).
+   - `VFXCompositor` computes `exposed_jaw = compute_exposed_jaw_mask(target_mask, pred_mask, dilate_px)` (protecting eyes/forehead via post-dilation ramp), inpaints protruding target jaw pixels on `bg_roi` via `LaMaInpainter` (`lama_fp32.onnx`), applies 3D LCT/SOT color transfer, directional relighting, sensor grain matching, BiSeNet × XSeg masking, and 5-level Laplacian Pyramid or Poisson seamless blending.
+   - `OpticalFlowTemporalStabilizer` applies dense `cv2.DISOpticalFlow` deflicker with anti-ghosting confidence gating + per-track EMA LAB skin-tone stabilization (zero quantization drift outside the face mask) + exact scene-cut reset before `ChunkedVideoWriter` encodes and remuxes synchronized original/trimmed audio.

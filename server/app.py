@@ -27,6 +27,7 @@ def create_app(
     *,
     detector_factory: Callable[[ModelRegistry], Any] | None = None,
     swapper_factory: Callable[[], Any] | None = None,
+    dfl_trainer_factory: Callable[[Any], Any] | None = None,
     web_dist_dir: Path | None = None,
 ) -> FastAPI:
     app = FastAPI(
@@ -51,6 +52,7 @@ def create_app(
         workspace_root=workspace_root,
         detector_factory=detector_factory,
         swapper_factory=swapper_factory,
+        dfl_trainer_factory=dfl_trainer_factory,
     )
 
     @app.get("/api/health", tags=["system"])

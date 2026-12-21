@@ -1,0 +1,267 @@
+"""Phase 13 tests: Real DeepFaceLab presets, workspace exporter, headless driver AST & DFLTrainerRunner."""
+
+from __future__ import annotations
+
+import ast
+import shutil
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from face_pipeline.config import Stage1Config
+from face_pipeline.dfl import (
+    DFL_PRESETS,
+    DFLTrainerRunner,
+    build_dfl_training_config,
+    build_saehd_stage_options,
+    dfl_stage_for_step,
+    discover_dfl_runtime,
+    prepare_dfl_workspace,
+)
+from face_pipeline.dfl.runner import compute_stage_segments
+from face_pipeline.models import ModelRegistry
+from face_pipeline.stage1.pipeline import Stage1Runner
+from face_pipeline.storage import (
+    TrackEditFile,
+    TrackEditOp,
+    TrainingConfig,
+    TrimWindow,
+    WorkspaceManager,
+)
+from face_pipeline.video import probe_video
+from tests.test_stage1_pipeline import _StubDetector
+
+
+def test_dfl_presets_stage_scheduler_and_saehd_options():
+    assert set(DFL_PRESETS.keys()) == {"dfl_wf_224_fast", "dfl_wf_256_rtm", "dfl_wf_320_cinema"}
+    cfg = build_dfl_training_config("dfl_wf_256_rtm", total_steps=1000)
+    assert cfg.resolution == 256
+    assert cfg.archi == "liae-udt"
+    assert cfg.face_type == "wf"
+
+    assert dfl_stage_for_step(0, 1000, cfg) == "A"
+    assert dfl_stage_for_step(349, 1000, cfg) == "A"
+    assert dfl_stage_for_step(350, 1000, cfg) == "B"
+    assert dfl_stage_for_step(799, 1000, cfg) == "B"
+    assert dfl_stage_for_step(800, 1000, cfg) == "C"
+
+    opt_a = build_saehd_stage_options(cfg, "A")
+    opt_b = build_saehd_stage_options(cfg, "B")
+    opt_c = build_saehd_stage_options(cfg, "C")
+    assert opt_a["random_warp"] is True and opt_a["gan_power"] == 0.0 and opt_a["true_face_power"] == 0.0
+    assert opt_a["eyes_mouth_prio"] is True and opt_a["uniform_yaw"] is True
+    assert opt_b["random_warp"] is False and opt_b["true_face_power"] > 0 and opt_b["gan_power"] > 0
+    assert opt_b["ct_mode"] == "lct"
+    assert opt_c["random_warp"] is False and opt_c["random_hsv_power"] == 0.0 and opt_c["lr_dropout"] == "y"
+
+    segs = compute_stage_segments(0, 1000, cfg)
+    assert [(s["stage"], s["start_step"], s["end_step"]) for s in segs] == [
+        ("A", 0, 350),
+        ("B", 350, 800),
+        ("C", 800, 1000),
+    ]
+
+    ext_cfg = cfg.model_copy(update={"extend_steps": 500, "force_stage": "C"})
+    ext_segs = compute_stage_segments(1000, 1500, ext_cfg)
+    assert len(ext_segs) == 1 and ext_segs[0]["stage"] == "C"
+    assert ext_segs[0]["start_step"] == 1000 and ext_segs[0]["end_step"] == 1500
+
+
+def test_headless_driver_ast_and_runtime_discovery(tmp_path: Path, monkeypatch):
+    driver_path = Path(__file__).resolve().parent.parent / "face_pipeline" / "dfl" / "dfl_headless_driver.py"
+    src = driver_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(driver_path))
+    # Headless driver MUST remain standalone with zero `face_pipeline` imports
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith("face_pipeline")
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("face_pipeline")
+
+    fake_py = tmp_path / "dfl_python"
+    fake_py.write_text("", encoding="utf-8")
+    fake_repo = tmp_path / "DeepFaceLab"
+    fake_repo.mkdir()
+    (fake_repo / "main.py").write_text("# stub", encoding="utf-8")
+
+    monkeypatch.setenv("FACE_PIPELINE_DFL_PYTHON", str(fake_py))
+    monkeypatch.setenv("FACE_PIPELINE_DFL_REPO", str(fake_repo))
+    py_found, repo_found = discover_dfl_runtime()
+    assert py_found == fake_py
+    assert repo_found == fake_repo
+
+
+def _write_mock_dfl_driver(path: Path) -> Path:
+    """Create a fast standalone Python script mimicking `dfl_headless_driver.py` for offline integration testing."""
+    code = """
+import argparse, json
+from pathlib import Path
+import cv2, numpy as np
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--config", required=True)
+cfg = json.loads(Path(parser.parse_args().config).read_text(encoding="utf-8"))
+
+model_dir = Path(cfg["model_dir"])
+model_dir.mkdir(parents=True, exist_ok=True)
+pretrain = cfg.get("pretrained_model_dir")
+if pretrain and not any(model_dir.glob("*_data.dat")):
+    for p in Path(pretrain).glob("*"):
+        if p.is_file():
+            (model_dir / p.name).write_bytes(p.read_bytes())
+if not any(model_dir.glob("*_data.dat")):
+    (model_dir / "SAEHD_data.dat").write_bytes(b"saehd-ckpt")
+
+metrics_path = Path(cfg["metrics_path"])
+previews_dir = Path(cfg["previews_dir"])
+previews_dir.mkdir(parents=True, exist_ok=True)
+dfm_out = Path(cfg["dfm_output_path"])
+
+for seg in cfg["stage_segments"]:
+    step = int(seg["end_step"])
+    stage = str(seg["stage"])
+    rec = {"step": step, "stage": stage, "total_loss": round(1.0 / max(1, step), 5), "src_loss": 0.2, "dst_loss": 0.2}
+    with open(metrics_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\\n")
+    grid = np.full((128, 512, 3), (60, 120, 180), dtype=np.uint8)
+    cv2.imwrite(str(previews_dir / f"step_{step:06d}.png"), grid)
+
+dfm_out.write_bytes(b"SYNTHETIC_DFM_ONNX_PAYLOAD")
+"""
+    path.write_text(code.strip() + "\n", encoding="utf-8")
+    return path
+
+
+def test_prepare_dfl_workspace_and_runner_train_plus_extend_retrain(
+    synthetic_video: Path,
+    tmp_path: Path,
+):
+    ws = WorkspaceManager(tmp_path / "ws_dfl")
+    meta = probe_video(synthetic_video, relative_path="source/target.mp4")
+    proj = ws.create_project("DFLIntegration", meta)
+    shutil.copy2(synthetic_video, ws.source_dir(proj.project_id) / "target.mp4")
+
+    # Stage 1 tracking + ignore Track 2 non-destructively
+    Stage1Runner(ws, device="cpu", detector=_StubDetector()).run(
+        proj.project_id,
+        config=Stage1Config(chunk_frames=30, render_annotated_qa=False),
+    )
+    ws.save_edits(
+        proj.project_id,
+        TrackEditFile(operations=[TrackEditOp(id="e1", op="ignore", track_id=2, ignored=True)]),
+    )
+
+    # Multi-video source dataset: 2 photos + 2 reference training videos
+    src_ds_dir = ws.source_dataset_dir(proj.project_id, "src_multi_dfl")
+    src_ds_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(2):
+        img = np.full((240, 240, 3), 110 + i * 30, dtype=np.uint8)
+        cv2.imwrite(str(src_ds_dir / f"headshot_{i}.jpg"), img)
+    shutil.copy2(synthetic_video, src_ds_dir / "ref_clip_a.mp4")
+    shutil.copy2(synthetic_video, src_ds_dir / "ref_clip_b.mp4")
+
+    # Pre-seed a cached pretrained DFL WF base model + stubbed DFL repo with XSeg dir
+    reg = ModelRegistry(ws.models_dir)
+    pretrain_dir = reg.dfl_pretrained_path("dfl_wf_256_rtm")
+    pretrain_dir.mkdir(parents=True, exist_ok=True)
+    (pretrain_dir / "SAEHD_data.dat").write_bytes(b"pretrained-wf-256")
+    (pretrain_dir / "SAEHD_encoder.npy").write_bytes(b"pretrained-enc")
+
+    fake_repo = tmp_path / "DeepFaceLab"
+    (fake_repo / "modelhub" / "XSeg").mkdir(parents=True)
+    (fake_repo / "main.py").write_text("# stub DFL main", encoding="utf-8")
+
+    # 1. Test prepare_dfl_workspace directly with stubbed command_runner
+    recorded_cmds: list[list[str]] = []
+
+    def _stub_cmd_runner(cmd: list[str], cwd: Path | None = None) -> None:
+        recorded_cmds.append(cmd)
+
+    trim = TrimWindow(start_sec=0.5, end_sec=2.0)  # frames 10..40 -> 30 target frames
+    exp = prepare_dfl_workspace(
+        ws,
+        proj.project_id,
+        "run_exp_smoke",
+        "src_multi_dfl",
+        track_id=1,
+        trim_window=trim,
+        face_type="wf",
+        use_xseg=True,
+        dfl_python=Path(sys.executable),
+        dfl_repo=fake_repo,
+        run_dfl_extract=True,
+        command_runner=_stub_cmd_runner,
+    )
+    assert exp["src_photo_count"] == 2
+    assert exp["src_video_count"] == 2
+    assert exp["src_raw_count"] > 100  # 2 photos + frames from BOTH videos
+    assert exp["dst_raw_count"] == 30
+    assert len(recorded_cmds) == 4  # 2x extract + 2x xseg apply
+    assert any("whole_face" in cmd for cmd in recorded_cmds)
+    assert any("xseg" in cmd for cmd in recorded_cmds)
+
+    # 2. Full DFLTrainerRunner initial train (0 -> 1000) + Extend/Retrain batch (1000 -> 1500, Stage C)
+    mock_driver = _write_mock_dfl_driver(tmp_path / "mock_dfl_driver.py")
+    extract_calls = {"count": 0}
+
+    def _counting_extractor(cmd: list[str], cwd: Path | None = None) -> None:
+        extract_calls["count"] += 1
+
+    runner = DFLTrainerRunner(
+        ws,
+        device="cpu",
+        dfl_python=Path(sys.executable),
+        dfl_repo=fake_repo,
+        driver_script=mock_driver,
+        extract_command_runner=_counting_extractor,
+    )
+
+    cfg1 = TrainingConfig(
+        preset="dfl_wf_256_rtm",
+        pretrained_model="dfl_wf_256_rtm",
+        total_steps=1000,
+        preview_interval=500,
+        checkpoint_interval=500,
+    )
+    meta1 = runner.train(
+        proj.project_id,
+        "run_dfl_01",
+        source_dataset_id="src_multi_dfl",
+        track_id=1,
+        config=cfg1,
+        trim_window=trim,
+        auto_download_pretrained=False,
+        poll_interval_sec=0.05,
+    )
+    assert meta1.status == "completed"
+    assert meta1.current_step == 1000
+    assert meta1.current_stage == "C"
+    assert meta1.checkpoint_rel_path == "training_runs/run_dfl_01/dfl_workspace/model"
+    assert meta1.dfm_rel_path == "training_runs/run_dfl_01/model.dfm"
+    assert len(meta1.preview_rel_paths) == 3  # Stages A(350), B(800), C(1000)
+    assert extract_calls["count"] == 4
+    # Pretrained WF encoder weights were seeded into model dir
+    assert (ws.training_run_dir(proj.project_id, "run_dfl_01") / "dfl_workspace" / "model" / "SAEHD_encoder.npy").is_file()
+
+    # Extend / Retrain batch (+500 steps, Stage C): must skip re-extraction and advance 1000 -> 1500
+    cfg2 = cfg1.model_copy(update={"extend_steps": 500, "force_stage": "C"})
+    meta2 = runner.train(
+        proj.project_id,
+        "run_dfl_01",
+        source_dataset_id="src_multi_dfl",
+        track_id=1,
+        config=cfg2,
+        trim_window=trim,
+        auto_download_pretrained=False,
+        poll_interval_sec=0.05,
+    )
+    assert meta2.status == "completed"
+    assert meta2.current_step == 1500
+    assert meta2.target_steps == 1500
+    assert meta2.current_stage == "C"
+    assert len(meta2.preview_rel_paths) == 4
+    assert extract_calls["count"] == 4  # Workspace extraction was NOT re-run on extend!
+    assert ws.resolve_project_path(proj.project_id, str(meta2.dfm_rel_path)).is_file()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import queue
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -103,3 +105,71 @@ def iter_video_frames(
                 pts_sec = float(frame.time) if frame.time is not None else (idx / fps)
                 bgr = frame.to_ndarray(format="bgr24")
                 yield DecodedFrame(frame_idx=idx, pts_sec=pts_sec, bgr=bgr)
+
+
+def iter_video_frames_prefetched(
+    video_path: Path | str,
+    start_frame: int = 0,
+    end_frame: int | None = None,
+    fps_hint: float | None = None,
+    prefetch_size: int = 16,
+) -> Iterator[DecodedFrame]:
+    """Decode BGR frames asynchronously in a bounded background thread so GPU inference never waits on decode."""
+    buf: queue.Queue[DecodedFrame | BaseException | None] = queue.Queue(maxsize=max(2, prefetch_size))
+    stop_event = threading.Event()
+
+    def _producer() -> None:
+        try:
+            for df in iter_video_frames(
+                video_path,
+                start_frame=start_frame,
+                end_frame=end_frame,
+                fps_hint=fps_hint,
+            ):
+                if stop_event.is_set():
+                    return
+                while not stop_event.is_set():
+                    try:
+                        buf.put(df, timeout=0.25)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:  # noqa: BLE001 — Forward decode error cleanly to consumer thread
+            while not stop_event.is_set():
+                try:
+                    buf.put(exc, timeout=0.25)
+                    break
+                except queue.Full:
+                    continue
+        finally:
+            while True:
+                try:
+                    buf.put(None, timeout=0.25)
+                    break
+                except queue.Full:
+                    if stop_event.is_set():
+                        # Drain one stale item to make room for sentinel
+                        try:
+                            buf.get_nowait()
+                        except queue.Empty:
+                            pass
+
+    t = threading.Thread(target=_producer, name="video-decode-prefetch", daemon=True)
+    t.start()
+    try:
+        while True:
+            item = buf.get()
+            if item is None:
+                break
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        stop_event.set()
+        # Drain queue so producer cannot block on a full queue while exiting
+        while not buf.empty():
+            try:
+                buf.get_nowait()
+            except queue.Empty:
+                break
+        t.join(timeout=5.0)

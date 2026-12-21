@@ -8,8 +8,8 @@ from typing import Annotated
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from face_pipeline.models.registry import MODEL_SPECS
-from face_pipeline.stage2.base import swapper_registry
+from face_pipeline.models.registry import DFL_PRETRAINED_SPECS, MODEL_SPECS
+from face_pipeline.stage2 import swapper_registry
 from server.state import AppState, get_state
 
 router = APIRouter(prefix="/api/workspace", tags=["workspace"])
@@ -30,6 +30,7 @@ def _workspace_payload(state: AppState) -> dict:
         "local_online": local_online,
         "workers": workers,
         "models": state.registry.status(),
+        "dfl_pretrained": state.registry.list_dfl_pretrained(),
         "downloads": state.download_status,
         "swapper_backends": swapper_registry.list_backends(),
     }
@@ -116,4 +117,55 @@ def trigger_model_download(
     if existing and existing.get("status") == "downloading":
         return {"key": key, "status": "downloading"}
     background_tasks.add_task(_run_model_download, state, key)
+    return {"key": key, "status": "queued"}
+
+
+@router.get("/dfl-pretrained")
+def list_dfl_pretrained(state: Annotated[AppState, Depends(get_state)]) -> dict:
+    return {
+        "dfl_pretrained_dir": str(state.registry.dfl_pretrained_dir),
+        "models": state.registry.list_dfl_pretrained(),
+        "downloads": state.download_status,
+    }
+
+
+def _run_dfl_pretrained_download(state: AppState, key: str) -> None:
+    status_key = f"dfl:{key}"
+    state.download_status[status_key] = {"status": "downloading", "downloaded": 0, "total": 0, "error": None}
+
+    def on_progress(downloaded: int, total: int) -> None:
+        state.download_status[status_key] = {
+            "status": "downloading",
+            "downloaded": downloaded,
+            "total": total,
+            "error": None,
+        }
+
+    try:
+        path = state.registry.ensure_dfl_pretrained(key, auto_download=True, progress_cb=on_progress)
+        state.download_status[status_key] = {
+            "status": "completed",
+            "path": str(path),
+            "error": None,
+        }
+    except Exception as exc:  # noqa: BLE001 — Background task error reporting
+        state.download_status[status_key] = {
+            "status": "failed",
+            "error": str(exc),
+        }
+
+
+@router.post("/dfl-pretrained/{key}/download")
+def trigger_dfl_pretrained_download(
+    key: str,
+    background_tasks: BackgroundTasks,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    if key not in DFL_PRETRAINED_SPECS:
+        raise HTTPException(status_code=404, detail=f"Unknown pretrained DFL model key: {key}")
+    status_key = f"dfl:{key}"
+    existing = state.download_status.get(status_key)
+    if existing and existing.get("status") == "downloading":
+        return {"key": key, "status": "downloading"}
+    background_tasks.add_task(_run_dfl_pretrained_download, state, key)
     return {"key": key, "status": "queued"}

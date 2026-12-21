@@ -15,9 +15,9 @@ const JOB_LABELS: Record<JobSpec["job_type"], string> = {
   render_qa: "Render Annotated QA MP4",
   stage2_swap: "Stage 2 · Face Swapping & VFX Render",
   export_faceset: "Stage 2B · Aligned Faceset Export",
-  extract_dense_faceset: "V2 · 478-pt Dense Faceset Extraction",
-  train_liae_model: "V2 · LIAE-UD Neural Training / Retrain",
-  render_merge_preview: "V2 · Sample-Frame VFX Merge Previews",
+  extract_dense_faceset: "V3 · 478-pt Dense Faceset Extraction",
+  train_dfl_model: "V3 · Real DFL Whole-Face SAEHD Training",
+  render_merge_preview: "V3 · Sample-Frame VFX + LaMa Previews",
 };
 
 export function JobMonitorDrawer({ open, jobs, onClose, onCancelJob }: JobMonitorDrawerProps) {

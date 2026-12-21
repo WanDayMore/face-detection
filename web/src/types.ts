@@ -4,7 +4,7 @@ export type JobType =
   | "stage2_swap"
   | "export_faceset"
   | "extract_dense_faceset"
-  | "train_liae_model"
+  | "train_dfl_model"
   | "render_merge_preview";
 export type JobTarget = "any" | "local" | "colab";
 export type JobStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
@@ -254,6 +254,21 @@ export interface SwapperBackendInfo {
   requires_trained_checkpoint: boolean;
 }
 
+export interface DFLPretrainedItem {
+  key: string;
+  label: string;
+  archi: string;
+  resolution: number;
+  face_type: string;
+  default_steps: number;
+  default_batch_size: number;
+  size_mb_approx: number;
+  description: string;
+  source: "catalog" | "custom";
+  installed: boolean;
+  path: string;
+}
+
 export interface WorkspaceInfo {
   root: string;
   models_dir: string;
@@ -261,6 +276,7 @@ export interface WorkspaceInfo {
   local_online: boolean;
   workers: WorkerHeartbeat[];
   models: ModelStatusItem[];
+  dfl_pretrained: DFLPretrainedItem[];
   downloads: Record<string, { status: string; downloaded?: number; total?: number; error?: string | null }>;
   swapper_backends: SwapperBackendInfo[];
 }
@@ -281,7 +297,7 @@ export interface FrameWindowResponse {
   frames: FrameRecord[];
 }
 
-// --- V2 Cinema Neural Face Swapping & VFX Relighting Types ---
+// --- V3 Real DeepFaceLab (WF + .dfm), LaMa Jaw Inpainting & Temporal VFX Types ---
 
 export interface TrimWindow {
   start_sec: number;
@@ -296,31 +312,36 @@ export interface VFXBlendConfig {
   mask_blur_px: number;
   use_bisenet_parsing: boolean;
   use_xseg_occluder: boolean;
+  jaw_inpaint_enabled: boolean;
+  jaw_inpaint_dilate_px: number;
   grain_match_strength: number;
   temporal_mask_smoothing: number;
+  temporal_deflicker_strength: number;
+  temporal_color_stabilize: number;
   codeformer_strength: number;
 }
 
-export type TrainingPresetName = "quick_192" | "standard_256" | "cinema_384";
+export type TrainingPresetName = "dfl_wf_224_fast" | "dfl_wf_256_rtm" | "dfl_wf_320_cinema";
 
 export interface TrainingConfig {
   preset: TrainingPresetName;
-  resolution: 192 | 256 | 384;
-  ae_dims: number;
-  e_dims: number;
-  d_dims: number;
+  pretrained_model: string;
+  face_type: "wf" | "head";
+  archi: "liae-ud" | "liae-udt" | "df-ud" | "df-udt";
+  resolution: number;
   total_steps: number;
   batch_size: number;
-  lr: number;
   stage_a_frac: number;
   stage_b_frac: number;
   stage_c_frac: number;
   preview_interval: number;
   checkpoint_interval: number;
-  eye_mouth_weight: number;
-  use_vgg_loss: boolean;
-  use_gan_loss: boolean;
-  use_arcface_loss: boolean;
+  eyes_mouth_prio: boolean;
+  uniform_yaw: boolean;
+  true_face_power: number;
+  gan_power: number;
+  ct_mode: "lct" | "rct" | "sot" | "mkl" | "none";
+  use_xseg: boolean;
   extend_steps: number;
   force_stage: "auto" | "A" | "B" | "C";
 }
@@ -367,12 +388,13 @@ export interface SourceDiversityReport {
 export interface TrainingMetricPoint {
   step: number;
   stage: "A" | "B" | "C";
-  total_loss: number;
+  loss_total?: number;
+  total_loss?: number;
+  loss_src?: number;
+  loss_dst?: number;
   src_loss?: number;
   dst_loss?: number;
-  mask_loss?: number;
-  gan_loss?: number;
-  vgg_loss?: number;
+  steps_per_sec?: number;
   lr?: number;
 }
 
@@ -381,6 +403,7 @@ export interface TrainingRunMeta {
   project_id: string;
   track_id: number;
   source_dataset_id: string;
+  pretrained_model: string;
   status: "queued" | "running" | "completed" | "failed" | "paused";
   current_step: number;
   target_steps: number;
@@ -391,7 +414,8 @@ export interface TrainingRunMeta {
   latest_preview_rel_path: string | null;
   preview_rel_paths: string[];
   checkpoint_rel_path: string | null;
-  inference_rel_path: string | null;
+  dfm_rel_path: string | null;
+  inference_rel_path?: string | null;
   created_at: string;
   updated_at: string;
 }

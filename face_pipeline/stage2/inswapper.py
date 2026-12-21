@@ -9,6 +9,7 @@ import numpy as np
 import onnx
 from onnx import numpy_helper
 
+from face_pipeline.config import create_onnx_session
 from face_pipeline.stage1.detector import align_face_5pt
 
 from .base import (
@@ -46,14 +47,12 @@ class InSwapper128Swapper(BaseFaceSwapper):
             raise FileNotFoundError(
                 f"InSwapper weights not found at {model_path}. Run `face-pipeline models download inswapper_128`."
             )
-        import onnxruntime as ort
-
         model_proto = onnx.load(str(model_path))
         if not model_proto.graph.initializer:
             raise RuntimeError(f"Invalid ONNX model (missing EMAP initializer): {model_path}")
         self._emap = numpy_helper.to_array(model_proto.graph.initializer[-1]).astype(np.float32)
 
-        self._session = ort.InferenceSession(str(model_path), providers=providers)
+        self._session = create_onnx_session(model_path, providers=providers)
         self._input_names = [inp.name for inp in self._session.get_inputs()]
         self._output_names = [out.name for out in self._session.get_outputs()]
 

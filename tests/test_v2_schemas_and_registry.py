@@ -41,8 +41,8 @@ def test_v2_trim_window_and_configs():
 
     tcfg = TrainingConfig()
     assert tcfg.resolution == 256
-    assert tcfg.eye_mouth_weight == 3.0
-    assert JobType.TRAIN_LIAE_MODEL.value == "train_liae_model"
+    assert tcfg.eyes_mouth_prio is True
+    assert JobType.TRAIN_DFL_MODEL.value == "train_dfl_model"
     assert JobType.EXTRACT_DENSE_FACESET.value == "extract_dense_faceset"
     assert JobType.RENDER_MERGE_PREVIEW.value == "render_merge_preview"
 
@@ -56,9 +56,11 @@ def test_v2_model_registry_includes_landmarker_and_bisenet(tmp_path: Path):
     keys = {item["key"] for item in status}
     assert "face_landmarker" in keys
     assert "bisenet_resnet_34" in keys
-    assert len(status) == 7
+    assert "lama_inpaint" in keys
+    assert len(status) == 8
     assert "face_landmarker" in MODEL_SPECS
     assert "bisenet_resnet_34" in MODEL_SPECS
+    assert "lama_inpaint" in MODEL_SPECS
 
 
 def test_v2_workspace_persistence_roundtrip(tmp_path: Path):

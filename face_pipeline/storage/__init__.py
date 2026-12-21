@@ -30,10 +30,20 @@ from .schemas import (
     WarningMarker,
     WorkerHeartbeat,
 )
+from .scratch import (
+    SCRATCH_DIR_ENV,
+    AsyncDriveSyncer,
+    copy_file_atomic,
+    resolve_scratch_root,
+    stage_file_to_scratch,
+    sync_dir_atomic,
+)
 from .workspace import WorkspaceManager, atomic_write_json, read_json_model
 
 __all__ = [
     "MAX_V2_DURATION_SEC",
+    "SCRATCH_DIR_ENV",
+    "AsyncDriveSyncer",
     "ChunkCheckpoint",
     "FrameDetection",
     "FrameRecord",
@@ -63,5 +73,9 @@ __all__ = [
     "WorkerHeartbeat",
     "WorkspaceManager",
     "atomic_write_json",
+    "copy_file_atomic",
     "read_json_model",
+    "resolve_scratch_root",
+    "stage_file_to_scratch",
+    "sync_dir_atomic",
 ]

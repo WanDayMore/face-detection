@@ -8,6 +8,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from face_pipeline.config import create_onnx_session
+
 logger = logging.getLogger(__name__)
 
 BISENET_CLASSES: dict[int, str] = {
@@ -97,9 +99,8 @@ class BiSeNetFaceParser:
             return True
         if model_path is None or not Path(model_path).is_file():
             return False
-        import onnxruntime as ort
 
-        self._session = ort.InferenceSession(str(model_path), providers=providers)
+        self._session = create_onnx_session(model_path, providers=providers)
         inp = self._session.get_inputs()[0]
         self._input_name = inp.name
         if len(inp.shape) == 4 and isinstance(inp.shape[2], int) and inp.shape[2] > 0:

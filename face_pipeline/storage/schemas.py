@@ -184,7 +184,7 @@ class JobType(str, Enum):
     STAGE2_SWAP = "stage2_swap"
     EXPORT_FACESET = "export_faceset"
     EXTRACT_DENSE_FACESET = "extract_dense_faceset"
-    TRAIN_LIAE_MODEL = "train_liae_model"
+    TRAIN_DFL_MODEL = "train_dfl_model"
     RENDER_MERGE_PREVIEW = "render_merge_preview"
 
 
@@ -239,7 +239,7 @@ def validate_v2_duration_or_trim(
 
 
 class VFXBlendConfig(BaseModel):
-    """Cinema VFX compositing parameters for Spatial Relighting, Color Transfer & Multi-Band Blending."""
+    """Cinema VFX compositing parameters for Relighting, Color Transfer, LaMa Jaw Inpainting & Temporal Deflicker."""
 
     blend_mode: Literal["laplacian", "poisson", "feathered"] = Field(default="laplacian")
     color_transfer_mode: Literal["lct", "sot", "lab", "none"] = Field(default="lct")
@@ -251,31 +251,36 @@ class VFXBlendConfig(BaseModel):
     grain_match_strength: float = Field(default=0.35, ge=0.0, le=1.0)
     temporal_mask_smoothing: float = Field(default=0.35, ge=0.0, le=0.9)
     codeformer_strength: float = Field(default=0.0, ge=0.0, le=1.0)
+    jaw_inpaint_enabled: bool = Field(default=True)
+    jaw_inpaint_dilate_px: int = Field(default=10, ge=0, le=32)
+    temporal_deflicker_strength: float = Field(default=0.35, ge=0.0, le=0.85)
+    temporal_color_stabilize: float = Field(default=0.45, ge=0.0, le=0.90)
 
 
-TrainingPresetName = Literal["quick_192", "standard_256", "cinema_384"]
+TrainingPresetName = Literal["dfl_wf_224_fast", "dfl_wf_256_rtm", "dfl_wf_320_cinema"]
 
 
 class TrainingConfig(BaseModel):
-    """Native PyTorch LIAE-UD 3-stage progressive training & retraining configuration."""
+    """Real DeepFaceLab (DFL) SAEHD Whole-Face 3-stage training & retraining configuration."""
 
-    preset: TrainingPresetName = Field(default="standard_256")
-    resolution: Literal[192, 256, 384] = Field(default=256)
-    ae_dims: int = Field(default=384, ge=128, le=1024)
-    e_dims: int = Field(default=80, ge=32, le=256)
-    d_dims: int = Field(default=80, ge=32, le=256)
+    preset: TrainingPresetName = Field(default="dfl_wf_256_rtm")
+    pretrained_model: str = Field(default="dfl_wf_256_rtm")
+    face_type: Literal["wf", "head"] = Field(default="wf")
+    archi: Literal["liae-ud", "liae-udt", "df-ud", "df-udt"] = Field(default="liae-udt")
+    resolution: Literal[192, 224, 256, 320, 384] = Field(default=256)
     total_steps: int = Field(default=50_000, ge=1, le=500_000)
-    batch_size: int = Field(default=12, ge=2, le=64)
-    lr: float = Field(default=5e-5, gt=0.0, le=1e-2)
-    stage_a_frac: float = Field(default=0.40, ge=0.0, le=1.0)
-    stage_b_frac: float = Field(default=0.40, ge=0.0, le=1.0)
+    batch_size: int = Field(default=8, ge=2, le=64)
+    eyes_mouth_prio: bool = Field(default=True)
+    uniform_yaw: bool = Field(default=True)
+    true_face_power: float = Field(default=0.01, ge=0.0, le=0.5)
+    gan_power: float = Field(default=0.01, ge=0.0, le=1.0)
+    ct_mode: Literal["lct", "rct", "sot", "mkl", "none"] = Field(default="lct")
+    use_xseg: bool = Field(default=True)
+    stage_a_frac: float = Field(default=0.35, ge=0.0, le=1.0)
+    stage_b_frac: float = Field(default=0.45, ge=0.0, le=1.0)
     stage_c_frac: float = Field(default=0.20, ge=0.0, le=1.0)
     preview_interval: int = Field(default=1000, ge=1)
     checkpoint_interval: int = Field(default=1000, ge=1)
-    eye_mouth_weight: float = Field(default=3.0, ge=1.0, le=10.0)
-    use_vgg_loss: bool = Field(default=True)
-    use_gan_loss: bool = Field(default=True)
-    use_arcface_loss: bool = Field(default=False)
     extend_steps: int = Field(default=0, ge=0, le=200_000)
     force_stage: Literal["auto", "A", "B", "C"] = Field(default="auto")
 
@@ -324,6 +329,7 @@ class TrainingRunMeta(BaseModel):
     project_id: str
     track_id: int
     source_dataset_id: str
+    pretrained_model: str = "dfl_wf_256_rtm"
     status: Literal["queued", "running", "completed", "failed", "paused"] = "queued"
     current_step: int = 0
     target_steps: int = 50_000
@@ -334,7 +340,7 @@ class TrainingRunMeta(BaseModel):
     latest_preview_rel_path: str | None = None
     preview_rel_paths: list[str] = Field(default_factory=list)
     checkpoint_rel_path: str | None = None
-    inference_rel_path: str | None = None
+    dfm_rel_path: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 

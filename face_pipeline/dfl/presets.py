@@ -1,0 +1,146 @@
+"""DeepFaceLab Whole-Face (WF) SAEHD presets and 3-stage progressive curriculum option builder."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from face_pipeline.models.registry import DFL_PRETRAINED_SPECS
+from face_pipeline.storage.schemas import TrainingConfig, TrainingPresetName
+
+DFL_PRESETS: dict[TrainingPresetName, dict[str, Any]] = {
+    key: {
+        "preset": key,
+        "pretrained_model": key,
+        "resolution": spec.resolution,
+        "archi": spec.archi,
+        "face_type": spec.face_type,
+        "batch_size": spec.default_batch_size,
+        "total_steps": spec.default_steps,
+        "eyes_mouth_prio": True,
+        "uniform_yaw": True,
+        "true_face_power": 0.01,
+        "gan_power": 0.01,
+        "ct_mode": "lct",
+        "use_xseg": True,
+        "preview_interval": 1000,
+        "checkpoint_interval": 1000,
+    }
+    for key, spec in DFL_PRETRAINED_SPECS.items()
+}  # type: ignore[misc]
+
+
+def auto_scale_dfl_batch_size(
+    resolution: int,
+    base_batch_size: int,
+    vram_mb: int | None,
+) -> int:
+    """Scale DFL SAEHD batch size to saturate T4 (16GB), L4 (24GB), or A100 (40/80GB) VRAM cleanly."""
+    if vram_mb is None or vram_mb <= 0:
+        return base_batch_size
+    if vram_mb >= 36_000:  # A100 40GB / 80GB
+        target = 32 if resolution <= 224 else (24 if resolution <= 256 else 16)
+    elif vram_mb >= 20_000:  # L4 24GB / RTX 3090 / 4090
+        target = 20 if resolution <= 224 else (16 if resolution <= 256 else 12)
+    elif vram_mb >= 14_000:  # T4 16GB / V100 16GB
+        target = 12 if resolution <= 224 else (8 if resolution <= 256 else 6)
+    else:
+        return base_batch_size
+    return max(2, min(64, max(base_batch_size, target)))
+
+
+def build_dfl_training_config(
+    preset: TrainingPresetName = "dfl_wf_256_rtm",
+    **overrides: Any,
+) -> TrainingConfig:
+    """Create a validated V3 DFL SAEHD `TrainingConfig` from a Whole-Face preset."""
+    if preset not in DFL_PRESETS:
+        raise KeyError(f"Unknown DFL preset '{preset}'. Choose from {list(DFL_PRESETS.keys())}")
+    params = dict(DFL_PRESETS[preset])
+    params.update({k: v for k, v in overrides.items() if v is not None})
+    return TrainingConfig(**params)
+
+
+def dfl_stage_for_step(
+    step: int,
+    target_steps: int,
+    cfg: TrainingConfig,
+) -> Literal["A", "B", "C"]:
+    """Determine active DFL SAEHD curriculum stage:
+    - Stage A: Random warp ON + eyes/mouth priority + uniform yaw (expression & angle generalization)
+    - Stage B: Random warp OFF + true face shape + GAN detail + color transfer (sharp identity & chin shape)
+    - Stage C: Fine-tuning polish with LR dropout + low-noise color & GAN refinement
+    """
+    if cfg.force_stage in ("A", "B", "C"):
+        return cfg.force_stage
+    safe_total = max(1, target_steps)
+    frac = min(1.0, max(0.0, float(step) / float(safe_total)))
+    a_end = cfg.stage_a_frac
+    b_end = min(1.0, cfg.stage_a_frac + cfg.stage_b_frac)
+    if frac < a_end:
+        return "A"
+    if frac < b_end:
+        return "B"
+    return "C"
+
+
+def build_saehd_stage_options(
+    cfg: TrainingConfig,
+    stage: Literal["A", "B", "C"],
+) -> dict[str, Any]:
+    """Translate V3 `TrainingConfig` + curriculum stage into official DeepFaceLab `Model_SAEHD` options."""
+    base: dict[str, Any] = {
+        "resolution": int(cfg.resolution),
+        "face_type": cfg.face_type,
+        "archi": cfg.archi,
+        "models_opt_on_gpu": True,
+        "batch_size": int(cfg.batch_size),
+        "masked_training": True,
+        "eyes_mouth_prio": bool(cfg.eyes_mouth_prio),
+        "uniform_yaw": bool(cfg.uniform_yaw),
+        "blur_out_mask": False,
+        "adabelief": True,
+        "clipgrad": True,
+        "pretrain": False,
+        "random_src_flip": True,
+        "random_dst_flip": True,
+    }
+    if stage == "A":
+        base.update(
+            {
+                "random_warp": True,
+                "random_hsv_power": 0.05,
+                "lr_dropout": "n",
+                "true_face_power": 0.0,
+                "gan_power": 0.0,
+                "gan_patch_size": max(16, int(cfg.resolution) // 8),
+                "gan_dims": 16,
+                "ct_mode": "none",
+            }
+        )
+    elif stage == "B":
+        base.update(
+            {
+                "random_warp": False,
+                "random_hsv_power": 0.02,
+                "lr_dropout": "y",
+                "true_face_power": float(cfg.true_face_power),
+                "gan_power": float(cfg.gan_power),
+                "gan_patch_size": max(16, int(cfg.resolution) // 8),
+                "gan_dims": 16,
+                "ct_mode": cfg.ct_mode,
+            }
+        )
+    else:  # Stage C — fine lighting & detail polish
+        base.update(
+            {
+                "random_warp": False,
+                "random_hsv_power": 0.0,
+                "lr_dropout": "y",
+                "true_face_power": float(cfg.true_face_power),
+                "gan_power": float(min(0.05, max(cfg.gan_power, 0.015))) if cfg.gan_power > 0 else 0.0,
+                "gan_patch_size": max(16, int(cfg.resolution) // 8),
+                "gan_dims": 16,
+                "ct_mode": cfg.ct_mode,
+            }
+        )
+    return base

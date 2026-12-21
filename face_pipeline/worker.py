@@ -17,6 +17,7 @@ from face_pipeline.dense.dataset_builder import (
     extract_dense_source_faceset,
     extract_dense_target_faceset,
 )
+from face_pipeline.dfl.runner import DFLTrainerRunner
 from face_pipeline.models.registry import ModelRegistry
 from face_pipeline.stage1.detector import InsightFaceDetector
 from face_pipeline.stage1.pipeline import Stage1Runner, render_annotated_qa_video
@@ -30,7 +31,6 @@ from face_pipeline.storage import (
     TrainingConfig,
     WorkspaceManager,
 )
-from face_pipeline.training.trainer import LIAEUDTrainer
 
 console = Console()
 ProgressCallback = Callable[[float, int, int, int, int, float, str], None]
@@ -70,6 +70,7 @@ def execute_pipeline_job(
     on_progress: ProgressCallback,
     custom_detector: Any | None = None,
     custom_swapper: Any | None = None,
+    custom_dfl_trainer: DFLTrainerRunner | None = None,
 ) -> JobSpec:
     """Shared execution dispatcher for both Colab/CLI `PipelineWorker` and local FastAPI `AppState`."""
     if job.job_type == JobType.STAGE1_TRACK:
@@ -109,6 +110,9 @@ def execute_pipeline_job(
 
     if job.job_type == JobType.EXTRACT_DENSE_FACESET:
         cfg = job.training_config or TrainingConfig()
+        dense_res: Literal[192, 256, 384] = (
+            384 if cfg.resolution >= 320 else (192 if cfg.resolution == 192 else 256)
+        )
         parts: list[str] = []
         if job.source_dataset_id:
             det = _ensure_detector(ws, device, custom_detector)
@@ -117,8 +121,7 @@ def execute_pipeline_job(
                 job.project_id,
                 job.source_dataset_id,
                 det,
-                resolution=cfg.resolution,
-                eye_mouth_weight=cfg.eye_mouth_weight,
+                resolution=dense_res,
                 device=device,
             )
             parts.append(f"source:{src_dir.name}")
@@ -128,8 +131,7 @@ def execute_pipeline_job(
                 job.project_id,
                 job.track_id,
                 trim_window=job.trim_window,
-                resolution=cfg.resolution,
-                eye_mouth_weight=cfg.eye_mouth_weight,
+                resolution=dense_res,
                 device=device,
                 progress_cb=on_progress,
             )
@@ -138,57 +140,25 @@ def execute_pipeline_job(
             raise ValueError("EXTRACT_DENSE_FACESET requires source_dataset_id and/or track_id.")
         return queue.complete_job(job, message=f"Extracted dense facesets ({', '.join(parts)})")
 
-    if job.job_type == JobType.TRAIN_LIAE_MODEL:
-        cfg = job.training_config or TrainingConfig()
+    if job.job_type == JobType.TRAIN_DFL_MODEL:
+        if not job.source_dataset_id:
+            raise ValueError("TRAIN_DFL_MODEL requires source_dataset_id.")
         run_id = job.training_run_id or f"run_{job.job_id}"
-        track_id = job.track_id if job.track_id is not None else 1
-        src_ds_id = job.source_dataset_id
-        if not src_ds_id:
-            raise ValueError("TRAIN_LIAE_MODEL job requires source_dataset_id.")
-
-        src_dir = ws.dense_facesets_dir(job.project_id) / f"src_{src_ds_id}_{cfg.resolution}"
-        dst_dir = ws.dense_facesets_dir(job.project_id) / f"dst_track_{track_id}_{cfg.resolution}"
-
-        if not (src_dir / "dense_meta.json").is_file():
-            det = _ensure_detector(ws, device, custom_detector)
-            extract_dense_source_faceset(
-                ws,
-                job.project_id,
-                src_ds_id,
-                det,
-                resolution=cfg.resolution,
-                eye_mouth_weight=cfg.eye_mouth_weight,
-                device=device,
-            )
-        if not (dst_dir / "dense_meta.json").is_file():
-            extract_dense_target_faceset(
-                ws,
-                job.project_id,
-                track_id,
-                trim_window=job.trim_window,
-                resolution=cfg.resolution,
-                eye_mouth_weight=cfg.eye_mouth_weight,
-                device=device,
-                progress_cb=on_progress,
-            )
-
-        trainer = LIAEUDTrainer(ws, device=device)
+        trainer = custom_dfl_trainer or DFLTrainerRunner(ws, device=device)
         meta = trainer.train(
             project_id=job.project_id,
             run_id=run_id,
-            src_faceset_dir=src_dir,
-            dst_faceset_dir=dst_dir,
-            track_id=track_id,
-            source_dataset_id=src_ds_id,
-            config=cfg,
+            source_dataset_id=job.source_dataset_id,
+            track_id=job.track_id or 1,
+            config=job.training_config,
             trim_window=job.trim_window,
             progress_cb=on_progress,
         )
         return queue.complete_job(
             job,
             message=(
-                f"LIAE-UD run {meta.run_id} reached step {meta.current_step}/{meta.target_steps} "
-                f"(Stage {meta.current_stage})"
+                f"DFL SAEHD run '{meta.run_id}' reached step {meta.current_step} "
+                f"(Stage {meta.current_stage}, dfm={meta.dfm_rel_path or 'pending'})"
             ),
         )
 
@@ -240,6 +210,7 @@ class PipelineWorker:
         stale_timeout_sec: int = 180,
         detector: Any | None = None,
         custom_swapper: Any | None = None,
+        custom_dfl_trainer: DFLTrainerRunner | None = None,
     ) -> None:
         self.ws = WorkspaceManager(workspace_root)
         self.queue = JobQueue(self.ws)
@@ -252,6 +223,7 @@ class PipelineWorker:
         self.worker_id = worker_id or f"{default_prefix}-{socket.gethostname()[:12]}-{uuid.uuid4().hex[:4]}"
         self._custom_detector = detector
         self._custom_swapper = custom_swapper
+        self._custom_dfl_trainer = custom_dfl_trainer
 
     def _beat(self, status: str = "idle", current_job_id: str | None = None) -> None:
         self.queue.write_heartbeat(
@@ -296,6 +268,7 @@ class PipelineWorker:
                 on_progress=on_progress,
                 custom_detector=self._custom_detector,
                 custom_swapper=self._custom_swapper,
+                custom_dfl_trainer=self._custom_dfl_trainer,
             )
         except Exception:  # noqa: BLE001 — Top-level worker isolation boundary
             err = traceback.format_exc()

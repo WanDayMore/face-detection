@@ -46,7 +46,7 @@ export function MergeTunerPanel({
   onOpenJobs,
 }: MergeTunerPanelProps) {
   const readyRuns = useMemo(
-    () => runs.filter((r) => Boolean(r.inference_rel_path)),
+    () => runs.filter((r) => Boolean(r.dfm_rel_path || r.inference_rel_path)),
     [runs],
   );
   const activeTracks = useMemo(
@@ -94,18 +94,19 @@ export function MergeTunerPanel({
   }, [project.project_id]);
 
   const activeRun = readyRuns.find((r) => r.run_id === selectedRunId) ?? null;
+  const activeModelPath = activeRun?.dfm_rel_path ?? activeRun?.inference_rel_path ?? null;
   const trimCheck = validateTrimWindow(project.video.duration_sec, trimWindow);
 
   const buildAssignments = (): TrackSwapAssignment[] => {
-    if (!activeRun?.inference_rel_path) return [];
+    if (!activeModelPath) return [];
     return [
       {
         track_id: trackId,
         enabled: true,
         mode: "trained_model",
         ref_set_id: null,
-        trained_backend: "liae_ud",
-        trained_model_path: activeRun.inference_rel_path,
+        trained_backend: "dfm",
+        trained_model_path: activeModelPath,
       },
     ];
   };
@@ -113,7 +114,7 @@ export function MergeTunerPanel({
   const handleRenderSamples = async (runOnColab: boolean) => {
     const assigns = buildAssignments();
     if (assigns.length === 0) {
-      setError("Complete at least one LIAE-UD training run in Step 2 first.");
+      setError("Complete at least one Real DeepFaceLab (.dfm) training run in Step 2 first.");
       return;
     }
     setPreviewBusy(true);
@@ -132,7 +133,7 @@ export function MergeTunerPanel({
         setPreviews(res.previews);
         setActiveIdx(0);
         setCacheBust((v) => v + 1);
-        setStatusMsg(`Rendered ${res.previews.length} tuned VFX sample frame(s).`);
+        setStatusMsg(`Rendered ${res.previews.length} tuned VFX + LaMa sample frame(s).`);
       } else {
         setStatusMsg("Queued sample preview render on Colab Pro — refresh previews when job finishes.");
         onOpenJobs();
@@ -147,7 +148,7 @@ export function MergeTunerPanel({
   const handleFinalRender = async () => {
     const assigns = buildAssignments();
     if (assigns.length === 0) {
-      setError("Select a trained LIAE-UD model run first.");
+      setError("Select an exported DeepFaceLive (.dfm) model run first.");
       return;
     }
     if (!trimCheck.valid) {
@@ -169,24 +170,24 @@ export function MergeTunerPanel({
 
   return (
     <div className="space-y-3">
-      {/* Model Selector */}
+      {/* Exported DFL .dfm Model Selector */}
       <section className="bg-studio-card border border-studio-border rounded-lg p-3 space-y-2.5">
         <div className="flex items-center gap-1.5">
           <Sparkles className="w-4 h-4 text-emerald-400" />
           <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-200">
-            Trained LIAE-UD Model Selection
+            Exported DeepFaceLive (.dfm) Model Selection
           </h3>
         </div>
 
         {readyRuns.length === 0 ? (
           <p className="text-xs text-amber-300/90 bg-amber-950/30 border border-amber-500/30 rounded-md p-2.5">
-            No exported `inference.pt` model yet. Train a subject in Step 2 (Source &amp; Train), or switch
-            to Fast Draft below for quick previews.
+            No exported <code>model.dfm</code> yet. Train a Whole-Face subject in Step 2 (Source &amp; Train),
+            or switch to Fast Draft (<code>inswapper_128</code>) above for instant previews.
           </p>
         ) : (
           <div className="grid grid-cols-1 gap-2">
             <label className="text-[11px] text-slate-400 space-y-1">
-              <span>Trained Model Run</span>
+              <span>Trained DFL .dfm Model</span>
               <select
                 value={selectedRunId}
                 onChange={(e) => {
@@ -254,7 +255,7 @@ export function MergeTunerPanel({
           </div>
         ) : (
           <div className="h-28 rounded-md border border-dashed border-studio-border flex items-center justify-center text-xs text-slate-400 px-4 text-center">
-            Adjust VFX sliders below and click &quot;Preview 6 Frames&quot; to inspect lighting &amp; seam quality before full export.
+            Tune LaMa jaw shape, relighting &amp; temporal sliders below, then click &quot;Preview 6 Frames&quot; before full render.
           </div>
         )}
 
@@ -280,13 +281,13 @@ export function MergeTunerPanel({
         </div>
       </section>
 
-      {/* VFX Relighting & Compositing Sliders */}
+      {/* VFX Relighting, LaMa Jaw Inpainting & Temporal Stabilization Tuner */}
       <section className="bg-studio-card border border-studio-border rounded-lg p-3 space-y-2.5">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-1.5">
             <Sliders className="w-4 h-4 text-emerald-400" />
             <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-200">
-              Cinema VFX Relighting &amp; Blend Tuner
+              V3 VFX, LaMa Jaw Shape &amp; Temporal Tuner
             </h3>
           </div>
           <button
@@ -350,6 +351,70 @@ export function MergeTunerPanel({
               className="w-full accent-emerald-400"
             />
           </label>
+
+          {/* V3 LaMa Face-Shape / Jaw Silhouette Inpainting */}
+          <div className="bg-studio-bg border border-studio-border rounded-md p-2 space-y-1.5">
+            <label className="inline-flex items-center gap-1.5 text-slate-100 font-medium cursor-pointer">
+              <input
+                type="checkbox"
+                checked={vfx.jaw_inpaint_enabled}
+                onChange={(e) => setVfx((p) => ({ ...p, jaw_inpaint_enabled: e.target.checked }))}
+                className="accent-emerald-400"
+              />
+              <span>LaMa Jaw / Neck Shape Inpainting (Narrower / Pointed Chin)</span>
+            </label>
+            {vfx.jaw_inpaint_enabled && (
+              <label className="block space-y-0.5">
+                <div className="flex justify-between text-slate-400">
+                  <span>Jaw Inpaint Dilate Margin</span>
+                  <span className="font-mono text-slate-200">{vfx.jaw_inpaint_dilate_px}px</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={30}
+                  step={1}
+                  value={vfx.jaw_inpaint_dilate_px}
+                  onChange={(e) => setVfx((p) => ({ ...p, jaw_inpaint_dilate_px: Number(e.target.value) }))}
+                  className="w-full accent-emerald-400"
+                />
+              </label>
+            )}
+          </div>
+
+          {/* V3 Optical-Flow Temporal Deflicker & Skin-Tone Color Stabilizer */}
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="block space-y-0.5">
+              <div className="flex justify-between text-slate-300">
+                <span>Optical-Flow Deflicker</span>
+                <span className="font-mono">{Math.round(vfx.temporal_deflicker_strength * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={0.85}
+                step={0.05}
+                value={vfx.temporal_deflicker_strength}
+                onChange={(e) => setVfx((p) => ({ ...p, temporal_deflicker_strength: Number(e.target.value) }))}
+                className="w-full accent-sky-400"
+              />
+            </label>
+            <label className="block space-y-0.5">
+              <div className="flex justify-between text-slate-300">
+                <span>Skin-Tone Stabilizer</span>
+                <span className="font-mono">{Math.round(vfx.temporal_color_stabilize * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={0.9}
+                step={0.05}
+                value={vfx.temporal_color_stabilize}
+                onChange={(e) => setVfx((p) => ({ ...p, temporal_color_stabilize: Number(e.target.value) }))}
+                className="w-full accent-sky-400"
+              />
+            </label>
+          </div>
 
           <div className="grid grid-cols-2 gap-2.5">
             <label className="block space-y-0.5">

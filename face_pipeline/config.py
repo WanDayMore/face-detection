@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import subprocess
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+logger = logging.getLogger(__name__)
 DEFAULT_WORKSPACE_ENV = "FACE_PIPELINE_WORKSPACE"
 
 
@@ -53,6 +56,8 @@ class Stage2Config(BaseModel):
     chunk_frames: int = Field(default=1800, ge=30)
     output_crf: int = Field(default=18, ge=10, le=30)
     prefer_nvenc: bool = Field(default=True)
+    encoder_preset: Literal["fast", "medium"] = Field(default="fast")
+    enable_async_pipeline: bool = Field(default=True)
 
 
 class FacesetExportConfig(BaseModel):
@@ -93,3 +98,61 @@ def resolve_onnx_providers(device: Literal["auto", "cpu", "cuda"] = "auto") -> l
     if "CUDAExecutionProvider" in available:
         return ["CUDAExecutionProvider", "CPUExecutionProvider"]
     return ["CPUExecutionProvider"]
+
+
+def detect_gpu_vram_mb() -> int | None:
+    """Return total VRAM (in MiB) of GPU 0 via `nvidia-smi`, or `None` if no NVIDIA GPU is available."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        first = out.decode("utf-8", errors="ignore").strip().splitlines()
+        if first and first[0].strip():
+            return int(float(first[0].strip()))
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+    return None
+
+
+def create_onnx_session(
+    model_path: Path | str,
+    providers: list[str],
+    *,
+    intra_op_threads: int | None = None,
+) -> Any:
+    """Create a performance-tuned `onnxruntime.InferenceSession` with CUDA arena & cuDNN heuristics."""
+    import onnxruntime as ort
+
+    sess_opts = ort.SessionOptions()
+    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    sess_opts.enable_mem_pattern = True
+    sess_opts.enable_cpu_mem_arena = True
+    if intra_op_threads is not None and intra_op_threads > 0:
+        sess_opts.intra_op_num_threads = int(intra_op_threads)
+    elif "CUDAExecutionProvider" not in providers:
+        # On CPU-only inference, cap threads reasonably to leave headroom for decode/encode threads
+        sess_opts.intra_op_num_threads = max(1, min(8, os.cpu_count() or 4))
+
+    tuned_providers: list[Any] = []
+    for p in providers:
+        if p == "CUDAExecutionProvider":
+            tuned_providers.append(
+                (
+                    "CUDAExecutionProvider",
+                    {
+                        "arena_extend_strategy": "kSameAsRequested",
+                        "cudnn_conv_algo_search": "HEURISTIC",
+                        "do_copy_in_default_stream": "1",
+                    },
+                )
+            )
+        else:
+            tuned_providers.append(p)
+
+    try:
+        return ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=tuned_providers)
+    except (RuntimeError, ValueError, TypeError) as exc:
+        logger.debug("Tuned ORT provider options rejected (%s); retrying with bare providers.", exc)
+        return ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=providers)

@@ -58,6 +58,13 @@ The platform is engineered for **hybrid compute**:
 - **FR-23 Native PyTorch LIAE-UD 3-Stage Trainer & Resumable Retraining**: Train per-subject LIAE-UD autoencoders (`Quick 192`, `Standard 256`, `Cinema 384`) through automatic **Stage A (elastic warp + 3× eye/mouth MS-SSIM/L1) → Stage B (warp OFF + VGG19 + PatchGAN) → Stage C (target-lighting fine-tune)** with synthetic directional relighting augmentation, EMA shadow weights, 4-column live preview grids, atomic `checkpoint.pt`, lightweight `inference.pt`, and unlimited **Extend / Retrain batches**.
 - **FR-24 Cinema VFX Relighting & Interactive Merge Tuner**: Composite swapped faces using edge-preserving spatial directional relighting, 3D LCT / SOT color transfer, camera sensor grain matching, 5-level Multi-Band Laplacian Pyramid or Poisson seamless blending, temporal EMA mask smoothing, and a 6-frame **Interactive Merge Tuner** before final render.
 
+### 3.7 V3 Real DeepFaceLab Whole-Face (`WF`), LaMa Face-Shape Editing & Optical-Flow Stabilization
+- **FR-25 Real DeepFaceLab Whole-Face SAEHD Engine**: Replace the experimental from-scratch PyTorch trainer with official `iperov/DeepFaceLab` Whole-Face (`WF`) SAEHD (`LIAE-UD` / `LIAE-UDT`) running inside an isolated Colab Pro Micromamba environment (`python=3.10`, `tensorflow[and-cuda]==2.15.1`, `numpy<2.0`) and exporting standard DeepFaceLive `.dfm` ONNX models.
+- **FR-26 Pretrained Whole-Face Base Catalog & Custom Drive Drop-Ins**: Auto-cache community Pretrained Whole-Face base models (`dfl_wf_224_fast`, `dfl_wf_256_rtm`, `dfl_wf_320_cinema`) in `<workspace>/models_cache/dfl_pretrained/` and auto-discover custom user-dropped DFL model folders for high-precision lip, eye, eyebrow, cheek, and expression transfer.
+- **FR-27 Multi-Video Source Reference Intake**: Support uploading and incrementally appending multiple source reference videos alongside still photos (`POST /source-datasets` & `POST /source-datasets/{id}/media`), with collision-free frame extraction across all clips.
+- **FR-28 Neural Face-Shape Silhouette Editing (`LaMa` Jaw/Neck Inpainting)**: Use dual `out_celeb_face_mask` and `out_face_mask` outputs from `.dfm` models to isolate protruding target jaw/chin pixels whenever the source chin is narrower or more pointed, and inpaint seamless neck/background via `lama_fp32.onnx` (with OpenCV Telea offline fallback) prior to multi-band blending.
+- **FR-29 Optical-Flow Temporal Deflicker & Skin-Tone Color Stabilizer**: Apply dense `cv2.DISOpticalFlow` warping with occlusion/rapid-motion confidence gating (preventing blink/speech ghosting), per-track EMA LAB color stabilization, and automatic scene-cut resets during final MP4 rendering.
+
 ---
 
 ## 4. Non-Functional Requirements
@@ -77,8 +84,10 @@ The platform is engineered for **hybrid compute**:
 - **V1 (Phases 0–6 — Complete)**:
   - Shared Python package `face_pipeline` (Drive-safe storage, job queue, model registry, PyAV streaming video engine, Stage 1 SCRFD + ArcFace Re-ID tracker, non-destructive `TrackResolver`, Stage 2A multi-reference `InSwapper` + enhancer + occluder/blender, Stage 2B `BaseFaceSwapper` plugin registry + aligned faceset exporter, CLI, and headless worker).
   - Local FastAPI control plane + React/Vite/TypeScript QA Review & Timeline Studio + Google Colab Pro worker notebook.
-- **V2 (Phases 7–11 — Complete)**:
-  - 478-point MediaPipe FaceLandmarker + 52 ARKit blendshapes, BiSeNet 19-class semantic parsing, Source Diversity Audit, and hard 5-minute (`300s`) cap / trim window enforcement.
-  - Native PyTorch `LIAEUDModel`, `PatchGANDiscriminator`, `ModelEMA`, 3-stage progressive `LIAEUDTrainer` (Stages A → B → C), live 4-column preview grids, and unlimited resumable Extend/Retrain batches.
-  - Full Cinema `VFXCompositor` (directional relighting, 3D LCT/SOT, sensor grain, 5-level Laplacian Pyramid & Poisson blending, temporal mask smoothing) and `LIAEUDSwapperPlugin`.
-  - V2 FastAPI routes (`/source-datasets`, `/training/runs`, `/extend`, `/merge-preview`), upgraded Colab Pro PyTorch + MediaPipe + BiSeNet notebook, and 3-step React V2 Neural Studio UI (`1. Repair` → `2. Train (V2)` → `3. Merge Tuner & Render`).
+- **V2 (Phases 7–11 — Complete, superseded by V3 trainer)**:
+  - 478-point MediaPipe FaceLandmarker + 52 ARKit blendshapes, BiSeNet 19-class semantic parsing, Source Diversity Audit, hard 5-minute (`300s`) cap / trim window enforcement, Cinema `VFXCompositor`, and 3-step React Studio UI.
+- **V3 (Phases 12–16 — Complete)**:
+  - Lean PyTorch-free main package (`pyproject.toml`), `lama_inpaint` + `DFL_PRETRAINED_SPECS` registry with custom Drive drop-in discovery, and `TRAIN_DFL_MODEL` / V3 `VFXBlendConfig` schemas.
+  - Real DeepFaceLab integration package (`face_pipeline/dfl/`: WF presets, verified-track & multi-video workspace exporter, standalone TF 2.15 headless driver, resumable `DFLTrainerRunner`).
+  - `DFMSwapperPlugin` (`.dfm` ONNX with dual `pred_mask` + `target_mask`), `LaMaInpainter` (jaw/neck face-shape editing), and `OpticalFlowTemporalStabilizer` (DIS flow deflicker + EMA LAB skin-tone stabilization + scene-cut reset).
+  - Upgraded FastAPI V3 workspace/training routes, CLI (`train`, `models download-dfl`), Colab Pro isolated Micromamba DFL notebook, React V3 DFL & VFX Studio UI, and full automated regression suite (`77` Python tests + `15` frontend Vitest tests).
