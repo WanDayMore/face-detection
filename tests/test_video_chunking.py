@@ -61,3 +61,30 @@ def test_chunked_write_concat_and_audio_preservation(synthetic_video: Path, tmp_
     assert out_meta.height == meta.height
     assert out_meta.has_audio is True
     assert out_meta.duration_sec > 2.5
+
+
+def test_nvenc_runtime_failure_falls_back_to_libx264_and_empty_close_is_safe(
+    synthetic_video: Path,
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Simulate Colab A100 where `h264_nvenc` codec exists in FFmpeg but avcodec_open2 fails at runtime."""
+    import face_pipeline.video.writer as writer_mod
+
+    # Force _choose_video_codec to pick h264_nvenc even on CPU machines
+    monkeypatch.setattr(writer_mod, "_choose_video_codec", lambda _prefer: "h264_nvenc")
+
+    out_path = tmp_path / "fallback_nvenc.mp4"
+    frames = list(iter_video_frames(synthetic_video, start_frame=0, end_frame=8))
+    with ChunkedVideoWriter(out_path, width=320, height=240, fps=20.0, prefer_nvenc=True) as writer:
+        for df in frames:
+            writer.write_frame(df.bgr)
+
+    assert out_path.is_file()
+    meta = probe_video(out_path)
+    assert meta.frame_count == 8
+
+    # Closing immediately with 0 frames written must never crash
+    empty_path = tmp_path / "empty_close.mp4"
+    w = ChunkedVideoWriter(empty_path, width=320, height=240, fps=20.0, prefer_nvenc=False)
+    w.close()

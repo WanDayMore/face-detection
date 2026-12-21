@@ -85,3 +85,27 @@ def test_losses_are_amp_autocast_safe():
 
     assert torch.isfinite(total)
     total.backward()
+
+
+def test_forward_target_compute_swap_false_and_foreach_ema_exact():
+    model = LIAEUDModel(resolution=192, ae_dims=128, e_dims=16, d_dims=16).eval()
+    x = torch.rand(2, 3, 192, 192)
+    with torch.no_grad():
+        d_rgb_full, d_mask_full, sw_rgb, sw_mask = model.forward_target(x, compute_swap=True)
+        d_rgb_fast, d_mask_fast, sw_none1, sw_none2 = model.forward_target(x, compute_swap=False)
+
+    assert sw_rgb is not None and sw_mask is not None
+    assert sw_none1 is None and sw_none2 is None
+    assert torch.allclose(d_rgb_full, d_rgb_fast, atol=1e-6)
+    assert torch.allclose(d_mask_full, d_mask_fast, atol=1e-6)
+
+    # Verify vectorized _foreach EMA update matches exact decay formula
+    ema = ModelEMA(model, decay=0.9)
+    before = [p.detach().clone() for p in ema.shadow.parameters()]
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(1.0)
+    ema.update(model)
+    for b, s_p, m_p in zip(before, ema.shadow.parameters(), model.parameters()):
+        expected = 0.9 * b + 0.1 * m_p
+        assert torch.allclose(s_p, expected, atol=1e-5)

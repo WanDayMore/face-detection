@@ -46,15 +46,14 @@ class ChunkedVideoWriter:
 
         self._container: av.container.OutputContainer | None = None
         self._stream: av.video.stream.VideoStream | None = None
+        self._codec_name: str = "libx264"
         self._frames_written = 0
         self._open()
 
-    def _open(self) -> None:
+    def _init_with_codec(self, name: str) -> None:
         rate = Fraction(self.fps).limit_denominator(10000)
-        codec_name = _choose_video_codec(self.prefer_nvenc)
-
-        def _init_with_codec(name: str) -> None:
-            container = av.open(str(self.output_path), mode="w")
+        container = av.open(str(self.output_path), mode="w")
+        try:
             stream = container.add_stream(name, rate=rate)
             stream.width = self.width
             stream.height = self.height
@@ -63,15 +62,32 @@ class ChunkedVideoWriter:
                 stream.options = {"preset": "p4", "cq": str(self.crf), "rc": "vbr"}
             else:
                 stream.options = {"crf": str(self.crf), "preset": "medium"}
+            # Eagerly open codec context (avcodec_open2) so NVENC init failures on A100/Colab
+            # trigger immediate libx264 fallback here instead of crashing lazily on write_frame().
+            stream.codec_context.open()
             self._container = container
             self._stream = stream
-
-        try:
-            _init_with_codec(codec_name)
+            self._codec_name = name
         except Exception:
-            # Fallback to libx264 if NVENC driver/device init fails at runtime
+            try:
+                container.close()
+            except (av.AVError, OSError, RuntimeError) as close_exc:
+                logger.debug("Ignoring failed container close during codec init: %s", close_exc)
+            self.output_path.unlink(missing_ok=True)
+            raise
+
+    def _open(self) -> None:
+        codec_name = _choose_video_codec(self.prefer_nvenc)
+        try:
+            self._init_with_codec(codec_name)
+        except Exception as exc:
             if codec_name != "libx264":
-                _init_with_codec("libx264")
+                logger.info(
+                    "Hardware encoder '%s' unavailable at runtime (%s); falling back to libx264.",
+                    codec_name,
+                    exc,
+                )
+                self._init_with_codec("libx264")
             else:
                 raise
 
@@ -81,17 +97,35 @@ class ChunkedVideoWriter:
             bgr = bgr[: self.height, : self.width]
         frame = av.VideoFrame.from_ndarray(bgr, format="bgr24")
         frame.pts = self._frames_written
-        for packet in self._stream.encode(frame):
-            self._container.mux(packet)
+        try:
+            for packet in self._stream.encode(frame):
+                self._container.mux(packet)
+        except av.AVError as exc:
+            if self._frames_written == 0 and self._codec_name != "libx264":
+                logger.info("Encoder '%s' failed on first frame (%s); retrying with libx264.", self._codec_name, exc)
+                self.close()
+                self.output_path.unlink(missing_ok=True)
+                self._init_with_codec("libx264")
+                assert self._container is not None and self._stream is not None
+                for packet in self._stream.encode(frame):
+                    self._container.mux(packet)
+            else:
+                raise
         self._frames_written += 1
 
     def close(self) -> None:
-        if self._container is not None and self._stream is not None:
-            for packet in self._stream.encode():
-                self._container.mux(packet)
-            self._container.close()
-        self._container = None
-        self._stream = None
+        if self._container is not None:
+            try:
+                if self._stream is not None and self._frames_written > 0:
+                    for packet in self._stream.encode():
+                        self._container.mux(packet)
+            finally:
+                try:
+                    self._container.close()
+                except (av.AVError, OSError, RuntimeError) as close_exc:
+                    logger.debug("Ignoring container close error: %s", close_exc)
+                self._container = None
+                self._stream = None
 
     def __enter__(self) -> Self:
         return self

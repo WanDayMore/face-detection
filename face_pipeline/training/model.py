@@ -153,12 +153,22 @@ class LIAEUDModel(nn.Module):
         ab = self.inter_ab(feat)
         return self._decode(torch.cat([ab, ab], dim=1))
 
-    def forward_target(self, dst_inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return `(dst_recon_rgb, dst_recon_mask, swap_rgb, swap_mask)` from target input."""
+    def forward_target(
+        self,
+        dst_inp: torch.Tensor,
+        *,
+        compute_swap: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Return `(dst_recon_rgb, dst_recon_mask, swap_rgb, swap_mask)` from target input.
+
+        Pass `compute_swap=False` during training to skip the unused `cat(ab, ab)` decode (~33% less decoder work).
+        """
         feat = self.encoder(dst_inp)
         ab = self.inter_ab(feat)
         b = self.inter_b(feat)
         dst_rgb, dst_mask = self._decode(torch.cat([ab, b], dim=1))
+        if not compute_swap:
+            return dst_rgb, dst_mask, None, None
         swap_rgb, swap_mask = self._decode(torch.cat([ab, ab], dim=1))
         return dst_rgb, dst_mask, swap_rgb, swap_mask
 
@@ -212,8 +222,15 @@ class ModelEMA:
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         d = self.decay
-        for s_param, m_param in zip(self.shadow.parameters(), model.parameters()):
-            s_param.data.mul_(d).add_(m_param.data, alpha=1.0 - d)
+        shadow_params = [p.data for p in self.shadow.parameters()]
+        model_params = [p.data for p in model.parameters()]
+        if shadow_params:
+            try:
+                torch._foreach_mul_(shadow_params, d)
+                torch._foreach_add_(shadow_params, model_params, alpha=1.0 - d)
+            except (RuntimeError, AttributeError):
+                for s_p, m_p in zip(shadow_params, model_params):
+                    s_p.mul_(d).add_(m_p, alpha=1.0 - d)
         for s_buf, m_buf in zip(self.shadow.buffers(), model.buffers()):
             s_buf.copy_(m_buf)
 

@@ -110,7 +110,8 @@ def render_preview_grid(
 
 
 def _reseed_dataloader_worker(worker_id: int) -> None:
-    """Ensure each DataLoader worker has an independent NumPy RNG stream."""
+    """Ensure each DataLoader worker has an independent NumPy RNG and single-threaded OpenCV (fork-safe)."""
+    cv2.setNumThreads(1)
     info = torch.utils.data.get_worker_info()
     if info is not None and hasattr(info.dataset, "reseed"):
         info.dataset.reseed(int(info.seed % (2**31 - 1)) + worker_id * 997)
@@ -122,8 +123,12 @@ def _build_training_loader(
     *,
     use_cuda: bool,
 ) -> DataLoader:
-    # Parallel CPU augmentation on Linux/Colab CUDA overlaps cleanly with A100/L4 GPU compute
-    num_workers = 2 if (use_cuda and os.name != "nt" and len(ds) >= 8) else 0
+    # Size background CPU workers dynamically so T4 (2 vCPU) isn't oversubscribed while L4/A100 stay saturated
+    if use_cuda and os.name != "nt" and len(ds) >= 8:
+        cpus = os.cpu_count() or 2
+        num_workers = 2 if cpus >= 6 else 1
+    else:
+        num_workers = 0
     kwargs: dict = {
         "batch_size": batch_size,
         "sampler": ds.build_balanced_sampler(num_samples=max(batch_size * 64, len(ds))),
@@ -136,6 +141,16 @@ def _build_training_loader(
         kwargs["prefetch_factor"] = 2
         kwargs["worker_init_fn"] = _reseed_dataloader_worker
     return DataLoader(ds, **kwargs)
+
+
+def _make_adamw(params, *, lr: float, use_cuda: bool) -> torch.optim.AdamW:
+    """Create fused AdamW on CUDA (single multi-tensor kernel) with safe fallback."""
+    if use_cuda:
+        try:
+            return torch.optim.AdamW(params, lr=lr, betas=(0.5, 0.999), weight_decay=1e-4, fused=True)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.AdamW(params, lr=lr, betas=(0.5, 0.999), weight_decay=1e-4)
 
 
 class LIAEUDTrainer:
@@ -251,6 +266,7 @@ class LIAEUDTrainer:
             seed=202,
         )
 
+        use_amp = self.device.type == "cuda"
         model = LIAEUDModel(
             resolution=cfg.resolution,
             ae_dims=cfg.ae_dims,
@@ -258,10 +274,13 @@ class LIAEUDTrainer:
             d_dims=cfg.d_dims,
         ).to(self.device)
         disc = PatchGANDiscriminator().to(self.device)
+        if use_amp:
+            model = model.to(memory_format=torch.channels_last)
+            disc = disc.to(memory_format=torch.channels_last)
         ema = ModelEMA(model, decay=0.995)
 
-        opt_g = torch.optim.AdamW(model.parameters(), lr=cfg.lr, betas=(0.5, 0.999), weight_decay=1e-4)
-        opt_d = torch.optim.AdamW(disc.parameters(), lr=cfg.lr, betas=(0.5, 0.999), weight_decay=1e-4)
+        opt_g = _make_adamw(model.parameters(), lr=cfg.lr, use_cuda=use_amp)
+        opt_d = _make_adamw(disc.parameters(), lr=cfg.lr, use_cuda=use_amp)
 
         start_step = 0
         if ckpt_path.is_file():
@@ -291,7 +310,6 @@ class LIAEUDTrainer:
         self.ws.save_training_run(meta)
 
         vgg_loss_fn = VGGPerceptualLoss(enabled=cfg.use_vgg_loss).to(self.device)
-        use_amp = self.device.type == "cuda"
         if use_amp:
             torch.backends.cudnn.benchmark = True
             torch.backends.cuda.matmul.allow_tf32 = True
@@ -300,6 +318,8 @@ class LIAEUDTrainer:
         scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
         preview_tensors = self._select_diverse_preview_tensors(dst_ds, max_rows=6)
+        if use_amp:
+            preview_tensors = preview_tensors.to(memory_format=torch.channels_last)
         eff_batch = min(cfg.batch_size, max(2, min(len(src_ds), len(dst_ds)) * 2))
 
         current_stage: Literal["A", "B", "C"] = stage_for_step(start_step, target_steps, cfg)
@@ -331,7 +351,8 @@ class LIAEUDTrainer:
                     src_ds.set_stage_flags(stage)
                     dst_ds.set_stage_flags(stage)
                     # Rebuild worker loaders on stage change so background workers inherit new enable_warp flag
-                    if stage_changed and use_amp and src_loader.num_workers > 0:
+                    if stage_changed and use_amp and (src_loader.num_workers > 0 or dst_loader.num_workers > 0):
+                        del src_iter, dst_iter
                         src_loader = _build_training_loader(src_ds, eff_batch, use_cuda=use_amp)
                         dst_loader = _build_training_loader(dst_ds, eff_batch, use_cuda=use_amp)
                         src_iter = iter(src_loader)
@@ -345,13 +366,14 @@ class LIAEUDTrainer:
                 sb, src_iter = next_batch(src_iter, src_loader)
                 db, dst_iter = next_batch(dst_iter, dst_loader)
 
-                s_inp = sb["inp"].to(self.device, non_blocking=use_amp)
-                s_tgt = sb["tgt"].to(self.device, non_blocking=use_amp)
+                mem_fmt = torch.channels_last if use_amp else torch.contiguous_format
+                s_inp = sb["inp"].to(self.device, non_blocking=use_amp, memory_format=mem_fmt)
+                s_tgt = sb["tgt"].to(self.device, non_blocking=use_amp, memory_format=mem_fmt)
                 s_mask = sb["mask"].to(self.device, non_blocking=use_amp)
                 s_prio = sb["prio"].to(self.device, non_blocking=use_amp)
 
-                d_inp = db["inp"].to(self.device, non_blocking=use_amp)
-                d_tgt = db["tgt"].to(self.device, non_blocking=use_amp)
+                d_inp = db["inp"].to(self.device, non_blocking=use_amp, memory_format=mem_fmt)
+                d_tgt = db["tgt"].to(self.device, non_blocking=use_amp, memory_format=mem_fmt)
                 d_mask = db["mask"].to(self.device, non_blocking=use_amp)
                 d_prio = db["prio"].to(self.device, non_blocking=use_amp)
 
@@ -364,49 +386,55 @@ class LIAEUDTrainer:
                 need_progress = bool(progress_cb and (now - last_report_t >= report_interval_sec or is_final))
                 need_scalars = need_preview or need_progress
 
-                # --- 1. Discriminator Update (Stages B & C) ---
+                # --- 1. Single Generator Forward Pass (2 decodes only; skips discarded swap decode) ---
+                opt_g.zero_grad(set_to_none=True)
+                with torch.amp.autocast(self.device.type, enabled=use_amp, dtype=amp_dtype):
+                    s_pred, s_pmask = model.forward_source(s_inp)
+                    d_pred, d_pmask, _, _ = model.forward_target(d_inp, compute_swap=False)
+
+                # --- 2. Discriminator Update (Stages B & C, reusing detached generator outputs) ---
                 d_loss_t: torch.Tensor | None = None
                 if use_gan_now:
                     opt_d.zero_grad(set_to_none=True)
-                    with torch.no_grad(), torch.amp.autocast(
-                        self.device.type, enabled=use_amp, dtype=amp_dtype
-                    ):
-                        s_fake, _ = model.forward_source(s_inp)
-                        d_fake, _, _, _ = model.forward_target(d_inp)
                     with torch.amp.autocast(self.device.type, enabled=use_amp, dtype=amp_dtype):
                         real_batch = torch.cat([s_tgt, d_tgt], dim=0)
-                        fake_batch = torch.cat([s_fake.detach(), d_fake.detach()], dim=0)
+                        fake_batch = torch.cat([s_pred.detach(), d_pred.detach()], dim=0)
                         d_loss = hinge_discriminator_loss(disc(real_batch), disc(fake_batch))
                     scaler.scale(d_loss).backward()
                     scaler.step(opt_d)
                     d_loss_t = d_loss.detach()
 
-                # --- 2. Generator (LIAE-UD) Update ---
-                opt_g.zero_grad(set_to_none=True)
-                with torch.amp.autocast(self.device.type, enabled=use_amp, dtype=amp_dtype):
-                    s_pred, s_pmask = model.forward_source(s_inp)
-                    d_pred, d_pmask, _, _ = model.forward_target(d_inp)
+                # --- 3. Generator Loss & Backward (freeze disc params so no wasted disc grads) ---
+                if use_gan_now:
+                    disc.requires_grad_(False)
+                try:
+                    with torch.amp.autocast(self.device.type, enabled=use_amp, dtype=amp_dtype):
+                        loss_src = priority_weighted_recon_loss(s_pred, s_tgt, s_mask, s_prio)
+                        loss_dst = priority_weighted_recon_loss(d_pred, d_tgt, d_mask, d_prio)
+                        loss_mask = 0.35 * (
+                            mask_bce_dice_loss(s_pmask, s_mask) + mask_bce_dice_loss(d_pmask, d_mask)
+                        )
 
-                    loss_src = priority_weighted_recon_loss(s_pred, s_tgt, s_mask, s_prio)
-                    loss_dst = priority_weighted_recon_loss(d_pred, d_tgt, d_mask, d_prio)
-                    loss_mask = 0.35 * (mask_bce_dice_loss(s_pmask, s_mask) + mask_bce_dice_loss(d_pmask, d_mask))
+                        total_g = loss_src + loss_dst + loss_mask
 
-                    total_g = loss_src + loss_dst + loss_mask
+                        v_loss_t: torch.Tensor | None = None
+                        if use_vgg_now:
+                            v_loss = 0.08 * (vgg_loss_fn(s_pred, s_tgt) + vgg_loss_fn(d_pred, d_tgt))
+                            total_g = total_g + v_loss
+                            v_loss_t = v_loss.detach()
 
-                    v_loss_t: torch.Tensor | None = None
-                    if use_vgg_now:
-                        v_loss = 0.08 * (vgg_loss_fn(s_pred, s_tgt) + vgg_loss_fn(d_pred, d_tgt))
-                        total_g = total_g + v_loss
-                        v_loss_t = v_loss.detach()
+                        g_adv_t: torch.Tensor | None = None
+                        if use_gan_now:
+                            gan_w = 0.015 if stage == "B" else 0.010
+                            g_adv = gan_w * hinge_generator_loss(disc(torch.cat([s_pred, d_pred], dim=0)))
+                            total_g = total_g + g_adv
+                            g_adv_t = g_adv.detach()
 
-                    g_adv_t: torch.Tensor | None = None
+                    scaler.scale(total_g).backward()
+                finally:
                     if use_gan_now:
-                        gan_w = 0.015 if stage == "B" else 0.010
-                        g_adv = gan_w * hinge_generator_loss(disc(torch.cat([s_pred, d_pred], dim=0)))
-                        total_g = total_g + g_adv
-                        g_adv_t = g_adv.detach()
+                        disc.requires_grad_(True)
 
-                scaler.scale(total_g).backward()
                 scaler.unscale_(opt_g)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
                 scaler.step(opt_g)

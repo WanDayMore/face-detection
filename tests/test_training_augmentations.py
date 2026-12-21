@@ -97,3 +97,12 @@ def test_dense_faceset_dataset_and_dataloader(tmp_path: Path):
     assert batch["prio"].shape == (4, 1, 192, 192)
     assert float(batch["prio"].min()) >= 1.0
     assert float(batch["prio"].max()) <= 3.01
+
+    # Stage B/C (enable_warp=False) skips redundant RGB conversion and returns identical inp/tgt tensors
+    ds.set_stage_flags("B")
+    sample_b = ds[0]
+    assert sample_b["inp"].data_ptr() == sample_b["tgt"].data_ptr()
+
+    # Byte-capped RAM cache skips preloading when max_cache_mb=0
+    ds_no_ram = DenseFacesetDataset(fs_dir, resolution=192, cache_in_ram=True, max_cache_mb=0)
+    assert ds_no_ram._cache is None
