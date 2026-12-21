@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import type { TrackEditFile, TrackEditOp, TracksIndex } from "../types";
+import { attireBadgeMeta, formatDemographicsBadge } from "../utils/classifications";
 import {
   buildIgnoreOp,
   buildMergeOp,
@@ -35,6 +36,7 @@ interface TrackInspectorPanelProps {
   onApplyEdit: (op: NewTrackEditPayload) => Promise<void>;
   onUndo: () => Promise<void>;
   onRedo: () => Promise<void>;
+  onInspectClassifications?: (trackId: number) => void;
 }
 
 export function TrackInspectorPanel({
@@ -50,6 +52,7 @@ export function TrackInspectorPanel({
   onApplyEdit,
   onUndo,
   onRedo,
+  onInspectClassifications,
 }: TrackInspectorPanelProps) {
   const [roleFilter, setRoleFilter] = useState<"all" | "primary" | "minor">("all");
   const [checkedIds, setCheckedIds] = useState<number[]>([]);
@@ -270,6 +273,36 @@ export function TrackInspectorPanel({
                   <p className="text-[10px] font-mono text-slate-400 mt-0.5">
                     ID #{t.track_id} · {t.frame_count}f · avg {(t.mean_det_score * 100).toFixed(0)}%
                   </p>
+                  {(t.demographics || (t.dominant_attire && t.dominant_attire !== "unknown")) && (
+                    <div className="flex flex-wrap items-center gap-1 mt-1">
+                      {formatDemographicsBadge(t.demographics) && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-800/90 border border-slate-700 text-[9px] text-slate-300 truncate">
+                          {formatDemographicsBadge(t.demographics)}
+                        </span>
+                      )}
+                      {t.dominant_attire && t.dominant_attire !== "unknown" && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[9px] font-medium ${
+                            attireBadgeMeta(t.dominant_attire).pillClass
+                          }`}
+                        >
+                          {attireBadgeMeta(t.dominant_attire).label}
+                        </span>
+                      )}
+                      {onInspectClassifications && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onInspectClassifications(t.track_id);
+                          }}
+                          className="text-[9px] text-sky-400 hover:underline ml-0.5"
+                        >
+                          Dossier
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>

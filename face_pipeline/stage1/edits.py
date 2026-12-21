@@ -10,6 +10,11 @@ from pathlib import Path
 import numpy as np
 
 from face_pipeline.storage.schemas import (
+    AttireObservation,
+    AttireState,
+    BodyPartAnnotation,
+    ClothingAnnotation,
+    FaceDemographics,
     FrameDetection,
     FrameRecord,
     TrackEditFile,
@@ -18,6 +23,13 @@ from face_pipeline.storage.schemas import (
     TrackSummary,
     WarningMarker,
 )
+
+
+def merge_face_demographics(samples: list[FaceDemographics]) -> FaceDemographics | None:
+    """Delegate demographic snapshot merging across raw/edited tracks."""
+    from .observations import merge_face_demographics as _merge_impl
+
+    return _merge_impl(samples)
 
 
 def _box_iou_list(a: list[float], b: list[float]) -> float:
@@ -94,7 +106,45 @@ class TrackResolver:
             if drop_ignored and new_tid in self.ignored_tracks:
                 continue
             resolved_faces.append(face.model_copy(update={"track_id": new_tid}))
-        return record.model_copy(update={"faces": resolved_faces})
+
+        resolved_body: list[BodyPartAnnotation] = []
+        for bp in record.body_parts:
+            if bp.track_id is not None:
+                new_tid = self.resolve_track_id(bp.track_id, record.frame_idx)
+                if drop_ignored and new_tid in self.ignored_tracks:
+                    continue
+                resolved_body.append(bp.model_copy(update={"track_id": new_tid}))
+            else:
+                resolved_body.append(bp)
+
+        resolved_clothes: list[ClothingAnnotation] = []
+        for cl in record.clothes:
+            if cl.track_id is not None:
+                new_tid = self.resolve_track_id(cl.track_id, record.frame_idx)
+                if drop_ignored and new_tid in self.ignored_tracks:
+                    continue
+                resolved_clothes.append(cl.model_copy(update={"track_id": new_tid}))
+            else:
+                resolved_clothes.append(cl)
+
+        resolved_attire: list[AttireObservation] = []
+        for at in record.attire:
+            if at.track_id is not None:
+                new_tid = self.resolve_track_id(at.track_id, record.frame_idx)
+                if drop_ignored and new_tid in self.ignored_tracks:
+                    continue
+                resolved_attire.append(at.model_copy(update={"track_id": new_tid}))
+            else:
+                resolved_attire.append(at)
+
+        return record.model_copy(
+            update={
+                "faces": resolved_faces,
+                "body_parts": resolved_body,
+                "clothes": resolved_clothes,
+                "attire": resolved_attire,
+            }
+        )
 
     def label_for(self, track_id: int) -> str:
         return self.labels.get(track_id, f"Face {track_id}")
@@ -166,6 +216,10 @@ def build_tracks_index_from_chunks(
     existing_thumbnails = existing_thumbnails or {}
 
     track_frames: dict[int, list[tuple[int, float, float, float]]] = defaultdict(list)
+    track_demographics: dict[int, list[FaceDemographics]] = defaultdict(list)
+    track_attire_counts: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    track_attire_tags: dict[int, set[str]] = defaultdict(set)
+    track_clothing_counts: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     warnings: list[WarningMarker] = []
     seen_tracks: set[int] = set()
 
@@ -213,6 +267,8 @@ def build_tracks_index_from_chunks(
             tid = face.track_id
             area = max(1.0, (face.bbox[2] - face.bbox[0]) * (face.bbox[3] - face.bbox[1]))
             track_frames[tid].append((fidx, pts, face.det_score, area))
+            if face.demographics is not None and face.demographics.sample_count > 0:
+                track_demographics[tid].append(face.demographics)
 
             if tid not in seen_tracks:
                 seen_tracks.add(tid)
@@ -242,6 +298,15 @@ def build_tracks_index_from_chunks(
                         )
                     )
                     last_low_conf_marker[tid] = fidx
+
+        for at in rec.attire:
+            if at.track_id is not None:
+                if at.state != "unknown":
+                    track_attire_counts[at.track_id][at.state] += 1
+                track_attire_tags[at.track_id].update(at.tags)
+        for cl in rec.clothes:
+            if cl.track_id is not None:
+                track_clothing_counts[cl.track_id][cl.category] += 1
 
     # Compute TrackSummary & importance scores for primary vs minor ranking
     summaries: list[TrackSummary] = []
@@ -291,6 +356,14 @@ def build_tracks_index_from_chunks(
         )
 
         ignored = resolver.is_ignored(tid)
+        merged_demo = merge_face_demographics(track_demographics.get(tid, []))
+        att_counts = track_attire_counts.get(tid, {})
+        dom_attire: AttireState | None = None
+        if att_counts:
+            dom_attire = max(att_counts.items(), key=lambda kv: kv[1])[0]  # type: ignore[assignment]
+        cloth_counts = track_clothing_counts.get(tid, {})
+        top_clothes = [k for k, _ in sorted(cloth_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
         summary = TrackSummary(
             track_id=tid,
             label=resolver.label_for(tid),
@@ -307,6 +380,10 @@ def build_tracks_index_from_chunks(
             best_frame=best_item[0],
             thumbnail_rel_path=existing_thumbnails.get(tid),
             spans=spans,
+            demographics=merged_demo,
+            dominant_attire=dom_attire,
+            attire_tags=sorted(track_attire_tags.get(tid, set())),
+            clothing_tags=top_clothes,
         )
         summaries.append(summary)
         if not ignored:

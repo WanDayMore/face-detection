@@ -134,6 +134,71 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         license_note="Apache 2.0 (LaMa / Carve-Photos)",
         optional=True,
     ),
+    "fairface": ModelSpec(
+        key="fairface",
+        filename="fairface.onnx",
+        stage="stage1",
+        description="FairFace ResNet-34 ONNX demographic classifier (7-class apparent race, gender, 9 age brackets)",
+        urls=(
+            "https://huggingface.co/facefusion/models-3.0.0/resolve/main/fairface.onnx",
+            "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/fairface.onnx",
+        ),
+        size_mb_approx=85,
+        license_note="CC BY 4.0 / Research & Observational Analytics (FairFace)",
+        optional=True,
+    ),
+    "pose_landmarker": ModelSpec(
+        key="pose_landmarker",
+        filename="pose_landmarker_lite.task",
+        stage="stage1",
+        description="MediaPipe 33-point full-body 3D PoseLandmarker (torso, stomach, hands, feet & head association)",
+        urls=(
+            "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task",
+            "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+        ),
+        size_mb_approx=6,
+        license_note="Apache 2.0 (Google MediaPipe)",
+        optional=True,
+    ),
+    "hand_landmarker": ModelSpec(
+        key="hand_landmarker",
+        filename="hand_landmarker.task",
+        stage="stage1",
+        description="MediaPipe 21-point 3D HandLandmarker with left/right handedness classification",
+        urls=(
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task",
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        ),
+        size_mb_approx=8,
+        license_note="Apache 2.0 (Google MediaPipe)",
+        optional=True,
+    ),
+    "nudenet_detector": ModelSpec(
+        key="nudenet_detector",
+        filename="nudenet_640m.onnx",
+        stage="stage1",
+        description="NudeNet v3 YOLOv8 ONNX anatomical covered/exposed detector (read-only attire & body observations)",
+        urls=(
+            "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/640m.onnx",
+            "https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/320n.onnx",
+        ),
+        size_mb_approx=50,
+        license_note="MIT (notAI-tech/NudeNet — strictly read-only observational tagging)",
+        optional=True,
+    ),
+    "clothes_segmenter": ModelSpec(
+        key="clothes_segmenter",
+        filename="segformer_b2_clothes.onnx",
+        stage="stage1",
+        description="SegFormer-B2 18-class ATR human & clothing parser ONNX (top, pants, dress, skirt, shoes, accessories)",
+        urls=(
+            "https://huggingface.co/Xenova/segformer_b2_clothes/resolve/main/onnx/model_quantized.onnx",
+            "https://huggingface.co/Xenova/segformer_b2_clothes/resolve/main/onnx/model.onnx",
+        ),
+        size_mb_approx=29,
+        license_note="MIT (mattmdjaga / Xenova segformer_b2_clothes)",
+        optional=True,
+    ),
 }
 
 DFL_PRETRAINED_SPECS: dict[str, DFLPretrainedSpec] = {

@@ -480,3 +480,43 @@
 - [x] Upgrade `dfl_headless_driver.py` (`TF_FORCE_GPU_ALLOW_GROWTH`, `TF_GPU_THREAD_MODE=gpu_private`, non-blocking background Drive checkpoint/preview/`.dfm` sync) and `DFLTrainerRunner` (NVMe re-hydration on Extend/Retrain + VRAM auto-scaling)
 - [x] Update `notebooks/colab_worker.ipynb` Cell 4 to export `FACE_PIPELINE_SCRATCH_DIR` and log GPU VRAM / NVENC status
 - [x] **Unit / Integration / Regression Tests**: Verify DFL VRAM scaling, NVMe train + Extend resume after fresh scratch, full `pytest -v tests/`, and `ruff check` (0 errors)
+
+---
+
+## Phase 18: Rich Stage 1 Multi-Modal Annotations, Observational Analytics & Dedicated Classifications UI (`face_pipeline/stage1/`, `server/`, `web/`)
+
+### Subphase 18.1 — Stage 1 Model Registry, Colab Pre-Warm, Config & Observational Schemas (`registry.py`, `config.py`, `schemas.py`, `workspace.py`, `colab_worker.ipynb`)
+- [x] Register optional `stage1` models (`fairface`, `pose_landmarker`, `hand_landmarker`, `nudenet_detector`, `clothes_segmenter`) in `face_pipeline/models/registry.py` and add pre-warm keys to `notebooks/colab_worker.ipynb`
+- [x] Extend `Stage1Config` in `face_pipeline/config.py` with toggles and `scene_analysis_interval` / `demographics_interval` cadence settings
+- [x] Add `FaceDemographics`, `BodyPartAnnotation`, `ClothingAnnotation`, `AttireObservation`, `AttireSpan`, `BodyPartSummaryStat`, `ClothingSummaryStat`, `TrackObservationProfile`, `TagOccurrenceSpan`, and `ProjectObservationsReport` to `face_pipeline/storage/schemas.py` (extending `FrameDetection`, `FrameRecord`, `TrackSummary`, `ChunkCheckpoint`, and `WorkspaceManager`)
+- [x] **Unit Tests** (`tests/test_stage1_rich_annotations.py`): Backward-compatible JSONL round-trip of legacy & enriched `FrameRecord`s, `ProjectObservationsReport` schema validation, `ModelRegistry` spec integrity
+- [x] **Smoke Test**: Load legacy `FrameRecord` JSON without new keys and confirm zero validation errors
+- [x] **Integration Test**: `WorkspaceManager.save_observations_report()` / `load_observations_report()` atomic persistence round-trip
+
+### Subphase 18.2 — 106-pt Dense Landmarks & Frontality-Weighted Demographic Classifier (`detector.py`, `demographics.py`)
+- [x] Extend `InsightFaceDetector` (`face_pipeline/stage1/detector.py`) to load `landmark_2d_106` & `genderage` from `buffalo_l`, extracting `kps_106` (`106×2`) per face and numeric age/gender
+- [x] Implement `face_pipeline/stage1/demographics.py` (`FairFaceClassifier` 7-class apparent race/ethnicity + gender + 9-bucket age probabilities fused with `genderage.onnx`, plus `TrackDemographicsAggregator` frontality-weighted probability voting & checkpoint serialization)
+- [x] **Unit Tests** (`tests/test_stage1_rich_annotations.py`): `106-pt` extraction fallback & shape `(106, 2)`, `TrackDemographicsAggregator` frontality weighting (outlier profile frames do not flip frontal gender/age/race), checkpoint export/restore
+- [x] **Smoke Test**: Run `FairFaceClassifier` against a synthetic ONNX graph and verify normalized probability distributions
+- [x] **Integration Test**: Multi-frame per-track demographic convergence across simulated checkpoint resume
+
+### Subphase 18.3 — Body-Part (`hands`, `stomach`, `feet`), Apparel (`clothes`) & Observational Attire (`clothed`/`naked`) Analyzers (`body_scene_analyzer.py`)
+- [x] Implement `PoseAndHandsAnalyzer` (MediaPipe `PoseLandmarker` + `HandLandmarker` extracting `hands` + 21-pt skeleton, `stomach`, `torso`, and `feet` boxes + pose-head-to-face `Track ID` association)
+- [x] Implement `ClothesSegmenter` (`segformer_b2_clothes.onnx` 18-class human parsing → apparel boxes, scores, area ratios, and track association)
+- [x] Implement `NudeNetObservationalAnalyzer` (`nudenet_640m.onnx` YOLOv8 ONNX + NMS enriching `stomach`/`feet` covered vs. exposed tags and deriving strictly observational `clothed` / `partially_clothed` / `naked` classifications) and `BodySceneAnalyzer` keyframe stride cache
+- [x] **Unit Tests** (`tests/test_stage1_rich_annotations.py`): Pose-to-stomach/hand/foot box geometry, face-to-pose `Track ID` matching, 18-class apparel mask-to-bbox extraction, YOLOv8 NMS + `clothed`/`partially_clothed`/`naked` rule matrix, keyframe carry-forward & scene-cut reset
+- [x] **Smoke Test**: Run `BodySceneAnalyzer` across a 6-frame synthetic sequence with `scene_analysis_interval=3`
+- [x] **Integration Test**: Verify unassigned body/attire observations are preserved even on frames with zero visible faces
+
+### Subphase 18.4 — Observations Report Builder, Stage 1 Pipeline, QA Renderer & FastAPI Routes (`observations.py`, `edits.py`, `pipeline.py`, `server/routes/tracks.py`)
+- [x] Implement `face_pipeline/stage1/observations.py` (`build_observations_report_from_chunks` producing per-track dossiers, contiguous `AttireSpan`s, body exposure stats, wardrobe tables, and searchable `tag_index`)
+- [x] Update `TrackResolver` & `build_tracks_index_from_chunks` (`edits.py`) to remap `track_id` on `body_parts`, `clothes`, and `attire` across non-destructive `merge`/`split`/`reassign_range` edits
+- [x] Wire 106-pt landmarks, demographics, `BodySceneAnalyzer`, `observations.json`, and upgraded `draw_frame_annotations()` (106-pt polylines, demographic pills, body/clothes boxes, observational HUD) into `Stage1Runner` (`pipeline.py`)
+- [x] Expose `GET /api/projects/{project_id}/tracks/observations` in `server/routes/tracks.py` (rebuilding automatically on track edits/undo)
+- [x] **Unit / Smoke / Integration Tests** (`tests/test_stage1_rich_annotations.py`): `draw_frame_annotations` rendering all layers without shape/dtype mutation, `TrackResolver` merge/split propagation to `ProjectObservationsReport`, FastAPI `/tracks/observations` endpoint, and **strict verification that Stage 2 & DFL exporter ignore all observational tags**
+
+### Subphase 18.5 — Dedicated React `ClassificationsPanel` UI, Timeline Observation Lane & Live Canvas Layer Toggles (`web/src/`)
+- [x] Update `web/src/types.ts` and `web/src/api/client.ts` (`getObservations`)
+- [x] Build dedicated `web/src/components/ClassificationsPanel.tsx` (`Subject Profiles` dossier with probability bars + clickable `AttireSpan`s + Body Exposure Matrix + Wardrobe Inventory, `Live Frame Inspector`, `Tag & Attire Explorer`, and JSON export)
+- [x] Upgrade `MultiTrackTimeline.tsx` (Scene Attire Observation Lane), `VideoCanvasPlayer.tsx` (6 independent overlay layer toggles + 106-pt contour & body/clothes/HUD canvas rendering), `TrackInspectorPanel.tsx` (summary chips + jump to full classification), and `ReviewStudio.tsx`
+- [x] **Unit / Type / Build Tests**: `vitest run` (`web/src/utils/__tests__/classifications.test.ts`), `npx tsc --noEmit`, `npm run build`, full Python `pytest -v tests/` & `ruff check` (0 errors), and update `walkthrough.md`

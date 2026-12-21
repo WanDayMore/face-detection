@@ -13,7 +13,13 @@ from face_pipeline.stage1.edits import (
     build_tracks_index_from_chunks,
     load_resolved_frame_range,
 )
-from face_pipeline.storage.schemas import TrackEditFile, TrackEditOp, TracksIndex
+from face_pipeline.stage1.observations import build_observations_report_from_chunks
+from face_pipeline.storage.schemas import (
+    ProjectObservationsReport,
+    TrackEditFile,
+    TrackEditOp,
+    TracksIndex,
+)
 from server.state import AppState, get_state
 
 router = APIRouter(prefix="/api/projects/{project_id}/tracks", tags=["tracks"])
@@ -65,7 +71,33 @@ def _rebuild_resolved_index(state: AppState, project_id: str, edits: TrackEditFi
         existing_thumbnails=existing_thumbs,
     )
     state.ws.save_tracks_index(idx)
+    obs = build_observations_report_from_chunks(
+        project_id=project_id,
+        chunk_paths=chunk_paths,
+        tracks_index=idx,
+        edits=edits,
+    )
+    state.ws.save_observations_report(obs)
     return idx
+
+
+def _load_or_build_observations(state: AppState, project_id: str) -> ProjectObservationsReport | None:
+    chunk_paths = sorted(state.ws.stage1_chunks_dir(project_id).glob("chunk_*.jsonl"))
+    if not chunk_paths:
+        return None
+    edits = state.ws.load_edits(project_id)
+    idx = state.ws.load_tracks_index(project_id)
+    if idx is None:
+        idx = _rebuild_resolved_index(state, project_id, edits)
+        return state.ws.load_observations_report(project_id)
+    obs = build_observations_report_from_chunks(
+        project_id=project_id,
+        chunk_paths=chunk_paths,
+        tracks_index=idx,
+        edits=edits,
+    )
+    state.ws.save_observations_report(obs)
+    return obs
 
 
 @router.get("")
@@ -85,6 +117,20 @@ def get_tracks_index(
 
     idx = _rebuild_resolved_index(state, project_id, edits)
     return {"index": idx.model_dump(), "edits": edits.model_dump()}
+
+
+@router.get("/observations")
+def get_project_observations(
+    project_id: str,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    try:
+        state.ws.load_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Project not found: {project_id}") from exc
+
+    obs = _load_or_build_observations(state, project_id)
+    return {"observations": obs.model_dump() if obs is not None else None}
 
 
 @router.get("/frames")

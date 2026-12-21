@@ -57,7 +57,8 @@ def test_v2_model_registry_includes_landmarker_and_bisenet(tmp_path: Path):
     assert "face_landmarker" in keys
     assert "bisenet_resnet_34" in keys
     assert "lama_inpaint" in keys
-    assert len(status) == 8
+    assert {"fairface", "pose_landmarker", "hand_landmarker", "nudenet_detector", "clothes_segmenter"} <= keys
+    assert len(status) == 13
     assert "face_landmarker" in MODEL_SPECS
     assert "bisenet_resnet_34" in MODEL_SPECS
     assert "lama_inpaint" in MODEL_SPECS

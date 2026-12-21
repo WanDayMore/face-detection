@@ -35,6 +35,43 @@ class Stage1Config(BaseModel):
         description="Render burned-in annotated QA MP4 with bboxes, confidence, and labels.",
     )
     qa_video_crf: int = Field(default=21, ge=12, le=32)
+    # Phase 18: Rich Multi-Modal Annotations & Read-Only Observational Analytics
+    enable_landmarks_106: bool = Field(
+        default=True,
+        description="Extract 106-pt dense 2D facial landmarks per detected face.",
+    )
+    enable_demographics: bool = Field(
+        default=True,
+        description="Classify gender, age, and apparent race per tracked subject (read-only observation).",
+    )
+    demographics_interval: int = Field(
+        default=15,
+        ge=1,
+        description="Frames between demographic samples per track.",
+    )
+    enable_body_annotations: bool = Field(
+        default=True,
+        description="Detect hands, stomach/torso, and feet via MediaPipe Pose & Hands.",
+    )
+    enable_clothes_annotations: bool = Field(
+        default=True,
+        description="Detect clothing & wardrobe items via SegFormer-B2 Clothes ONNX.",
+    )
+    enable_attire_tags: bool = Field(
+        default=True,
+        description="Classify read-only clothed / partially_clothed / naked observational tags.",
+    )
+    scene_analysis_interval: int = Field(
+        default=3,
+        ge=1,
+        le=60,
+        description="Keyframe stride for body, clothing, and attire analysis (1 = every frame).",
+    )
+    qa_draw_landmarks_106: bool = True
+    qa_draw_demographics: bool = True
+    qa_draw_body_parts: bool = True
+    qa_draw_clothes: bool = True
+    qa_draw_attire_hud: bool = True
 
 
 class Stage2Config(BaseModel):

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import type { FrameRecord, ProjectManifest } from "../types";
+import { attireBadgeMeta, formatDemographicsBadge } from "../utils/classifications";
 import {
   computeContainedVideoRect,
   frameToTime,
@@ -22,6 +23,14 @@ import {
   trackHexColor,
 } from "../utils/overlayMath";
 import { formatDuration } from "../utils/studioState";
+
+const HAND_SKELETON_EDGES: Array<[number, number]> = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
+];
 
 export type VideoViewMode = "live_overlay" | "qa_video" | "swapped" | "side_by_side";
 
@@ -56,6 +65,10 @@ export function VideoCanvasPlayer({
   const [playbackRate, setPlaybackRate] = useState(1);
   const [showBoxes, setShowBoxes] = useState(true);
   const [showLandmarks, setShowLandmarks] = useState(true);
+  const [showDemographics, setShowDemographics] = useState(true);
+  const [showBodyParts, setShowBodyParts] = useState(true);
+  const [showClothes, setShowClothes] = useState(false);
+  const [showAttireHud, setShowAttireHud] = useState(true);
   const [showIgnored, setShowIgnored] = useState(false);
 
   const fps = project.video.fps || 30;
@@ -109,7 +122,12 @@ export function VideoCanvasPlayer({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, cw, ch);
 
-      if (viewMode !== "live_overlay" || !showBoxes) return;
+      if (
+        viewMode !== "live_overlay" ||
+        (!showBoxes && !showBodyParts && !showClothes && !showAttireHud)
+      ) {
+        return;
+      }
 
       const rec = frameCache.get(frameIdx);
       if (!rec) return;
@@ -126,42 +144,200 @@ export function VideoCanvasPlayer({
         ctx.fillText("SCENE CUT", rect.x + 22, rect.y + 27);
       }
 
-      for (const face of rec.faces) {
-        const isIgnored = ignoredTracks.has(face.track_id);
-        if (isIgnored && !showIgnored) continue;
+      // 1. Clothing / Wardrobe Boxes
+      if (showClothes && rec.clothes) {
+        for (const cl of rec.clothes) {
+          if (cl.track_id != null && ignoredTracks.has(cl.track_id) && !showIgnored) continue;
+          const cbox = projectBox(cl.bbox, videoW, videoH, rect);
+          ctx.save();
+          ctx.strokeStyle = "rgba(129, 140, 248, 0.85)";
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([4, 3]);
+          ctx.strokeRect(cbox.x, cbox.y, cbox.width, cbox.height);
+          ctx.restore();
+          ctx.font = "500 10px Inter, sans-serif";
+          ctx.fillStyle = "#c7d2fe";
+          ctx.fillText(cl.category, cbox.x + 4, Math.max(rect.y + 12, cbox.y + 12));
+        }
+      }
 
-        const color = isIgnored ? "#64748b" : trackHexColor(face.track_id);
-        const box = projectBox(face.bbox, videoW, videoH, rect);
-        const isSelected = selectedTrackId === face.track_id;
+      // 2. Body Parts (Hands + 21-pt skeleton, Stomach, Torso, Feet)
+      if (showBodyParts && rec.body_parts) {
+        for (const bp of rec.body_parts) {
+          if (bp.track_id != null && ignoredTracks.has(bp.track_id) && !showIgnored) continue;
+          const bbox = projectBox(bp.bbox, videoW, videoH, rect);
+          const isHand = bp.kind.startsWith("hand");
+          const bpColor = isHand
+            ? "#22d3ee"
+            : bp.kind === "stomach" || bp.kind === "torso"
+              ? bp.exposure === "exposed"
+                ? "#fb7185"
+                : "#fbbf24"
+              : "#4ade80";
 
-        ctx.save();
-        if (isIgnored) ctx.setLineDash([5, 4]);
-        ctx.strokeStyle = color;
-        ctx.lineWidth = isSelected ? 3 : 2;
-        ctx.strokeRect(box.x, box.y, box.width, box.height);
-        ctx.restore();
+          ctx.save();
+          ctx.strokeStyle = bpColor;
+          ctx.lineWidth = 1.4;
+          ctx.strokeRect(bbox.x, bbox.y, bbox.width, bbox.height);
+          ctx.restore();
 
-        // Label + confidence pill
-        const label = trackLabels[String(face.track_id)] ?? `Face ${face.track_id}`;
-        const caption = `${label} · ${(face.det_score * 100).toFixed(0)}%${isIgnored ? " [ignored]" : ""}`;
-        ctx.font = "600 12px Inter, sans-serif";
-        const textW = ctx.measureText(caption).width;
-        const pillH = 20;
-        const pillY = Math.max(rect.y + 2, box.y - pillH - 2);
-        ctx.fillStyle = color;
-        ctx.fillRect(box.x, pillY, textW + 12, pillH);
-        ctx.fillStyle = "#0b0f17";
-        ctx.fillText(caption, box.x + 6, pillY + 14);
+          const expSuffix = bp.exposure !== "unknown" ? ` [${bp.exposure}]` : "";
+          ctx.font = "600 10px Inter, sans-serif";
+          ctx.fillStyle = bpColor;
+          ctx.fillText(`${bp.kind}${expSuffix}`, bbox.x + 3, Math.max(rect.y + 11, bbox.y - 3));
 
-        // 5-point facial landmarks
-        if (showLandmarks) {
-          ctx.fillStyle = "#ffffff";
-          for (const kp of face.kps) {
-            const [lx, ly] = projectPoint(kp[0], kp[1], videoW, videoH, rect);
-            ctx.beginPath();
-            ctx.arc(lx, ly, 2.3, 0, Math.PI * 2);
-            ctx.fill();
+          if (bp.keypoints && bp.keypoints.length === 21) {
+            const pts21 = bp.keypoints.map(([kx, ky]) =>
+              projectPoint(kx, ky, videoW, videoH, rect),
+            );
+            ctx.strokeStyle = bpColor;
+            ctx.lineWidth = 1.1;
+            for (const [e0, e1] of HAND_SKELETON_EDGES) {
+              ctx.beginPath();
+              ctx.moveTo(pts21[e0][0], pts21[e0][1]);
+              ctx.lineTo(pts21[e1][0], pts21[e1][1]);
+              ctx.stroke();
+            }
+            ctx.fillStyle = "#ffffff";
+            for (const [px, py] of pts21) {
+              ctx.beginPath();
+              ctx.arc(px, py, 1.8, 0, Math.PI * 2);
+              ctx.fill();
+            }
           }
+        }
+      }
+
+      // 3. Faces + 106-pt Dense Contours + Demographic Subtitle Pills
+      if (showBoxes) {
+        for (const face of rec.faces) {
+          const isIgnored = ignoredTracks.has(face.track_id);
+          if (isIgnored && !showIgnored) continue;
+
+          const color = isIgnored ? "#64748b" : trackHexColor(face.track_id);
+          const box = projectBox(face.bbox, videoW, videoH, rect);
+          const isSelected = selectedTrackId === face.track_id;
+
+          ctx.save();
+          if (isIgnored) ctx.setLineDash([5, 4]);
+          ctx.strokeStyle = color;
+          ctx.lineWidth = isSelected ? 3 : 2;
+          ctx.strokeRect(box.x, box.y, box.width, box.height);
+          ctx.restore();
+
+          // Label + confidence pill
+          const label = trackLabels[String(face.track_id)] ?? `Face ${face.track_id}`;
+          const caption = `${label} · ${(face.det_score * 100).toFixed(0)}%${isIgnored ? " [ignored]" : ""}`;
+          ctx.font = "600 12px Inter, sans-serif";
+          const textW = ctx.measureText(caption).width;
+          const pillH = 20;
+          const pillY = Math.max(rect.y + 2, box.y - pillH - 2);
+          ctx.fillStyle = color;
+          ctx.fillRect(box.x, pillY, textW + 12, pillH);
+          ctx.fillStyle = "#0b0f17";
+          ctx.fillText(caption, box.x + 6, pillY + 14);
+
+          // Demographic subtitle pill
+          if (showDemographics && face.demographics) {
+            const demoTxt = formatDemographicsBadge(face.demographics);
+            if (demoTxt) {
+              ctx.font = "500 10px Inter, sans-serif";
+              const dW = ctx.measureText(demoTxt).width;
+              const dY = Math.min(rect.y + rect.height - 18, box.y + box.height + 3);
+              ctx.fillStyle = "rgba(11, 15, 23, 0.85)";
+              ctx.fillRect(box.x, dY, dW + 10, 16);
+              ctx.strokeStyle = color;
+              ctx.lineWidth = 1;
+              ctx.strokeRect(box.x, dY, dW + 10, 16);
+              ctx.fillStyle = "#e2e8f0";
+              ctx.fillText(demoTxt, box.x + 5, dY + 11.5);
+            }
+          }
+
+          // 106-point dense facial contours (fallback to 5-point landmarks)
+          if (showLandmarks) {
+            if (face.kps_106 && face.kps_106.length === 106) {
+              const pts106 = face.kps_106.map(([kx, ky]) =>
+                projectPoint(kx, ky, videoW, videoH, rect),
+              );
+              ctx.save();
+              ctx.strokeStyle = color;
+              ctx.lineWidth = 1.15;
+              ctx.beginPath();
+              for (let idx = 0; idx <= 32; idx++) {
+                const [px, py] = pts106[idx];
+                if (idx === 0) ctx.moveTo(px, py);
+                else ctx.lineTo(px, py);
+              }
+              ctx.stroke();
+              ctx.restore();
+
+              for (let idx = 0; idx < pts106.length; idx++) {
+                const [px, py] = pts106[idx];
+                ctx.fillStyle = idx <= 32 ? color : "rgba(255, 248, 220, 0.92)";
+                ctx.beginPath();
+                ctx.arc(px, py, 1.45, 0, Math.PI * 2);
+                ctx.fill();
+              }
+            } else {
+              ctx.fillStyle = "#ffffff";
+              for (const kp of face.kps) {
+                const [lx, ly] = projectPoint(kp[0], kp[1], videoW, videoH, rect);
+                ctx.beginPath();
+                ctx.arc(lx, ly, 2.3, 0, Math.PI * 2);
+                ctx.fill();
+              }
+            }
+          }
+        }
+      }
+
+      // 4. Read-Only Observational HUD Banner (Top-Right)
+      if (
+        showAttireHud &&
+        ((rec.attire && rec.attire.length > 0) ||
+          (rec.clothes && rec.clothes.length > 0) ||
+          (rec.body_parts && rec.body_parts.length > 0))
+      ) {
+        const attStates = Array.from(
+          new Set(
+            (rec.attire ?? [])
+              .filter((a) => a.state !== "unknown")
+              .map((a) => attireBadgeMeta(a.state).label),
+          ),
+        );
+        const clothCats = Array.from(new Set((rec.clothes ?? []).map((c) => c.category))).slice(
+          0,
+          4,
+        );
+        const bodyGroups = Array.from(
+          new Set(
+            (rec.body_parts ?? []).map((b) =>
+              b.kind.startsWith("hand")
+                ? "hands"
+                : b.kind.startsWith("foot")
+                  ? "feet"
+                  : b.kind,
+            ),
+          ),
+        );
+        const hudParts: string[] = [];
+        if (attStates.length > 0) hudParts.push(`Attire: ${attStates.join(", ")}`);
+        if (clothCats.length > 0) hudParts.push(`Clothes: ${clothCats.join(", ")}`);
+        if (bodyGroups.length > 0) hudParts.push(`Body: ${bodyGroups.join(", ")}`);
+        if (hudParts.length > 0) {
+          const hudText = hudParts.join("  |  ");
+          ctx.font = "600 11px Inter, sans-serif";
+          const hW = ctx.measureText(hudText).width;
+          const hx = Math.max(rect.x + 8, rect.x + rect.width - hW - 22);
+          const hy = rect.y + 10;
+          ctx.fillStyle = "rgba(11, 15, 23, 0.82)";
+          ctx.fillRect(hx, hy, hW + 14, 22);
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(hx, hy, hW + 14, 22);
+          ctx.fillStyle = "#e0f2fe";
+          ctx.fillText(hudText, hx + 7, hy + 14.5);
         }
       }
     },
@@ -171,7 +347,11 @@ export function VideoCanvasPlayer({
       project.video.height,
       project.video.width,
       selectedTrackId,
+      showAttireHud,
+      showBodyParts,
       showBoxes,
+      showClothes,
+      showDemographics,
       showIgnored,
       showLandmarks,
       trackLabels,
@@ -322,34 +502,38 @@ export function VideoCanvasPlayer({
         </div>
 
         {viewMode === "live_overlay" && (
-          <div className="flex items-center gap-2 text-[11px]">
-            <button
-              type="button"
-              onClick={() => setShowBoxes((v) => !v)}
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded border ${
-                showBoxes
-                  ? "bg-sky-500/15 border-sky-500/40 text-sky-300"
-                  : "bg-studio-bg border-studio-border text-slate-400"
-              }`}
-            >
-              {showBoxes ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
-              Boxes
-            </button>
-            <label className="inline-flex items-center gap-1 text-slate-300 select-none">
-              <input
-                type="checkbox"
-                checked={showLandmarks}
-                onChange={(e) => setShowLandmarks(e.target.checked)}
-              />
-              5-pt Landmarks
-            </label>
-            <label className="inline-flex items-center gap-1 text-slate-300 select-none">
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            {(
+              [
+                [showBoxes, setShowBoxes, "Faces"],
+                [showLandmarks, setShowLandmarks, "106-pt Mesh"],
+                [showDemographics, setShowDemographics, "Demographics"],
+                [showBodyParts, setShowBodyParts, "Body Parts"],
+                [showClothes, setShowClothes, "Clothes"],
+                [showAttireHud, setShowAttireHud, "Attire HUD"],
+              ] as const
+            ).map(([active, setter, label]) => (
+              <button
+                key={label}
+                type="button"
+                onClick={() => setter((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border transition ${
+                  active
+                    ? "bg-sky-500/15 border-sky-500/40 text-sky-300"
+                    : "bg-studio-bg border-studio-border text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {active ? <Eye className="w-2.5 h-2.5" /> : <EyeOff className="w-2.5 h-2.5" />}
+                {label}
+              </button>
+            ))}
+            <label className="inline-flex items-center gap-1 text-slate-400 select-none ml-1">
               <input
                 type="checkbox"
                 checked={showIgnored}
                 onChange={(e) => setShowIgnored(e.target.checked)}
               />
-              Show Ignored
+              Ignored
             </label>
           </div>
         )}

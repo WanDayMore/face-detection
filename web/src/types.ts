@@ -39,6 +39,18 @@ export interface Stage1Config {
   chunk_frames: number;
   render_annotated_qa: boolean;
   qa_video_crf: number;
+  enable_landmarks_106?: boolean;
+  enable_demographics?: boolean;
+  demographics_interval?: number;
+  enable_body_annotations?: boolean;
+  enable_clothes_annotations?: boolean;
+  enable_attire_tags?: boolean;
+  scene_analysis_interval?: number;
+  qa_draw_landmarks_106?: boolean;
+  qa_draw_demographics?: boolean;
+  qa_draw_body_parts?: boolean;
+  qa_draw_clothes?: boolean;
+  qa_draw_attire_hud?: boolean;
 }
 
 export interface Stage2Config {
@@ -89,11 +101,64 @@ export interface ProjectManifest {
   notes: string;
 }
 
+export type AttireState = "clothed" | "partially_clothed" | "naked" | "unknown";
+
+export interface FaceDemographics {
+  gender: "female" | "male" | "unknown";
+  gender_score: number;
+  gender_probs?: Record<string, number>;
+  age: number | null;
+  age_bracket: string | null;
+  age_bracket_probs?: Record<string, number>;
+  apparent_race: string | null;
+  race_score: number | null;
+  race_probs?: Record<string, number>;
+  sample_count: number;
+}
+
+export interface BodyPartAnnotation {
+  kind:
+    | "hand_left"
+    | "hand_right"
+    | "hand"
+    | "stomach"
+    | "torso"
+    | "foot_left"
+    | "foot_right"
+    | "feet"
+    | "arm"
+    | "leg";
+  bbox: [number, number, number, number];
+  score: number;
+  track_id: number | null;
+  exposure: "covered" | "exposed" | "unknown";
+  keypoints: [number, number][];
+}
+
+export interface ClothingAnnotation {
+  category: string;
+  bbox: [number, number, number, number];
+  score: number;
+  area_ratio: number;
+  track_id: number | null;
+}
+
+export interface AttireObservation {
+  state: AttireState;
+  score: number;
+  track_id: number | null;
+  tags: string[];
+  exposed_regions: string[];
+  covered_regions: string[];
+}
+
 export interface FrameDetection {
   track_id: number;
   bbox: [number, number, number, number];
   det_score: number;
   kps: [number, number][];
+  kps_106?: [number, number][] | null;
+  demographics?: FaceDemographics | null;
   reid_sim: number | null;
   has_embedding: boolean;
 }
@@ -103,6 +168,10 @@ export interface FrameRecord {
   pts_sec: number;
   is_scene_cut: boolean;
   faces: FrameDetection[];
+  body_parts?: BodyPartAnnotation[];
+  clothes?: ClothingAnnotation[];
+  attire?: AttireObservation[];
+  scene_tags?: string[];
 }
 
 export interface TrackSpan {
@@ -111,6 +180,73 @@ export interface TrackSpan {
   start_sec: number;
   end_sec: number;
   frame_count: number;
+}
+
+export interface AttireSpan {
+  state: AttireState;
+  start_frame: number;
+  end_frame: number;
+  start_sec: number;
+  end_sec: number;
+  frame_count: number;
+  tags: string[];
+}
+
+export interface BodyPartSummaryStat {
+  kind: string;
+  frame_count: number;
+  presence_ratio: number;
+  covered_frames: number;
+  exposed_frames: number;
+  best_frame: number;
+  best_score: number;
+}
+
+export interface ClothingSummaryStat {
+  category: string;
+  frame_count: number;
+  presence_ratio: number;
+  mean_area_ratio: number;
+  first_frame: number;
+  best_frame: number;
+}
+
+export interface TrackObservationProfile {
+  track_id: number;
+  label: string;
+  role: "primary" | "minor";
+  ignored: boolean;
+  frame_count: number;
+  thumbnail_rel_path: string | null;
+  demographics: FaceDemographics | null;
+  dominant_attire: AttireState;
+  attire_frame_counts: Record<string, number>;
+  attire_ratios: Record<string, number>;
+  attire_spans: AttireSpan[];
+  body_parts: BodyPartSummaryStat[];
+  wardrobe: ClothingSummaryStat[];
+  observed_tags: string[];
+}
+
+export interface TagOccurrenceSpan {
+  tag: string;
+  total_frames: number;
+  spans: TrackSpan[];
+}
+
+export interface ProjectObservationsReport {
+  version: number;
+  project_id: string;
+  total_frames: number;
+  fps: number;
+  dominant_scene_attire: AttireState;
+  scene_attire_ratios: Record<string, number>;
+  scene_attire_spans: AttireSpan[];
+  tracks: TrackObservationProfile[];
+  scene_wardrobe: ClothingSummaryStat[];
+  scene_body_parts: BodyPartSummaryStat[];
+  tag_index: TagOccurrenceSpan[];
+  updated_at: string;
 }
 
 export interface TrackSummary {
@@ -129,6 +265,10 @@ export interface TrackSummary {
   best_frame: number;
   thumbnail_rel_path: string | null;
   spans: TrackSpan[];
+  demographics?: FaceDemographics | null;
+  dominant_attire?: AttireState | null;
+  attire_tags?: string[];
+  clothing_tags?: string[];
 }
 
 export interface WarningMarker {

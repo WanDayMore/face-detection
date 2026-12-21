@@ -1,4 +1,4 @@
-"""Stage 1 chunked, resumable detection + Re-ID tracking pipeline and annotated QA video renderer."""
+"""Stage 1 chunked, resumable detection + Re-ID tracking, multi-modal observations, and QA video renderer."""
 
 from __future__ import annotations
 
@@ -12,11 +12,14 @@ from typing import Literal
 import cv2
 import numpy as np
 
-logger = logging.getLogger(__name__)
-
 from face_pipeline.config import Stage1Config
 from face_pipeline.models.registry import ModelRegistry
-from face_pipeline.storage.schemas import ChunkCheckpoint, FrameRecord, TracksIndex
+from face_pipeline.storage.schemas import (
+    ChunkCheckpoint,
+    FaceDemographics,
+    FrameRecord,
+    TracksIndex,
+)
 from face_pipeline.storage.scratch import (
     AsyncDriveSyncer,
     copy_file_atomic,
@@ -30,10 +33,15 @@ from face_pipeline.video.writer import (
     concat_video_chunks_with_audio,
 )
 
+from .body_scene_analyzer import BodySceneAnalyzer
+from .demographics import FairFaceClassifier, TrackDemographicsAggregator
 from .detector import InsightFaceDetector
 from .edits import TrackResolver, build_tracks_index_from_chunks, iter_chunk_records
+from .observations import build_observations_report_from_chunks
 from .scene_cut import SceneCutDetector
 from .tracker import ReIDFaceTracker
+
+logger = logging.getLogger(__name__)
 
 # Distinct high-contrast BGR palette for tracked faces
 TRACK_COLORS_BGR: list[tuple[int, int, int]] = [
@@ -45,9 +53,31 @@ TRACK_COLORS_BGR: list[tuple[int, int, int]] = [
     (200, 220, 80),   # Teal
 ]
 
+# MediaPipe 21-point hand finger skeleton edges
+HAND_SKELETON_EDGES: tuple[tuple[int, int], ...] = (
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20), (0, 17),
+)
+
 
 def color_for_track(track_id: int) -> tuple[int, int, int]:
     return TRACK_COLORS_BGR[(track_id - 1) % len(TRACK_COLORS_BGR)]
+
+
+def _format_demo_badge(demo: FaceDemographics) -> str:
+    parts: list[str] = []
+    if demo.gender != "unknown":
+        parts.append("Female" if demo.gender == "female" else "Male")
+    if demo.age is not None:
+        parts.append(f"~{demo.age}y")
+    elif demo.age_bracket:
+        parts.append(f"{demo.age_bracket}y")
+    if demo.apparent_race:
+        parts.append(demo.apparent_race.replace("_", "/"))
+    return " · ".join(parts)
 
 
 def draw_frame_annotations(
@@ -55,9 +85,72 @@ def draw_frame_annotations(
     record: FrameRecord,
     resolver: TrackResolver | None = None,
     draw_landmarks: bool = True,
+    config: Stage1Config | None = None,
 ) -> np.ndarray:
-    """Draw bounding boxes, confidence scores, Track ID labels, and optional 5-pt landmarks."""
+    """Draw face boxes, 106-pt contours, demographic pills, body/clothes boxes, and observational HUD."""
     out = frame_bgr.copy()
+    fh, fw = out.shape[:2]
+    draw_106 = config.qa_draw_landmarks_106 if config is not None else True
+    draw_demo = config.qa_draw_demographics if config is not None else True
+    draw_body = config.qa_draw_body_parts if config is not None else True
+    draw_clothes = config.qa_draw_clothes if config is not None else True
+    draw_hud = config.qa_draw_attire_hud if config is not None else True
+
+    # 1. Clothing / Wardrobe Boxes (soft indigo)
+    if draw_clothes and record.clothes:
+        for cl in record.clothes:
+            if cl.track_id is not None and resolver and resolver.is_ignored(cl.track_id):
+                continue
+            cx1, cy1, cx2, cy2 = [round(v) for v in cl.bbox]
+            cloth_color = (235, 145, 115)
+            cv2.rectangle(out, (cx1, cy1), (cx2, cy2), cloth_color, 1, lineType=cv2.LINE_AA)
+            c_txt = f"{cl.category}"
+            cv2.putText(
+                out,
+                c_txt,
+                (cx1 + 3, max(12, cy1 + 13)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                cloth_color,
+                1,
+                cv2.LINE_AA,
+            )
+
+    # 2. Body Parts (`hands`, `stomach`, `torso`, `feet`) + 21-pt Hand Skeleton
+    if draw_body and record.body_parts:
+        for bp in record.body_parts:
+            if bp.track_id is not None and resolver and resolver.is_ignored(bp.track_id):
+                continue
+            bx1, by1, bx2, by2 = [round(v) for v in bp.bbox]
+            if bp.kind in ("hand_left", "hand_right", "hand"):
+                bp_color = (240, 225, 75)  # Cyan
+            elif bp.kind in ("stomach", "torso"):
+                bp_color = (70, 195, 255) if bp.exposure != "exposed" else (110, 130, 255)
+            else:
+                bp_color = (165, 230, 120)
+
+            cv2.rectangle(out, (bx1, by1), (bx2, by2), bp_color, 1, lineType=cv2.LINE_AA)
+            exp_suffix = f" [{bp.exposure}]" if bp.exposure != "unknown" else ""
+            b_label = f"{bp.kind}{exp_suffix}"
+            cv2.putText(
+                out,
+                b_label,
+                (bx1 + 3, max(12, by1 - 4)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                bp_color,
+                1,
+                cv2.LINE_AA,
+            )
+
+            if len(bp.keypoints) == 21:
+                pts_i = [(round(p[0]), round(p[1])) for p in bp.keypoints]
+                for e0, e1 in HAND_SKELETON_EDGES:
+                    cv2.line(out, pts_i[e0], pts_i[e1], bp_color, 1, lineType=cv2.LINE_AA)
+                for px, py in pts_i:
+                    cv2.circle(out, (px, py), 2, (255, 255, 255), -1)
+
+    # 3. Tracked Faces + 106-pt Dense Contours + Demographic Subtitle Badges
     for face in record.faces:
         tid = face.track_id
         if resolver and resolver.is_ignored(tid):
@@ -68,7 +161,7 @@ def draw_frame_annotations(
 
         label_text = resolver.label_for(tid) if resolver else f"Face {tid}"
         caption = f"{label_text} ({face.det_score:.2f})"
-        (tw, th), baseline = cv2.getTextSize(caption, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 2)
+        (tw, th), baseline = cv2.getTextSize(caption, cv2.FONT_HERSHEY_SIMPLEX, 0.56, 2)
         ty = max(th + 8, y1 - 6)
         cv2.rectangle(out, (x1, ty - th - 6), (x1 + tw + 10, ty + baseline), color, -1)
         cv2.putText(
@@ -76,15 +169,87 @@ def draw_frame_annotations(
             caption,
             (x1 + 5, ty - 2),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.58,
+            0.56,
             (15, 15, 15),
             2,
             cv2.LINE_AA,
         )
 
+        if draw_demo and face.demographics is not None:
+            demo_txt = _format_demo_badge(face.demographics)
+            if demo_txt:
+                (dtw, dth), dbase = cv2.getTextSize(demo_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
+                by = min(fh - 6, y2 + dth + 8)
+                cv2.rectangle(out, (x1, by - dth - 4), (x1 + dtw + 10, by + dbase), (20, 24, 34), -1)
+                cv2.rectangle(out, (x1, by - dth - 4), (x1 + dtw + 10, by + dbase), color, 1)
+                cv2.putText(
+                    out,
+                    demo_txt,
+                    (x1 + 5, by - 1),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.44,
+                    (235, 242, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+
         if draw_landmarks:
-            for pt in face.kps:
-                cv2.circle(out, (round(pt[0]), round(pt[1])), 2, (255, 255, 255), -1)
+            if draw_106 and face.kps_106 and len(face.kps_106) == 106:
+                pts106 = np.round(np.asarray(face.kps_106, dtype=np.float32)).astype(np.int32)
+                # Jawline polyline (0..32 in standard InsightFace 2d106 layout)
+                cv2.polylines(
+                    out,
+                    [pts106[:33].reshape(-1, 1, 2)],
+                    isClosed=False,
+                    color=color,
+                    thickness=1,
+                    lineType=cv2.LINE_AA,
+                )
+                for idx_pt, (px, py) in enumerate(pts106.tolist()):
+                    pt_color = color if idx_pt < 33 else (255, 245, 210)
+                    cv2.circle(out, (int(px), int(py)), 1, pt_color, -1, lineType=cv2.LINE_AA)
+            else:
+                for pt in face.kps:
+                    cv2.circle(out, (round(pt[0]), round(pt[1])), 2, (255, 255, 255), -1)
+
+    # 4. Read-Only Observational HUD Banner (Top-Right)
+    if draw_hud and (record.attire or record.clothes or record.body_parts):
+        att_states = sorted({a.state for a in record.attire if a.state != "unknown"})
+        cloth_names = sorted({c.category for c in record.clothes})[:4]
+        body_names = sorted(
+            {
+                ("hands" if b.kind.startswith("hand") else ("feet" if b.kind.startswith("foot") else b.kind))
+                for b in record.body_parts
+            }
+        )
+        hud_segments: list[str] = []
+        if att_states:
+            hud_segments.append(f"Attire: {', '.join(att_states)}")
+        if cloth_names:
+            hud_segments.append(f"Clothes: {', '.join(cloth_names)}")
+        if body_names:
+            hud_segments.append(f"Body: {', '.join(body_names)}")
+        if hud_segments:
+            hud_txt = " | ".join(hud_segments)
+            (htw, hth), _ = cv2.getTextSize(hud_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
+            hx1 = max(8, fw - htw - 22)
+            hy1 = 10
+            hx2 = min(fw - 8, hx1 + htw + 14)
+            hy2 = hy1 + hth + 12
+            overlay = out.copy()
+            cv2.rectangle(overlay, (hx1, hy1), (hx2, hy2), (15, 20, 30), -1)
+            cv2.addWeighted(overlay, 0.78, out, 0.22, 0, out)
+            cv2.rectangle(out, (hx1, hy1), (hx2, hy2), (90, 175, 250), 1)
+            cv2.putText(
+                out,
+                hud_txt,
+                (hx1 + 7, hy2 - 6),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.44,
+                (230, 240, 255),
+                1,
+                cv2.LINE_AA,
+            )
 
     if record.is_scene_cut:
         cv2.putText(
@@ -122,18 +287,24 @@ ProgressCallback = Callable[[float, int, int, int, int, float, str], None]
 
 
 class Stage1Runner:
-    """Executes resumable chunked Stage 1 detection, Re-ID tracking, thumbnails, and optional QA MP4."""
+    """Executes resumable chunked Stage 1 detection, Re-ID tracking, multi-modal observations, and QA MP4."""
 
     def __init__(
         self,
         workspace: WorkspaceManager,
         device: Literal["auto", "cpu", "cuda"] = "auto",
         detector: InsightFaceDetector | None = None,
+        fairface_classifier: FairFaceClassifier | None = None,
+        body_scene_analyzer: BodySceneAnalyzer | None = None,
+        auto_download_optional_models: bool = True,
     ) -> None:
         self.ws = workspace
         self.device = device
         self.registry = ModelRegistry(workspace.models_dir)
         self._custom_detector = detector
+        self._custom_fairface = fairface_classifier
+        self._custom_body_analyzer = body_scene_analyzer
+        self._auto_download_optional = auto_download_optional_models
 
     def run(
         self,
@@ -148,6 +319,9 @@ class Stage1Runner:
         if not video_path.is_file():
             raise FileNotFoundError(f"Source video missing: {video_path}")
 
+        using_custom_stub = self._custom_detector is not None
+        auto_dl = self._auto_download_optional and not using_custom_stub
+
         detector = self._custom_detector or InsightFaceDetector(
             model_registry=self.registry,
             pack_name=cfg.det_model_pack,
@@ -155,8 +329,32 @@ class Stage1Runner:
             det_thresh=cfg.det_thresh,
             min_face_size=cfg.min_face_size,
             device=self.device,
+            enable_landmarks_106=cfg.enable_landmarks_106,
+            enable_genderage=cfg.enable_demographics,
         )
         detector.load()
+
+        fairface = self._custom_fairface
+        if fairface is None and cfg.enable_demographics:
+            fairface = FairFaceClassifier(
+                model_registry=self.registry,
+                device=self.device,
+                auto_download=auto_dl,
+            )
+
+        body_analyzer = self._custom_body_analyzer
+        if body_analyzer is None and (
+            cfg.enable_body_annotations or cfg.enable_clothes_annotations or cfg.enable_attire_tags
+        ):
+            body_analyzer = BodySceneAnalyzer(
+                model_registry=self.registry,
+                device=self.device,
+                enable_body=cfg.enable_body_annotations,
+                enable_clothes=cfg.enable_clothes_annotations,
+                enable_attire=cfg.enable_attire_tags,
+                interval=cfg.scene_analysis_interval,
+                auto_download=auto_dl,
+            )
 
         total_frames = max(1, manifest.video.frame_count)
         chunk_frames = cfg.chunk_frames
@@ -165,12 +363,14 @@ class Stage1Runner:
         ckpt_path = self.ws.stage1_checkpoint_path(project_id)
         ckpt = self.ws.load_checkpoint(ckpt_path)
         tracker = ReIDFaceTracker(cfg)
+        demo_agg = TrackDemographicsAggregator(interval=cfg.demographics_interval)
         completed_chunks: set[int] = set()
         start_frame = 0
 
         if ckpt and ckpt.chunk_frames == chunk_frames and ckpt.completed_chunks:
             completed_chunks = set(ckpt.completed_chunks)
             tracker.load_state(ckpt.tracker_state)
+            demo_agg.load_state(ckpt.demographics_state)
             start_frame = ckpt.last_frame_idx + 1
         else:
             ckpt = ChunkCheckpoint(
@@ -191,7 +391,6 @@ class Stage1Runner:
 
         best_thumb_quality: dict[int, float] = {}
         thumb_rel_map: dict[int, str] = {}
-        # Preserve any already saved thumbnails on resume
         for tf in thumbs_dir.glob("track_*_best.jpg"):
             try:
                 tid = int(tf.stem.split("_")[1])
@@ -254,7 +453,10 @@ class Stage1Runner:
             ckpt.completed_chunks = sorted(completed_chunks)
             ckpt.last_frame_idx = last_fidx
             ckpt.tracker_state = tracker.export_state()
+            ckpt.demographics_state = demo_agg.export_state()
             self.ws.save_checkpoint(ckpt_path, ckpt)
+
+        has_genderage_fn = hasattr(detector, "extract_genderage")
 
         try:
             qa_writer = open_qa_writer(cur_chunk_idx) if start_frame < total_frames else None
@@ -276,11 +478,59 @@ class Stage1Runner:
                     is_scene_cut=is_cut,
                     embed_fn=lambda d, bgr=df.bgr: detector.extract_embedding(bgr, d.kps),
                 )
+
+                # Periodic frontality-weighted demographic observation per tracked subject
+                if cfg.enable_demographics and frame_faces:
+                    for face in frame_faces:
+                        if demo_agg.should_sample(face.track_id, fidx):
+                            ff_pred = (
+                                fairface.predict(df.bgr, face.bbox, np.asarray(face.kps, dtype=np.float32))
+                                if fairface is not None
+                                else None
+                            )
+                            ga_pred = (
+                                detector.extract_genderage(df.bgr, np.asarray(face.bbox, dtype=np.float32))
+                                if has_genderage_fn
+                                else None
+                            )
+                            face.demographics = demo_agg.update(
+                                track_id=face.track_id,
+                                frame_idx=fidx,
+                                det_score=face.det_score,
+                                kps=face.kps,
+                                fairface_pred=ff_pred,
+                                genderage_pred=ga_pred,
+                            )
+                        else:
+                            face.demographics = demo_agg.get(face.track_id)
+
+                # Keyframe-strided body, clothes, and read-only attire observations
+                if body_analyzer is not None:
+                    scene_obs = body_analyzer.analyze_frame(
+                        frame_idx=fidx,
+                        frame_bgr=df.bgr,
+                        faces=frame_faces,
+                        is_scene_cut=is_cut,
+                    )
+                    body_parts = scene_obs.body_parts
+                    clothes = scene_obs.clothes
+                    attire = scene_obs.attire
+                    scene_tags = scene_obs.scene_tags
+                else:
+                    body_parts = []
+                    clothes = []
+                    attire = []
+                    scene_tags = []
+
                 rec = FrameRecord(
                     frame_idx=fidx,
                     pts_sec=round(df.pts_sec, 4),
                     is_scene_cut=is_cut,
                     faces=frame_faces,
+                    body_parts=body_parts,
+                    clothes=clothes,
+                    attire=attire,
+                    scene_tags=scene_tags,
                 )
                 chunk_lines.append(rec.model_dump_json())
 
@@ -295,7 +545,9 @@ class Stage1Runner:
                         thumb_rel_map[face.track_id] = f"stage1/thumbnails/{tname}"
 
                 if qa_writer is not None:
-                    annotated = draw_frame_annotations(df.bgr, rec, resolver=None, draw_landmarks=True)
+                    annotated = draw_frame_annotations(
+                        df.bgr, rec, resolver=None, draw_landmarks=True, config=cfg
+                    )
                     qa_writer.write_frame(annotated)
 
                 last_seen_frame = fidx
@@ -312,14 +564,14 @@ class Stage1Runner:
                         processed_count,
                         total_frames,
                         fps_now,
-                        f"Tracking chunk {cur_chunk_idx + 1}/{total_chunks} ({processed_count}/{total_frames} frames)",
+                        f"Tracking & observing chunk {cur_chunk_idx + 1}/{total_chunks} ({processed_count}/{total_frames} frames)",
                     )
                     last_report_t = now
 
             if chunk_lines or qa_writer is not None:
                 flush_chunk(cur_chunk_idx, last_seen_frame)
 
-            # Build final TracksIndex
+            # Build final TracksIndex & structured ProjectObservationsReport
             chunk_paths = sorted(chunks_dir.glob("chunk_*.jsonl"))
             actual_total = max(processed_count, total_frames)
             edits = self.ws.load_edits(project_id)
@@ -336,12 +588,28 @@ class Stage1Runner:
             )
             self.ws.save_tracks_index(index)
 
+            obs_report = build_observations_report_from_chunks(
+                project_id=project_id,
+                chunk_paths=chunk_paths,
+                tracks_index=index,
+                edits=edits,
+            )
+            self.ws.save_observations_report(obs_report)
+
             # Concatenate annotated QA video chunks + mux original audio
             if cfg.render_annotated_qa:
                 qa_files = sorted(qa_chunks_dir.glob("qa_*.mp4"))
                 if qa_files:
                     if progress_cb:
-                        progress_cb(0.97, total_chunks, total_chunks, actual_total, actual_total, 0.0, "Muxing annotated QA MP4 with original audio")
+                        progress_cb(
+                            0.97,
+                            total_chunks,
+                            total_chunks,
+                            actual_total,
+                            actual_total,
+                            0.0,
+                            "Muxing annotated QA MP4 with original audio",
+                        )
                     out_qa = self.ws.stage1_dir(project_id) / "annotated_qa.mp4"
                     if local_qa_dir is not None:
                         local_out_qa = local_qa_dir / "annotated_qa.mp4"
@@ -406,7 +674,13 @@ def render_annotated_qa_video(
         for df in iter_video_frames_prefetched(video_path, fps_hint=manifest.video.fps, prefetch_size=16):
             rec = records_by_frame.get(df.frame_idx)
             if rec is not None:
-                frame_out = draw_frame_annotations(df.bgr, rec, resolver=resolver, draw_landmarks=True)
+                frame_out = draw_frame_annotations(
+                    df.bgr,
+                    rec,
+                    resolver=resolver,
+                    draw_landmarks=True,
+                    config=manifest.stage1_config,
+                )
             else:
                 frame_out = df.bgr
             writer.write_frame(frame_out)

@@ -7,12 +7,14 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import type { TracksIndex, WarningMarker } from "../types";
+import type { AttireSpan, TracksIndex, WarningMarker } from "../types";
+import { attireBadgeMeta } from "../utils/classifications";
 import { trackHexColor } from "../utils/overlayMath";
 import { formatDuration } from "../utils/studioState";
 
 interface MultiTrackTimelineProps {
   index: TracksIndex | null;
+  attireSpans?: AttireSpan[];
   totalFrames: number;
   fps: number;
   currentFrame: number;
@@ -30,6 +32,7 @@ const WARNING_COLORS: Record<WarningMarker["kind"], string> = {
 
 export function MultiTrackTimeline({
   index,
+  attireSpans = [],
   totalFrames,
   fps,
   currentFrame,
@@ -255,6 +258,46 @@ export function MultiTrackTimeline({
                 </div>
               );
             })
+          )}
+
+          {/* Scene Attire / Exposure Observation Lane (Read-Only Telemetry) */}
+          {attireSpans.length > 0 && (
+            <div className="flex items-center gap-2 rounded-lg p-1 border bg-studio-bg/50 border-studio-border/60">
+              <div className="w-32 shrink-0 px-1.5 flex items-center justify-between gap-1 text-[10px] text-slate-300">
+                <span className="truncate font-medium">Attire Observe</span>
+                <span className="font-mono text-slate-500">{attireSpans.length}s</span>
+              </div>
+              <div
+                onClick={handleTrackBarClick}
+                className="relative flex-1 h-4 rounded bg-slate-900/90 overflow-hidden cursor-pointer"
+              >
+                {attireSpans.map((sp, sIdx) => {
+                  const meta = attireBadgeMeta(sp.state);
+                  const left = (sp.start_frame / Math.max(1, safeTotal - 1)) * 100;
+                  const width = Math.max(
+                    0.4,
+                    ((sp.end_frame - sp.start_frame + 1) / safeTotal) * 100,
+                  );
+                  return (
+                    <div
+                      key={`${sp.start_frame}-${sp.state}-${sIdx}`}
+                      title={`Observed Attire: ${meta.label} (frames ${sp.start_frame}–${sp.end_frame})`}
+                      style={{
+                        left: `${left}%`,
+                        width: `${width}%`,
+                        backgroundColor: meta.colorHex,
+                        opacity: 0.78,
+                      }}
+                      className="absolute inset-y-0.5 rounded-sm"
+                    />
+                  );
+                })}
+                <div
+                  style={{ left: `${playheadPct}%` }}
+                  className="absolute inset-y-0 w-0.5 bg-white/90 pointer-events-none"
+                />
+              </div>
+            </div>
           )}
         </div>
       </div>

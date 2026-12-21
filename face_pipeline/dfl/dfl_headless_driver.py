@@ -117,6 +117,9 @@ def _patch_saehd_options_dat(model_dir: Path, stage_options: dict[str, Any]) -> 
                         if k in _STRUCTURAL_SAEHD_KEYS and k in opts and opts[k] is not None:
                             continue
                         opts[k] = v
+                    # DeepFaceLab only initializes `D_train` (true_face_power) for `df*` architectures, never `liae*`
+                    if "liae" in str(opts.get("archi", "")).lower():
+                        opts["true_face_power"] = 0.0
                     opts["pretrain"] = False
                     data["options"] = opts
                     if int(data.get("iter", 0) or 0) <= 0 and any(model_dir.glob("*.npy")):
@@ -458,18 +461,13 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
             saved_models_path=model_dir,
             training_data_src_path=src_aligned,
             training_data_dst_path=dst_aligned,
-            no_preview=True,
+            no_preview=False,
             force_model_name=resolved_model_name,
             force_gpu_idxs=[0] if cfg.get("use_gpu", True) else [],
             cpu_only=not cfg.get("use_gpu", True),
             silent_start=True,
             debug=False,
         )
-        if hasattr(model, "options") and isinstance(model.options, dict):
-            for k, v in stage_options.items():
-                if k in _STRUCTURAL_SAEHD_KEYS and k in model.options and model.options[k] is not None:
-                    continue
-                model.options[k] = v
 
         steps_in_seg = max(0, seg_end_step - int(seg.get("start_step", 0)))
         done_in_seg = 0

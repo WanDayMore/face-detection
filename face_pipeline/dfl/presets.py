@@ -104,6 +104,9 @@ def build_saehd_stage_options(
         "random_src_flip": True,
         "random_dst_flip": True,
     }
+    # DeepFaceLab only builds `D_train` (`true_face_power`) for `df*` architectures, never `liae*`
+    effective_true_face = 0.0 if "liae" in cfg.archi.lower() else float(cfg.true_face_power)
+
     if stage == "A":
         base.update(
             {
@@ -123,7 +126,7 @@ def build_saehd_stage_options(
                 "random_warp": False,
                 "random_hsv_power": 0.02,
                 "lr_dropout": "y",
-                "true_face_power": float(cfg.true_face_power),
+                "true_face_power": effective_true_face,
                 "gan_power": float(cfg.gan_power),
                 "gan_patch_size": max(16, int(cfg.resolution) // 8),
                 "gan_dims": 16,
@@ -136,7 +139,7 @@ def build_saehd_stage_options(
                 "random_warp": False,
                 "random_hsv_power": 0.0,
                 "lr_dropout": "y",
-                "true_face_power": float(cfg.true_face_power),
+                "true_face_power": effective_true_face,
                 "gan_power": float(min(0.05, max(cfg.gan_power, 0.015))) if cfg.gan_power > 0 else 0.0,
                 "gan_patch_size": max(16, int(cfg.resolution) // 8),
                 "gan_dims": 16,

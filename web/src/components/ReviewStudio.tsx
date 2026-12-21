@@ -6,6 +6,7 @@ import type {
   FrameRecord,
   JobTarget,
   ProjectManifest,
+  ProjectObservationsReport,
   ReferenceSetMeta,
   SourceDiversityReport,
   Stage2Config,
@@ -21,6 +22,7 @@ import type {
 import type { NewTrackEditPayload } from "../utils/editBuilders";
 import { computeFetchWindow } from "../utils/overlayMath";
 import { clampTrimWindow, MAX_V2_DURATION_SEC } from "../utils/v2Studio";
+import { ClassificationsPanel } from "./ClassificationsPanel";
 import { MergeTunerPanel } from "./MergeTunerPanel";
 import { MultiTrackTimeline } from "./MultiTrackTimeline";
 import { SourceDatasetPanel } from "./SourceDatasetPanel";
@@ -55,6 +57,7 @@ export function ReviewStudio({
   const [rightTab, setRightTab] = useState<"repair" | "train" | "merge">("repair");
   const [mergeMode, setMergeMode] = useState<"v2_cinema" | "v1_draft">("v2_cinema");
   const [tracksIndex, setTracksIndex] = useState<TracksIndex | null>(null);
+  const [observations, setObservations] = useState<ProjectObservationsReport | null>(null);
   const [edits, setEdits] = useState<TrackEditFile | null>(null);
   const [redoStack, setRedoStack] = useState<TrackEditOp[]>([]);
   const [referenceSets, setReferenceSets] = useState<ReferenceSetMeta[]>([]);
@@ -119,13 +122,15 @@ export function ReviewStudio({
     setLoading(true);
     setError(null);
     try {
-      const [tracksRes, refsRes, srcDsRes, runsRes] = await Promise.all([
+      const [tracksRes, obsRes, refsRes, srcDsRes, runsRes] = await Promise.all([
         api.getTracks(project.project_id),
+        api.getObservations(project.project_id).catch(() => ({ observations: null })),
         api.listReferenceSets(project.project_id),
         api.listSourceDatasets(project.project_id),
         api.listTrainingRuns(project.project_id),
       ]);
       setTracksIndex(tracksRes.index);
+      setObservations(obsRes.observations);
       setEdits(tracksRes.edits);
       setReferenceSets(refsRes.reference_sets);
       setSourceDatasets(srcDsRes.datasets);
@@ -160,6 +165,15 @@ export function ReviewStudio({
   }, [currentFrame, fetchWindowForFrame, totalFrames, tracksIndex]);
 
   // --- Non-Destructive Track Edit Handlers ---
+  const refreshObservations = useCallback(async () => {
+    try {
+      const obsRes = await api.getObservations(project.project_id);
+      setObservations(obsRes.observations);
+    } catch {
+      // Non-fatal if observations not generated yet
+    }
+  }, [project.project_id]);
+
   const handleApplyEdit = async (op: NewTrackEditPayload) => {
     setEditBusy(true);
     try {
@@ -167,7 +181,7 @@ export function ReviewStudio({
       setTracksIndex(res.index);
       setEdits(res.edits);
       setRedoStack([]);
-      await invalidateAndRefetchOverlay(currentFrame);
+      await Promise.all([invalidateAndRefetchOverlay(currentFrame), refreshObservations()]);
     } finally {
       setEditBusy(false);
     }
@@ -182,7 +196,7 @@ export function ReviewStudio({
       if (res.removed) {
         setRedoStack((prev) => [...prev, res.removed!]);
       }
-      await invalidateAndRefetchOverlay(currentFrame);
+      await Promise.all([invalidateAndRefetchOverlay(currentFrame), refreshObservations()]);
     } finally {
       setEditBusy(false);
     }
@@ -198,11 +212,18 @@ export function ReviewStudio({
       setTracksIndex(res.index);
       setEdits(res.edits);
       setRedoStack((prev) => prev.slice(0, -1));
-      await invalidateAndRefetchOverlay(currentFrame);
+      await Promise.all([invalidateAndRefetchOverlay(currentFrame), refreshObservations()]);
     } finally {
       setEditBusy(false);
     }
   };
+
+  const handleInspectClassifications = useCallback((trackId: number) => {
+    setSelectedTrackId(trackId);
+    document
+      .getElementById("classifications-panel")
+      ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, []);
 
   // --- V2 Source Dataset, Training & Merge Tuner Handlers ---
   const handleUploadSourceDataset = async (name: string, files: File[]) => {
@@ -340,12 +361,24 @@ export function ReviewStudio({
 
         <MultiTrackTimeline
           index={tracksIndex}
+          attireSpans={observations?.scene_attire_spans}
           totalFrames={totalFrames}
           fps={project.video.fps || 30}
           currentFrame={currentFrame}
           selectedTrackId={selectedTrackId}
           onSeekFrame={setCurrentFrame}
           onSelectTrack={setSelectedTrackId}
+        />
+
+        <ClassificationsPanel
+          projectId={project.project_id}
+          observations={observations}
+          currentFrame={currentFrame}
+          currentFrameRecord={frameCache.get(currentFrame)}
+          selectedTrackId={selectedTrackId}
+          trackLabels={trackLabels}
+          onSelectTrack={setSelectedTrackId}
+          onSeekFrame={setCurrentFrame}
         />
       </div>
 
@@ -417,6 +450,7 @@ export function ReviewStudio({
               onApplyEdit={handleApplyEdit}
               onUndo={handleUndo}
               onRedo={handleRedo}
+              onInspectClassifications={handleInspectClassifications}
             />
           )}
 

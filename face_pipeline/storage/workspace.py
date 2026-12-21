@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 from .schemas import (
     ChunkCheckpoint,
     ProjectManifest,
+    ProjectObservationsReport,
     ReferenceSetMeta,
     SourceDiversityReport,
     TrackEditFile,
@@ -148,6 +149,9 @@ class WorkspaceManager:
     def tracks_index_path(self, project_id: str) -> Path:
         return self.stage1_dir(project_id) / "tracks_index.json"
 
+    def observations_report_path(self, project_id: str) -> Path:
+        return self.stage1_dir(project_id) / "observations.json"
+
     def edits_path(self, project_id: str) -> Path:
         return self.project_dir(project_id) / "edits" / "track_edits.json"
 
@@ -264,6 +268,16 @@ class WorkspaceManager:
     def save_tracks_index(self, index: TracksIndex) -> None:
         index.updated_at = utc_now_iso()
         atomic_write_json(self.tracks_index_path(index.project_id), index)
+
+    def load_observations_report(self, project_id: str) -> ProjectObservationsReport | None:
+        path = self.observations_report_path(project_id)
+        if not path.is_file():
+            return None
+        return read_json_model(path, ProjectObservationsReport)
+
+    def save_observations_report(self, report: ProjectObservationsReport) -> None:
+        report.updated_at = utc_now_iso()
+        atomic_write_json(self.observations_report_path(report.project_id), report)
 
     def load_edits(self, project_id: str) -> TrackEditFile:
         path = self.edits_path(project_id)

@@ -31,11 +31,77 @@ class VideoMetadata(BaseModel):
     audio_codec: str = ""
 
 
+AttireState = Literal["clothed", "partially_clothed", "naked", "unknown"]
+
+
+class FaceDemographics(BaseModel):
+    """Smoothed read-only facial demographic observation for a tracked subject."""
+
+    gender: Literal["female", "male", "unknown"] = "unknown"
+    gender_score: float = 0.0
+    gender_probs: dict[str, float] = Field(default_factory=dict)
+    age: int | None = None
+    age_bracket: str | None = None
+    age_bracket_probs: dict[str, float] = Field(default_factory=dict)
+    apparent_race: str | None = None
+    race_score: float | None = None
+    race_probs: dict[str, float] = Field(default_factory=dict)
+    sample_count: int = 0
+
+
+class BodyPartAnnotation(BaseModel):
+    """Spatial detection for hands, stomach, torso, feet, arms, or legs."""
+
+    kind: Literal[
+        "hand_left",
+        "hand_right",
+        "hand",
+        "stomach",
+        "torso",
+        "foot_left",
+        "foot_right",
+        "feet",
+        "arm",
+        "leg",
+    ]
+    bbox: list[float] = Field(description="[x1, y1, x2, y2] in pixel coordinates")
+    score: float
+    track_id: int | None = None
+    exposure: Literal["covered", "exposed", "unknown"] = "unknown"
+    keypoints: list[list[float]] = Field(default_factory=list)
+
+
+class ClothingAnnotation(BaseModel):
+    """Detected garment / wardrobe region on a frame."""
+
+    category: str
+    bbox: list[float] = Field(description="[x1, y1, x2, y2] in pixel coordinates")
+    score: float
+    area_ratio: float = 0.0
+    track_id: int | None = None
+
+
+class AttireObservation(BaseModel):
+    """Strictly read-only observational classification of attire / nudity state (zero pipeline effect)."""
+
+    state: AttireState = "unknown"
+    score: float = 0.0
+    track_id: int | None = None
+    tags: list[str] = Field(default_factory=list)
+    exposed_regions: list[str] = Field(default_factory=list)
+    covered_regions: list[str] = Field(default_factory=list)
+
+
 class FrameDetection(BaseModel):
     track_id: int
     bbox: list[float] = Field(description="[x1, y1, x2, y2] in pixel coordinates")
     det_score: float
     kps: list[list[float]] = Field(description="5x2 facial keypoints [[x, y], ...]")
+    kps_106: list[list[float]] | None = Field(
+        default=None,
+        description="Optional 106x2 dense 2D facial contour landmarks [[x, y], ...]",
+    )
+    demographics: FaceDemographics | None = None
     reid_sim: float | None = None
     has_embedding: bool = False
 
@@ -45,6 +111,10 @@ class FrameRecord(BaseModel):
     pts_sec: float
     is_scene_cut: bool = False
     faces: list[FrameDetection] = Field(default_factory=list)
+    body_parts: list[BodyPartAnnotation] = Field(default_factory=list)
+    clothes: list[ClothingAnnotation] = Field(default_factory=list)
+    attire: list[AttireObservation] = Field(default_factory=list)
+    scene_tags: list[str] = Field(default_factory=list)
 
 
 class TrackSpan(BaseModel):
@@ -53,6 +123,81 @@ class TrackSpan(BaseModel):
     start_sec: float
     end_sec: float
     frame_count: int
+
+
+class AttireSpan(BaseModel):
+    """Contiguous timeline segment of a specific attire/nudity observation state."""
+
+    state: AttireState
+    start_frame: int
+    end_frame: int
+    start_sec: float
+    end_sec: float
+    frame_count: int
+    tags: list[str] = Field(default_factory=list)
+
+
+class BodyPartSummaryStat(BaseModel):
+    kind: str
+    frame_count: int
+    presence_ratio: float
+    covered_frames: int = 0
+    exposed_frames: int = 0
+    best_frame: int = 0
+    best_score: float = 0.0
+
+
+class ClothingSummaryStat(BaseModel):
+    category: str
+    frame_count: int
+    presence_ratio: float
+    mean_area_ratio: float = 0.0
+    first_frame: int = 0
+    best_frame: int = 0
+
+
+class TrackObservationProfile(BaseModel):
+    """Per-subject read-only classification & observational dossier."""
+
+    track_id: int
+    label: str
+    role: Literal["primary", "minor"] = "primary"
+    ignored: bool = False
+    frame_count: int
+    thumbnail_rel_path: str | None = None
+    demographics: FaceDemographics | None = None
+    dominant_attire: AttireState = "unknown"
+    attire_frame_counts: dict[str, int] = Field(default_factory=dict)
+    attire_ratios: dict[str, float] = Field(default_factory=dict)
+    attire_spans: list[AttireSpan] = Field(default_factory=list)
+    body_parts: list[BodyPartSummaryStat] = Field(default_factory=list)
+    wardrobe: list[ClothingSummaryStat] = Field(default_factory=list)
+    observed_tags: list[str] = Field(default_factory=list)
+
+
+class TagOccurrenceSpan(BaseModel):
+    """Searchable tag timeline index entry (e.g. 'stomach:exposed', 'naked', 'dress')."""
+
+    tag: str
+    total_frames: int
+    spans: list[TrackSpan] = Field(default_factory=list)
+
+
+class ProjectObservationsReport(BaseModel):
+    """Project-wide & per-track observational classification report (100% read-only analytics)."""
+
+    version: int = 1
+    project_id: str
+    total_frames: int
+    fps: float
+    dominant_scene_attire: AttireState = "unknown"
+    scene_attire_ratios: dict[str, float] = Field(default_factory=dict)
+    scene_attire_spans: list[AttireSpan] = Field(default_factory=list)
+    tracks: list[TrackObservationProfile] = Field(default_factory=list)
+    scene_wardrobe: list[ClothingSummaryStat] = Field(default_factory=list)
+    scene_body_parts: list[BodyPartSummaryStat] = Field(default_factory=list)
+    tag_index: list[TagOccurrenceSpan] = Field(default_factory=list)
+    updated_at: str = Field(default_factory=utc_now_iso)
 
 
 class TrackSummary(BaseModel):
@@ -71,6 +216,10 @@ class TrackSummary(BaseModel):
     best_frame: int
     thumbnail_rel_path: str | None = None
     spans: list[TrackSpan] = Field(default_factory=list)
+    demographics: FaceDemographics | None = None
+    dominant_attire: AttireState | None = None
+    attire_tags: list[str] = Field(default_factory=list)
+    clothing_tags: list[str] = Field(default_factory=list)
 
 
 class WarningMarker(BaseModel):
@@ -175,6 +324,7 @@ class ChunkCheckpoint(BaseModel):
     completed_chunks: list[int] = Field(default_factory=list)
     last_frame_idx: int = -1
     tracker_state: dict[str, Any] | None = None
+    demographics_state: dict[str, Any] | None = None
     updated_at: str = Field(default_factory=utc_now_iso)
 
 

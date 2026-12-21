@@ -325,6 +325,11 @@ class ReIDFaceTracker:
                     bbox=[round(float(x), 2) for x in det.bbox.tolist()],
                     det_score=round(float(det.det_score), 4),
                     kps=[[round(float(p[0]), 2), round(float(p[1]), 2)] for p in det.kps.tolist()],
+                    kps_106=(
+                        [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in det.kps_106.tolist()]
+                        if det.kps_106 is not None
+                        else None
+                    ),
                     reid_sim=det_reid_sim.get(di),
                     has_embedding=det_has_emb.get(di, False),
                 )

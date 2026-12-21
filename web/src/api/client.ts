@@ -8,6 +8,7 @@ import type {
   MergePreviewItem,
   ProjectDetailResponse,
   ProjectManifest,
+  ProjectObservationsReport,
   ReferenceSetMeta,
   SourceDiversityReport,
   Stage1Config,
@@ -163,6 +164,11 @@ export const api = {
   getTracks: (projectId: string) =>
     requestJson<{ index: TracksIndex | null; edits: TrackEditFile }>(
       `/api/projects/${encodeURIComponent(projectId)}/tracks`,
+    ),
+
+  getObservations: (projectId: string) =>
+    requestJson<{ observations: ProjectObservationsReport | null }>(
+      `/api/projects/${encodeURIComponent(projectId)}/tracks/observations`,
     ),
 
   getFrameWindow: (projectId: string, startFrame: number, endFrame: number, dropIgnored = false) =>

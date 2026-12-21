@@ -30,6 +30,7 @@ class DetectedFace:
     det_score: float
     kps: np.ndarray  # shape (5, 2) float32
     embedding: np.ndarray | None = None  # L2-normalized shape (512,) float32
+    kps_106: np.ndarray | None = None  # optional shape (106, 2) float32 dense contours
 
 
 def estimate_affine_5pt(kps: np.ndarray, image_size: int = 112) -> np.ndarray:
@@ -96,6 +97,8 @@ class InsightFaceDetector:
         det_thresh: float = 0.45,
         min_face_size: int = 32,
         device: Literal["auto", "cpu", "cuda"] = "auto",
+        enable_landmarks_106: bool = True,
+        enable_genderage: bool = True,
     ) -> None:
         self.model_registry = model_registry
         self.pack_name = pack_name
@@ -103,21 +106,31 @@ class InsightFaceDetector:
         self.det_thresh = det_thresh
         self.min_face_size = min_face_size
         self.device = device
+        self.enable_landmarks_106 = enable_landmarks_106
+        self.enable_genderage = enable_genderage
         self.providers = resolve_onnx_providers(device)
 
         self._app = None
         self._det_model = None
         self._rec_model = None
+        self._lm106_model = None
+        self._ga_model = None
 
     def load(self) -> None:
         if self._det_model is not None:
             return
         from insightface.app import FaceAnalysis
 
+        modules = ["detection", "recognition"]
+        if self.enable_landmarks_106:
+            modules.append("landmark_2d_106")
+        if self.enable_genderage:
+            modules.append("genderage")
+
         app = FaceAnalysis(
             name=self.pack_name,
             root=str(self.model_registry.insightface_root),
-            allowed_modules=["detection", "recognition"],
+            allowed_modules=modules,
             providers=self.providers,
         )
         ctx_id = 0 if "CUDAExecutionProvider" in self.providers else -1
@@ -125,11 +138,54 @@ class InsightFaceDetector:
         self._app = app
         self._det_model = app.det_model
         self._rec_model = app.models.get("recognition")
+        self._lm106_model = app.models.get("landmark_2d_106")
+        self._ga_model = app.models.get("genderage")
         if self._det_model is None:
             raise RuntimeError(f"InsightFace detection model failed to load for pack '{self.pack_name}'")
 
+    def extract_landmarks_106(self, frame_bgr: np.ndarray, bbox: np.ndarray) -> np.ndarray | None:
+        """Extract 106-point 2D facial contour landmarks (`2d106det.onnx`) inside `bbox`."""
+        self.load()
+        if self._lm106_model is None:
+            return None
+        from insightface.app.common import Face
+
+        face_obj = Face(bbox=np.asarray(bbox[:4], dtype=np.float32))
+        pts = self._lm106_model.get(frame_bgr, face_obj)
+        if pts is None:
+            pts = getattr(face_obj, "landmark_2d_106", None)
+        if pts is None:
+            return None
+        arr = np.asarray(pts, dtype=np.float32).reshape(-1, 2)
+        if arr.shape[0] != 106:
+            return None
+        return arr
+
+    def extract_genderage(
+        self,
+        frame_bgr: np.ndarray,
+        bbox: np.ndarray,
+    ) -> tuple[Literal["female", "male"], int] | None:
+        """Predict `(gender, numeric_age)` via `buffalo_l/genderage.onnx` (read-only demographic observation)."""
+        self.load()
+        if self._ga_model is None:
+            return None
+        from insightface.app.common import Face
+
+        face_obj = Face(bbox=np.asarray(bbox[:4], dtype=np.float32))
+        res = self._ga_model.get(frame_bgr, face_obj)
+        g_raw = getattr(face_obj, "gender", None)
+        a_raw = getattr(face_obj, "age", None)
+        if (g_raw is None or a_raw is None) and isinstance(res, (tuple, list)) and len(res) >= 2:
+            g_raw, a_raw = res[0], res[1]
+        if g_raw is None or a_raw is None:
+            return None
+        gender: Literal["female", "male"] = "male" if int(g_raw) == 1 else "female"
+        age = max(0, min(110, round(float(a_raw))))
+        return gender, age
+
     def detect(self, frame_bgr: np.ndarray) -> list[DetectedFace]:
-        """Run SCRFD detection + 5-point landmarks on a single BGR frame."""
+        """Run SCRFD detection + 5-point landmarks (+ optional 106-pt contours) on a single BGR frame."""
         self.load()
         assert self._det_model is not None
 
@@ -165,7 +221,12 @@ class InsightFaceDetector:
                     ],
                     dtype=np.float32,
                 )
-            faces.append(DetectedFace(bbox=bbox, det_score=float(score), kps=kps))
+            kps_106 = (
+                self.extract_landmarks_106(frame_bgr, bbox)
+                if self.enable_landmarks_106 and self._lm106_model is not None
+                else None
+            )
+            faces.append(DetectedFace(bbox=bbox, det_score=float(score), kps=kps, kps_106=kps_106))
         return faces
 
     def extract_embedding(self, frame_bgr: np.ndarray, kps: np.ndarray) -> np.ndarray:
