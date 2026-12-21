@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -60,9 +61,160 @@ def discover_dfl_runtime() -> tuple[Path | None, Path | None]:
     return found_py, found_repo
 
 
+_VERIFIED_DFL_PYTHONS: set[str] = set()
+
+_DFL_SITECUSTOMIZE_CODE = '''"""Auto-loaded Python 3.10 + NumPy 1.26 + Headless shim for iperov/DeepFaceLab parent & child processes."""
+import builtins
+import collections
+import collections.abc
+import importlib.abc
+import inspect
+import os
+import sys
+
+# 1. Python 3.10+ collections & inspect compatibility aliases
+for _abc_name in ("Iterable", "Iterator", "Mapping", "MutableMapping", "Sequence", "MutableSequence", "Callable", "Set", "MutableSet"):
+    if not hasattr(collections, _abc_name) and hasattr(collections.abc, _abc_name):
+        setattr(collections, _abc_name, getattr(collections.abc, _abc_name))
+
+if not hasattr(inspect, "getargspec"):
+    inspect.getargspec = inspect.getfullargspec  # type: ignore[attr-defined]
+
+# 2. NumPy 1.24-1.26 removed scalar aliases used across DeepFaceLab (S3FD, FAN, imagelib, SampleProcessor)
+try:
+    import numpy as _np
+    for _alias, _target in (
+        ("bool", bool),
+        ("int", int),
+        ("float", float),
+        ("complex", complex),
+        ("object", object),
+        ("str", str),
+    ):
+        if not hasattr(_np, _alias):
+            setattr(_np, _alias, _target)
+except Exception:
+    pass
+
+# 3. Prevent EOFError on interactive prompts (e.g. `xseg apply` or `ask_choose_device_idxs`) in headless mode
+if os.environ.get("FACE_PIPELINE_DFL_HEADLESS") == "1":
+    builtins.input = lambda prompt="": ""
+
+# 4. Prevent SubprocessorBase 60s watchdog from killing GPU workers during first-run TF 2.15 PTX compilation
+class _DFLSubprocessorPatchFinder(importlib.abc.MetaPathFinder):
+    _patched = False
+
+    def find_spec(self, fullname, path, target=None):
+        if not self._patched and fullname == "core.joblib.SubprocessorBase":
+            self._patched = True
+        return None
+
+
+def _wrap_subprocessor_if_loaded() -> None:
+    mod = sys.modules.get("core.joblib")
+    sub_cls = getattr(mod, "Subprocessor", None) if mod is not None else None
+    if sub_cls is not None and not getattr(sub_cls, "_fp_timeout_patched", False):
+        orig_run = sub_cls.run
+
+        def _patched_run(self):
+            if getattr(self, "no_response_time_sec", 0) and 0 < self.no_response_time_sec < 600:
+                self.no_response_time_sec = 600
+            return orig_run(self)
+
+        sub_cls.run = _patched_run
+        sub_cls._fp_timeout_patched = True
+'''
+
+
+def ensure_dfl_shim_dir() -> Path:
+    """Write `sitecustomize.py` & `usercustomize.py` into a temp dir so every DFL parent & child loads shims."""
+    shim_dir = Path(tempfile.gettempdir()) / "face_pipeline_dfl_shims"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("sitecustomize.py", "usercustomize.py", "dfl_compat_shims.py"):
+        fpath = shim_dir / fname
+        if not fpath.is_file() or fpath.read_text(encoding="utf-8") != _DFL_SITECUSTOMIZE_CODE:
+            fpath.write_text(_DFL_SITECUSTOMIZE_CODE, encoding="utf-8")
+    return shim_dir
+
+
+def build_dfl_subprocess_env(dfl_repo: Path | None = None) -> dict[str, str]:
+    """Construct environment variables with Python 3.10/NumPy 1.26 `sitecustomize.py` & TF 2.15 GPU settings."""
+    env = os.environ.copy()
+    shim_dir = ensure_dfl_shim_dir()
+    py_paths: list[str] = [str(shim_dir)]
+    if dfl_repo is not None:
+        py_paths.append(str(dfl_repo.resolve()))
+    existing_pp = env.get("PYTHONPATH", "").strip()
+    if existing_pp:
+        py_paths.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    env.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+    env.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
+    env.setdefault("TF_GPU_THREAD_MODE", "gpu_private")
+    env["FACE_PIPELINE_DFL_HEADLESS"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def ensure_dfl_python_deps(py_bin: Path, dfl_repo: Path | None = None) -> None:
+    """Auto-heal missing lightweight packages (e.g. `numexpr`) in an existing isolated `dfl` Micromamba env."""
+    key = str(py_bin.resolve())
+    if key in _VERIFIED_DFL_PYTHONS:
+        return
+    # Only auto-install inside dedicated `dfl` environments (never mutate local system/test Python)
+    is_dedicated_dfl_env = "dfl" in py_bin.parts or os.environ.get("FACE_PIPELINE_DFL_PYTHON", "").strip() == str(py_bin)
+    if is_dedicated_dfl_env and (dfl_repo is not None and (dfl_repo / "core" / "leras").is_dir()):
+        chk = subprocess.run(
+            [str(py_bin), "-c", "import numexpr"],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        if chk.returncode != 0:
+            logger.info("Installing missing `numexpr` inside isolated DFL env (%s)...", py_bin)
+            subprocess.run(
+                [str(py_bin), "-m", "pip", "install", "--quiet", "--prefer-binary", "numexpr>=2.8"],
+                check=False,
+                timeout=120,
+            )
+        # Also install a `.pth` startup hook in the isolated `dfl` site-packages so shims run even if stdlib has sitecustomize.py
+        sp_probe = subprocess.run(
+            [str(py_bin), "-c", "import site; print(site.getsitepackages()[0])"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if sp_probe.returncode == 0 and sp_probe.stdout.strip():
+            sp_dir = Path(sp_probe.stdout.strip())
+            if sp_dir.is_dir():
+                (sp_dir / "dfl_compat_shims.py").write_text(_DFL_SITECUSTOMIZE_CODE, encoding="utf-8")
+                (sp_dir / "dfl_compat_shims.pth").write_text("import dfl_compat_shims\n", encoding="utf-8")
+    _VERIFIED_DFL_PYTHONS.add(key)
+
+
 def _default_command_runner(cmd: list[str], cwd: Path | None = None) -> None:
     logger.info("Running DFL command: %s", " ".join(cmd))
-    subprocess.run(cmd, cwd=str(cwd) if cwd else None, check=True)
+    env = build_dfl_subprocess_env(cwd)
+    res = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if res.returncode != 0:
+        lines = [ln for ln in (res.stdout or "").splitlines() if ln.strip()]
+        tail = "\n".join(lines[-45:]) if lines else "(no stdout/stderr output captured)"
+        raise RuntimeError(
+            f"DeepFaceLab command failed (exit {res.returncode}): {' '.join(cmd)}\n"
+            f"--- DeepFaceLab Output ---\n{tail}"
+        )
 
 
 def _mask_non_target_faces(frame_bgr: np.ndarray, rec: FrameRecord, target_track_id: int) -> np.ndarray:
@@ -101,6 +253,7 @@ def prepare_dfl_workspace(
     dfl_repo: Path | None = None,
     work_dfl_ws: Path | None = None,
     staged_video_path: Path | None = None,
+    use_gpu: bool = True,
     run_dfl_extract: bool = True,
     max_dst_frames: int = 3600,
     min_det_score: float = 0.45,
@@ -223,8 +376,10 @@ def prepare_dfl_workspace(
         repo_dir = dfl_repo or auto_repo
         runner = command_runner or _default_command_runner
         if py_bin is not None and repo_dir is not None:
+            ensure_dfl_python_deps(py_bin, repo_dir)
             dfl_face_type = "whole_face" if face_type == "wf" else "head"
             main_py = str(repo_dir / "main.py")
+            device_flags = ["--force-gpu-idxs", "0"] if use_gpu else ["--cpu-only"]
             for label, raw_d, aln_d in (
                 ("data_src", src_raw_dir, src_aligned_dir),
                 ("data_dst", dst_raw_dir, dst_aligned_dir),
@@ -248,9 +403,14 @@ def prepare_dfl_workspace(
                     "--jpeg-quality",
                     "95",
                     "--no-output-debug",
+                    *device_flags,
                 ]
                 runner(cmd, repo_dir)
                 commands_run.append(cmd)
+                if not any(aln_d.glob("*.jpg")) and not any(aln_d.glob("*.png")):
+                    raise RuntimeError(
+                        f"DeepFaceLab `extract` finished for {label} ({raw_d}) but produced 0 aligned faces in {aln_d}."
+                    )
                 if progress_cb:
                     progress_cb(0.35 if label == "data_src" else 0.45, 1, 1, dst_written, total_target, 0.0, f"DFL {dfl_face_type} extract complete for {label}")
 

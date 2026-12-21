@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ast
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from face_pipeline.config import Stage1Config
 from face_pipeline.dfl import (
@@ -20,6 +22,7 @@ from face_pipeline.dfl import (
     discover_dfl_runtime,
     prepare_dfl_workspace,
 )
+from face_pipeline.dfl.exporter import _default_command_runner, build_dfl_subprocess_env
 from face_pipeline.dfl.runner import compute_stage_segments
 from face_pipeline.models import ModelRegistry
 from face_pipeline.stage1.pipeline import Stage1Runner
@@ -178,7 +181,12 @@ def test_prepare_dfl_workspace_and_runner_train_plus_extend_retrain(
     recorded_cmds: list[list[str]] = []
 
     def _stub_cmd_runner(cmd: list[str], cwd: Path | None = None) -> None:
+        _ = cwd
         recorded_cmds.append(cmd)
+        if "extract" in cmd and "--output-dir" in cmd:
+            out_d = Path(cmd[cmd.index("--output-dir") + 1])
+            out_d.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(out_d / "00000_0.jpg"), np.full((64, 64, 3), 120, dtype=np.uint8))
 
     trim = TrimWindow(start_sec=0.5, end_sec=2.0)  # frames 10..40 -> 30 target frames
     exp = prepare_dfl_workspace(
@@ -190,6 +198,7 @@ def test_prepare_dfl_workspace_and_runner_train_plus_extend_retrain(
         trim_window=trim,
         face_type="wf",
         use_xseg=True,
+        use_gpu=True,
         dfl_python=Path(sys.executable),
         dfl_repo=fake_repo,
         run_dfl_extract=True,
@@ -200,7 +209,7 @@ def test_prepare_dfl_workspace_and_runner_train_plus_extend_retrain(
     assert exp["src_raw_count"] > 100  # 2 photos + frames from BOTH videos
     assert exp["dst_raw_count"] == 30
     assert len(recorded_cmds) == 4  # 2x extract + 2x xseg apply
-    assert any("whole_face" in cmd for cmd in recorded_cmds)
+    assert any("whole_face" in cmd and "--force-gpu-idxs" in cmd for cmd in recorded_cmds)
     assert any("xseg" in cmd for cmd in recorded_cmds)
 
     # 2. Full DFLTrainerRunner initial train (0 -> 1000) + Extend/Retrain batch (1000 -> 1500, Stage C)
@@ -208,7 +217,12 @@ def test_prepare_dfl_workspace_and_runner_train_plus_extend_retrain(
     extract_calls = {"count": 0}
 
     def _counting_extractor(cmd: list[str], cwd: Path | None = None) -> None:
+        _ = cwd
         extract_calls["count"] += 1
+        if "extract" in cmd and "--output-dir" in cmd:
+            out_d = Path(cmd[cmd.index("--output-dir") + 1])
+            out_d.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(out_d / "00000_0.jpg"), np.full((64, 64, 3), 120, dtype=np.uint8))
 
     runner = DFLTrainerRunner(
         ws,
@@ -265,3 +279,31 @@ def test_prepare_dfl_workspace_and_runner_train_plus_extend_retrain(
     assert len(meta2.preview_rel_paths) == 4
     assert extract_calls["count"] == 4  # Workspace extraction was NOT re-run on extend!
     assert ws.resolve_project_path(proj.project_id, str(meta2.dfm_rel_path)).is_file()
+
+
+def test_dfl_sitecustomize_shims_headless_input_and_error_capture(tmp_path: Path):
+    env = build_dfl_subprocess_env(tmp_path)
+    check_script = (
+        "import collections, inspect, numpy as np\n"
+        "assert np.int is int and np.float is float and hasattr(np, 'bool') and np.object is object\n"
+        "assert hasattr(collections, 'Iterable') and hasattr(inspect, 'getargspec')\n"
+        "ans = input('Which GPU indexes to choose? : ')\n"
+        "assert ans == ''\n"
+        "print('SHIMS_OK')\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", check_script],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "SHIMS_OK" in res.stdout
+
+    # Verify _default_command_runner captures and surfaces real DFL stderr/stdout on failure
+    with pytest.raises(RuntimeError, match="Simulated DFL S3FD traceback"):
+        _default_command_runner(
+            [sys.executable, "-c", "raise ValueError('Simulated DFL S3FD traceback')"],
+            cwd=tmp_path,
+        )

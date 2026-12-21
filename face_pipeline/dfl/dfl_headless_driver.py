@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import os
 import pickle
 import queue
@@ -227,8 +228,16 @@ def run_driver(cfg: dict[str, Any]) -> None:
     previews_dir.mkdir(parents=True, exist_ok=True)
     _seed_pretrained_weights(pretrained_dir, model_dir)
 
+    try:
+        multiprocessing.set_start_method("spawn", force=True)
+    except RuntimeError:
+        pass
+
     import models as dfl_models  # type: ignore[import-not-found]
     from core.leras import nn as dfl_nn  # type: ignore[import-not-found]
+
+    if hasattr(dfl_nn, "initialize_main_env"):
+        dfl_nn.initialize_main_env()
 
     device_config = (
         dfl_nn.DeviceConfig.GPUIndexes([0])

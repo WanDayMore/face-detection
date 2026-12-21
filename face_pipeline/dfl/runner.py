@@ -26,7 +26,13 @@ from face_pipeline.storage.scratch import (
 )
 from face_pipeline.storage.workspace import WorkspaceManager, atomic_write_json
 
-from .exporter import CommandRunner, discover_dfl_runtime, prepare_dfl_workspace
+from .exporter import (
+    CommandRunner,
+    build_dfl_subprocess_env,
+    discover_dfl_runtime,
+    ensure_dfl_python_deps,
+    prepare_dfl_workspace,
+)
 from .presets import (
     auto_scale_dfl_batch_size,
     build_saehd_stage_options,
@@ -212,6 +218,7 @@ class DFLTrainerRunner:
 
         try:
             py_bin, repo_dir = self._resolve_runtime()
+            ensure_dfl_python_deps(py_bin, repo_dir)
             model_dir = dfl_ws / "model"
 
             # 0. Re-hydrate existing Drive checkpoints/aligned facesets into NVMe scratch on Extend / reconnect
@@ -267,6 +274,7 @@ class DFLTrainerRunner:
                     dfl_repo=repo_dir,
                     work_dfl_ws=dfl_ws,
                     staged_video_path=staged_video,
+                    use_gpu=(self.device != "cpu"),
                     run_dfl_extract=run_dfl_extract,
                     progress_cb=progress_cb,
                     command_runner=self._extract_command_runner,
@@ -306,6 +314,9 @@ class DFLTrainerRunner:
             t_start = time.perf_counter()
             proc = subprocess.Popen(
                 cmd,
+                cwd=str(repo_dir),
+                env=build_dfl_subprocess_env(repo_dir),
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
