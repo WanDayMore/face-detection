@@ -39,8 +39,8 @@ def auto_scale_dfl_batch_size(
         return base_batch_size
     if vram_mb >= 36_000:  # A100 40GB / 80GB
         target = 32 if resolution <= 224 else (24 if resolution <= 256 else 16)
-    elif vram_mb >= 20_000:  # L4 24GB / RTX 3090 / 4090
-        target = 20 if resolution <= 224 else (16 if resolution <= 256 else 12)
+    elif vram_mb >= 20_000:  # L4 24GB / RTX 3090 / 4090 (leave headroom for Stage B GAN discriminator)
+        target = 16 if resolution <= 224 else (12 if resolution <= 256 else 8)
     elif vram_mb >= 14_000:  # T4 16GB / V100 16GB
         target = 12 if resolution <= 224 else (8 if resolution <= 256 else 6)
     else:

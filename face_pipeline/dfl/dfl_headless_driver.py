@@ -26,6 +26,7 @@ import numpy as np
 
 # Module-level stage options read by top-level picklable `InteractBase` method overrides
 _ACTIVE_STAGE_OPTIONS: dict[str, Any] = {}
+_ORIG_SUBPROC_GEN_NEXT: Any = None
 
 # Structural keys whose values define `.npy` weight tensor shapes in an already-saved `*_SAEHD_data.dat`
 _STRUCTURAL_SAEHD_KEYS: frozenset[str] = frozenset(
@@ -243,6 +244,43 @@ def _install_non_interactive_io(stage_options: dict[str, Any]) -> None:
     _patch_interact_object(io_mod, stage_options)
 
 
+def _guarded_generate_next(self: Any) -> Any:
+    """Fail fast instead of busy-waiting forever if all `SubprocessGenerator` worker processes died."""
+    procs = getattr(self, "processes", None)
+    cs_q = getattr(self, "cs_queue", None)
+    if isinstance(procs, (list, tuple)) and procs:
+        if cs_q is not None:
+            while cs_q.empty():
+                if not any(p.is_alive() for p in procs):
+                    raise RuntimeError(
+                        "All DFL SubprocessGenerator worker processes exited unexpectedly. "
+                        "Inspect driver.log for the child worker traceback."
+                    )
+                time.sleep(0.05)
+        elif not any(p.is_alive() for p in procs):
+            raise RuntimeError(
+                "All DFL SubprocessGenerator worker processes exited unexpectedly. "
+                "Inspect driver.log for the child worker traceback."
+            )
+    if _ORIG_SUBPROC_GEN_NEXT is None:
+        raise RuntimeError("SubprocessGenerator.generate_next original method not initialized.")
+    return _ORIG_SUBPROC_GEN_NEXT(self)
+
+
+def _install_generator_liveness_guard() -> None:
+    """Guard `SubprocessGenerator.generate_next` against infinite hang when child workers crash."""
+    global _ORIG_SUBPROC_GEN_NEXT
+    try:
+        from core.joblib.SubprocessGenerator import SubprocessGenerator  # type: ignore[import-not-found]
+    except ImportError:
+        return
+    if getattr(SubprocessGenerator, "_fp_liveness_guarded", False):
+        return
+    _ORIG_SUBPROC_GEN_NEXT = SubprocessGenerator.generate_next
+    SubprocessGenerator.generate_next = _guarded_generate_next
+    SubprocessGenerator._fp_liveness_guarded = True
+
+
 def _save_preview_png(model: Any, dest_path: Path, step: int, target_steps: int, stage: str, loss_val: float) -> bool:
     """Extract DFL's live preview grid and write a titled PNG atomically."""
     try:
@@ -401,6 +439,7 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
     try:
         _patch_saehd_options_dat(model_dir, stage_options)
         _install_non_interactive_io(stage_options)
+        _install_generator_liveness_guard()
 
         saehd_cls = dfl_models.import_model("SAEHD")
         model = saehd_cls(
@@ -433,27 +472,42 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
 
                 src_loss = 0.0
                 dst_loss = 0.0
-                if isinstance(res, tuple) and len(res) >= 2:
-                    losses = res[1] if isinstance(res[1], (list, tuple)) else res
-                    if len(losses) >= 2:
-                        src_loss = float(losses[0])
-                        dst_loss = float(losses[1])
+                loss_hist = getattr(model, "loss_history", None)
+                if isinstance(loss_hist, list) and loss_hist and isinstance(loss_hist[-1], (list, tuple)) and len(loss_hist[-1]) >= 2:
+                    src_loss = float(loss_hist[-1][0])
+                    dst_loss = float(loss_hist[-1][1])
+                elif isinstance(res, tuple) and len(res) >= 2 and isinstance(res[1], (list, tuple)) and len(res[1]) >= 2:
+                    src_loss = float(res[1][0])
+                    dst_loss = float(res[1][1])
                 total_loss = src_loss + dst_loss
 
                 is_final = step_num == target_steps
-                if step_num % metric_interval == 0 or step_num % preview_interval == 0 or is_final:
+                if (
+                    step_num == 1
+                    or done_in_seg == 1
+                    or step_num % metric_interval == 0
+                    or step_num % preview_interval == 0
+                    or is_final
+                ):
+                    elapsed = max(1e-3, time.perf_counter() - t0)
+                    sps = done_in_seg / elapsed
                     rec = {
                         "step": step_num,
                         "stage": stage_name,
                         "total_loss": round(total_loss, 5),
                         "src_loss": round(src_loss, 5),
                         "dst_loss": round(dst_loss, 5),
-                        "elapsed_sec": round(time.perf_counter() - t0, 2),
+                        "elapsed_sec": round(elapsed, 2),
                     }
                     with open(metrics_path, "a", encoding="utf-8") as mfh:
                         mfh.write(json.dumps(rec) + "\n")
                         mfh.flush()
                     drive_sync.sync_file(metrics_path, "metrics.jsonl")
+                    print(
+                        f"[dfl_headless_driver] Stage {stage_name} | Step {step_num}/{target_steps} | "
+                        f"Loss {total_loss:.4f} (src={src_loss:.4f}, dst={dst_loss:.4f}) | {sps:.2f} it/s",
+                        flush=True,
+                    )
 
                 if step_num % preview_interval == 0 or is_final:
                     prev_name = f"step_{step_num:06d}.png"

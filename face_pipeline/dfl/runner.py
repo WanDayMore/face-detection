@@ -349,6 +349,7 @@ class DFLTrainerRunner:
             drain_thread.start()
 
             last_step_seen = start_step
+            last_heartbeat_ts = time.perf_counter()
             while proc.poll() is None:
                 recs = _read_latest_metrics(metrics_path)
                 if recs:
@@ -356,6 +357,7 @@ class DFLTrainerRunner:
                     step_now = int(latest.get("step", last_step_seen))
                     if step_now > last_step_seen:
                         last_step_seen = step_now
+                        last_heartbeat_ts = time.perf_counter()
                         stage_now = str(latest.get("stage", meta.current_stage))
                         loss_now = float(latest.get("total_loss", latest.get("loss_total", 0.0)))
                         meta.current_step = step_now
@@ -382,6 +384,17 @@ class DFLTrainerRunner:
                                 sps,
                                 f"DFL SAEHD Stage {meta.current_stage} · Step {step_now}/{target_steps} · Loss {loss_now:.4f}",
                             )
+                elif progress_cb and (time.perf_counter() - last_heartbeat_ts) >= 20.0:
+                    last_heartbeat_ts = time.perf_counter()
+                    progress_cb(
+                        min(0.99, max(0.01, last_step_seen / max(1, target_steps))),
+                        last_step_seen,
+                        target_steps,
+                        last_step_seen,
+                        target_steps,
+                        0.0,
+                        f"DFL SAEHD Stage {meta.current_stage} · Initializing GPU graph & samples…",
+                    )
                 time.sleep(poll_interval_sec)
 
             drain_thread.join(timeout=10.0)

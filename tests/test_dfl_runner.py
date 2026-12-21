@@ -398,3 +398,45 @@ def test_dfl_driver_interact_pickling_model_prefix_and_structural_option_preserv
     assert patched["options"]["batch_size"] == 16
     assert patched["options"]["random_warp"] is True
     assert patched["options"]["gan_power"] == 0.1
+
+
+def test_dfl_opencv48_numpy_scalar_shim_and_dead_generator_guard(tmp_path: Path):
+    import queue
+
+    from face_pipeline.dfl.dfl_headless_driver import _guarded_generate_next
+
+    # 1. Verify OpenCV 4.8+ shim handles np.int64 / np.float64 scalars in warp.py:146 (`cv2.getRotationMatrix2D`)
+    env = build_dfl_subprocess_env(tmp_path)
+    probe = (
+        "import cv2, numpy as np; "
+        "w = np.int64(256); "
+        "mat = cv2.getRotationMatrix2D((w // 2, w // 2), np.float64(5.0), np.float64(1.0)); "
+        "assert mat.shape == (2, 3); "
+        "img = np.zeros((64, 64, 3), dtype=np.uint8); "
+        "out = cv2.resize(img, (np.int64(32), np.int64(32))); "
+        "assert out.shape == (32, 32, 3); "
+        "cv2.circle(out, (np.int64(16), np.int64(16)), np.int64(4), (255, 255, 255), -1); "
+        "print('OPENCV48_SHIM_OK')"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "OPENCV48_SHIM_OK" in res.stdout
+    assert "FutureWarning" not in res.stderr
+
+    # 2. Verify `_guarded_generate_next` fails fast when all SubprocessGenerator workers have died
+    class _DeadProc:
+        def is_alive(self) -> bool:
+            return False
+
+    class _DeadGen:
+        def __init__(self) -> None:
+            self.processes = [_DeadProc()]
+            self.cs_queue: queue.Queue[object] = queue.Queue()
+
+    with pytest.raises(RuntimeError, match="exited unexpectedly"):
+        _guarded_generate_next(_DeadGen())

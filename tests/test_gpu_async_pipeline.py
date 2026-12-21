@@ -92,8 +92,8 @@ def test_create_onnx_session_tuned_options_and_vram_scaling(tmp_path: Path):
     # VRAM-aware DFL batch scaling
     assert auto_scale_dfl_batch_size(256, 8, None) == 8
     assert auto_scale_dfl_batch_size(224, 8, 15_360) == 12   # T4 16GB
-    assert auto_scale_dfl_batch_size(256, 8, 23_034) == 16   # L4 24GB
-    assert auto_scale_dfl_batch_size(320, 4, 23_034) == 12   # L4 24GB
+    assert auto_scale_dfl_batch_size(256, 8, 23_034) == 12   # L4 24GB (Stage B GAN headroom)
+    assert auto_scale_dfl_batch_size(320, 4, 23_034) == 8    # L4 24GB (Stage B GAN headroom)
     assert auto_scale_dfl_batch_size(256, 8, 40_960) == 24   # A100 40GB
     assert auto_scale_dfl_batch_size(224, 8, 81_920) == 32   # A100 80GB
 

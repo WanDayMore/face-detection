@@ -82,17 +82,99 @@ if not hasattr(inspect, "getargspec"):
 
 # 2. NumPy 1.24-1.26 removed scalar aliases used across DeepFaceLab (S3FD, FAN, imagelib, SampleProcessor)
 try:
+    import warnings as _warnings
     import numpy as _np
-    for _alias, _target in (
-        ("bool", bool),
-        ("int", int),
-        ("float", float),
-        ("complex", complex),
-        ("object", object),
-        ("str", str),
-    ):
-        if not hasattr(_np, _alias):
-            setattr(_np, _alias, _target)
+
+    with _warnings.catch_warnings():
+        _warnings.simplefilter("ignore", FutureWarning)
+        for _alias, _target in (
+            ("bool", bool),
+            ("int", int),
+            ("float", float),
+            ("complex", complex),
+            ("object", object),
+            ("str", str),
+        ):
+            if _alias not in _np.__dict__:
+                setattr(_np, _alias, _target)
+except Exception:
+    pass
+
+# 2b. OpenCV 4.8+ strictly rejects numpy scalar types (e.g. np.int64) in `center` / `dsize` / `pt` tuples
+# used throughout legacy DeepFaceLab (`core/imagelib/warp.py:146`, `SampleProcessor.py`, `LandmarksProcessor.py`).
+try:
+    import cv2 as _cv2
+
+    if not getattr(_cv2, "_fp_opencv48_patched", False):
+        _orig_get_rot = _cv2.getRotationMatrix2D
+
+        def _compat_get_rot(center, angle, scale):
+            return _orig_get_rot((float(center[0]), float(center[1])), float(angle), float(scale))
+
+        _cv2.getRotationMatrix2D = _compat_get_rot
+
+        _orig_resize = _cv2.resize
+
+        def _compat_resize(src, dsize, *args, **kwargs):
+            if dsize is not None:
+                dsize = (int(dsize[0]), int(dsize[1]))
+            return _orig_resize(src, dsize, *args, **kwargs)
+
+        _cv2.resize = _compat_resize
+
+        _orig_warp_affine = _cv2.warpAffine
+
+        def _compat_warp_affine(src, M, dsize, *args, **kwargs):
+            if dsize is not None:
+                dsize = (int(dsize[0]), int(dsize[1]))
+            return _orig_warp_affine(src, M, dsize, *args, **kwargs)
+
+        _cv2.warpAffine = _compat_warp_affine
+
+        _orig_circle = _cv2.circle
+
+        def _compat_circle(img, center, radius, color, *args, **kwargs):
+            return _orig_circle(img, (int(center[0]), int(center[1])), int(radius), color, *args, **kwargs)
+
+        _cv2.circle = _compat_circle
+
+        _orig_ellipse = _cv2.ellipse
+
+        def _compat_ellipse(img, center, axes, *args, **kwargs):
+            if (
+                isinstance(center, (tuple, list))
+                and len(center) == 2
+                and isinstance(axes, (tuple, list))
+                and len(axes) == 2
+            ):
+                center = (int(center[0]), int(center[1]))
+                axes = (int(axes[0]), int(axes[1]))
+            return _orig_ellipse(img, center, axes, *args, **kwargs)
+
+        _cv2.ellipse = _compat_ellipse
+
+        _orig_line = _cv2.line
+
+        def _compat_line(img, pt1, pt2, color, *args, **kwargs):
+            return _orig_line(img, (int(pt1[0]), int(pt1[1])), (int(pt2[0]), int(pt2[1])), color, *args, **kwargs)
+
+        _cv2.line = _compat_line
+
+        _orig_rect = _cv2.rectangle
+
+        def _compat_rect(img, pt1, pt2, *args, **kwargs):
+            if (
+                isinstance(pt1, (tuple, list))
+                and len(pt1) == 2
+                and isinstance(pt2, (tuple, list))
+                and len(pt2) == 2
+            ):
+                pt1 = (int(pt1[0]), int(pt1[1]))
+                pt2 = (int(pt2[0]), int(pt2[1]))
+            return _orig_rect(img, pt1, pt2, *args, **kwargs)
+
+        _cv2.rectangle = _compat_rect
+        _cv2._fp_opencv48_patched = True
 except Exception:
     pass
 
