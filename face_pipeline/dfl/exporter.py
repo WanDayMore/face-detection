@@ -247,15 +247,15 @@ def ensure_dfl_python_deps(py_bin: Path, dfl_repo: Path | None = None) -> None:
     is_dedicated_dfl_env = "dfl" in py_bin.parts or os.environ.get("FACE_PIPELINE_DFL_PYTHON", "").strip() == str(py_bin)
     if is_dedicated_dfl_env and (dfl_repo is not None and (dfl_repo / "core" / "leras").is_dir()):
         chk = subprocess.run(
-            [str(py_bin), "-c", "import numexpr"],
+            [str(py_bin), "-c", "import numexpr, onnx, tf2onnx"],
             capture_output=True,
-            timeout=15,
+            timeout=20,
             check=False,
         )
         if chk.returncode != 0:
-            logger.info("Installing missing `numexpr` inside isolated DFL env (%s)...", py_bin)
+            logger.info("Auto-healing missing/incompatible DFL deps (numexpr, onnx==1.16.2) in %s...", py_bin)
             subprocess.run(
-                [str(py_bin), "-m", "pip", "install", "--quiet", "--prefer-binary", "numexpr>=2.8"],
+                [str(py_bin), "-m", "pip", "install", "--quiet", "--prefer-binary", "numexpr>=2.8", "onnx==1.16.2"],
                 check=False,
                 timeout=120,
             )

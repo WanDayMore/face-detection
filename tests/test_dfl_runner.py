@@ -55,7 +55,10 @@ def test_dfl_presets_stage_scheduler_and_saehd_options():
     opt_c = build_saehd_stage_options(cfg, "C")
     assert opt_a["random_warp"] is True and opt_a["gan_power"] == 0.0 and opt_a["true_face_power"] == 0.0
     assert opt_a["eyes_mouth_prio"] is True and opt_a["uniform_yaw"] is True
-    assert opt_b["random_warp"] is False and opt_b["true_face_power"] > 0 and opt_b["gan_power"] > 0
+    # LIAE architectures do not use D_train (`true_face_power` must stay 0.0); DF architectures enable it
+    assert opt_b["random_warp"] is False and opt_b["true_face_power"] == 0.0 and opt_b["gan_power"] > 0
+    df_opt_b = build_saehd_stage_options(cfg.model_copy(update={"archi": "df-udt"}), "B")
+    assert df_opt_b["true_face_power"] > 0
     assert opt_b["ct_mode"] == "lct"
     assert opt_c["random_warp"] is False and opt_c["random_hsv_power"] == 0.0 and opt_c["lr_dropout"] == "y"
 
