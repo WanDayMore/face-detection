@@ -109,6 +109,35 @@ def render_preview_grid(
     return dest_path
 
 
+def _reseed_dataloader_worker(worker_id: int) -> None:
+    """Ensure each DataLoader worker has an independent NumPy RNG stream."""
+    info = torch.utils.data.get_worker_info()
+    if info is not None and hasattr(info.dataset, "reseed"):
+        info.dataset.reseed(int(info.seed % (2**31 - 1)) + worker_id * 997)
+
+
+def _build_training_loader(
+    ds: DenseFacesetDataset,
+    batch_size: int,
+    *,
+    use_cuda: bool,
+) -> DataLoader:
+    # Parallel CPU augmentation on Linux/Colab CUDA overlaps cleanly with A100/L4 GPU compute
+    num_workers = 2 if (use_cuda and os.name != "nt" and len(ds) >= 8) else 0
+    kwargs: dict = {
+        "batch_size": batch_size,
+        "sampler": ds.build_balanced_sampler(num_samples=max(batch_size * 64, len(ds))),
+        "drop_last": False,
+        "num_workers": num_workers,
+        "pin_memory": use_cuda,
+    }
+    if num_workers > 0:
+        kwargs["persistent_workers"] = True
+        kwargs["prefetch_factor"] = 2
+        kwargs["worker_init_fn"] = _reseed_dataloader_worker
+    return DataLoader(ds, **kwargs)
+
+
 class LIAEUDTrainer:
     """Executes resumable 3-stage progressive LIAE-UD training & unlimited retraining batches."""
 
@@ -263,27 +292,21 @@ class LIAEUDTrainer:
 
         vgg_loss_fn = VGGPerceptualLoss(enabled=cfg.use_vgg_loss).to(self.device)
         use_amp = self.device.type == "cuda"
+        if use_amp:
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
         scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
         preview_tensors = self._select_diverse_preview_tensors(dst_ds, max_rows=6)
         eff_batch = min(cfg.batch_size, max(2, min(len(src_ds), len(dst_ds)) * 2))
 
-        src_loader = DataLoader(
-            src_ds,
-            batch_size=eff_batch,
-            sampler=src_ds.build_balanced_sampler(num_samples=max(eff_batch * 8, len(src_ds))),
-            drop_last=False,
-            num_workers=0,
-        )
-        dst_loader = DataLoader(
-            dst_ds,
-            batch_size=eff_batch,
-            sampler=dst_ds.build_balanced_sampler(num_samples=max(eff_batch * 8, len(dst_ds))),
-            drop_last=False,
-            num_workers=0,
-        )
-
+        current_stage: Literal["A", "B", "C"] = stage_for_step(start_step, target_steps, cfg)
+        src_ds.set_stage_flags(current_stage)
+        dst_ds.set_stage_flags(current_stage)
+        src_loader = _build_training_loader(src_ds, eff_batch, use_cuda=use_amp)
+        dst_loader = _build_training_loader(dst_ds, eff_batch, use_cuda=use_amp)
         src_iter = iter(src_loader)
         dst_iter = iter(dst_loader)
 
@@ -296,16 +319,23 @@ class LIAEUDTrainer:
 
         t_start = time.perf_counter()
         last_report_t = t_start
+        report_interval_sec = 10.0 if use_amp else 1.5
         latest_loss = meta.latest_loss or 0.0
-        current_stage: Literal["A", "B", "C"] = stage_for_step(start_step, target_steps, cfg)
 
         try:
             for step in range(start_step + 1, target_steps + 1):
                 stage = stage_for_step(step - 1, target_steps, cfg)
                 if stage != current_stage or step == start_step + 1:
+                    stage_changed = stage != current_stage
                     current_stage = stage
                     src_ds.set_stage_flags(stage)
                     dst_ds.set_stage_flags(stage)
+                    # Rebuild worker loaders on stage change so background workers inherit new enable_warp flag
+                    if stage_changed and use_amp and src_loader.num_workers > 0:
+                        src_loader = _build_training_loader(src_ds, eff_batch, use_cuda=use_amp)
+                        dst_loader = _build_training_loader(dst_ds, eff_batch, use_cuda=use_amp)
+                        src_iter = iter(src_loader)
+                        dst_iter = iter(dst_loader)
                     lr_now = cfg.lr * (0.35 if stage == "C" else 1.0)
                     for pg in opt_g.param_groups:
                         pg["lr"] = lr_now
@@ -315,21 +345,27 @@ class LIAEUDTrainer:
                 sb, src_iter = next_batch(src_iter, src_loader)
                 db, dst_iter = next_batch(dst_iter, dst_loader)
 
-                s_inp = sb["inp"].to(self.device)
-                s_tgt = sb["tgt"].to(self.device)
-                s_mask = sb["mask"].to(self.device)
-                s_prio = sb["prio"].to(self.device)
+                s_inp = sb["inp"].to(self.device, non_blocking=use_amp)
+                s_tgt = sb["tgt"].to(self.device, non_blocking=use_amp)
+                s_mask = sb["mask"].to(self.device, non_blocking=use_amp)
+                s_prio = sb["prio"].to(self.device, non_blocking=use_amp)
 
-                d_inp = db["inp"].to(self.device)
-                d_tgt = db["tgt"].to(self.device)
-                d_mask = db["mask"].to(self.device)
-                d_prio = db["prio"].to(self.device)
+                d_inp = db["inp"].to(self.device, non_blocking=use_amp)
+                d_tgt = db["tgt"].to(self.device, non_blocking=use_amp)
+                d_mask = db["mask"].to(self.device, non_blocking=use_amp)
+                d_prio = db["prio"].to(self.device, non_blocking=use_amp)
 
                 use_gan_now = cfg.use_gan_loss and stage in ("B", "C")
                 use_vgg_now = cfg.use_vgg_loss and stage in ("B", "C")
 
+                is_final = step == target_steps
+                need_preview = (step % cfg.preview_interval == 0) or is_final
+                now = time.perf_counter()
+                need_progress = bool(progress_cb and (now - last_report_t >= report_interval_sec or is_final))
+                need_scalars = need_preview or need_progress
+
                 # --- 1. Discriminator Update (Stages B & C) ---
-                d_loss_val = 0.0
+                d_loss_t: torch.Tensor | None = None
                 if use_gan_now:
                     opt_d.zero_grad(set_to_none=True)
                     with torch.no_grad(), torch.amp.autocast(
@@ -343,7 +379,7 @@ class LIAEUDTrainer:
                         d_loss = hinge_discriminator_loss(disc(real_batch), disc(fake_batch))
                     scaler.scale(d_loss).backward()
                     scaler.step(opt_d)
-                    d_loss_val = float(d_loss.detach().item())
+                    d_loss_t = d_loss.detach()
 
                 # --- 2. Generator (LIAE-UD) Update ---
                 opt_g.zero_grad(set_to_none=True)
@@ -357,18 +393,18 @@ class LIAEUDTrainer:
 
                     total_g = loss_src + loss_dst + loss_mask
 
-                    vgg_val = 0.0
+                    v_loss_t: torch.Tensor | None = None
                     if use_vgg_now:
                         v_loss = 0.08 * (vgg_loss_fn(s_pred, s_tgt) + vgg_loss_fn(d_pred, d_tgt))
                         total_g = total_g + v_loss
-                        vgg_val = float(v_loss.detach().item())
+                        v_loss_t = v_loss.detach()
 
-                    g_gan_val = 0.0
+                    g_adv_t: torch.Tensor | None = None
                     if use_gan_now:
                         gan_w = 0.015 if stage == "B" else 0.010
                         g_adv = gan_w * hinge_generator_loss(disc(torch.cat([s_pred, d_pred], dim=0)))
                         total_g = total_g + g_adv
-                        g_gan_val = float(g_adv.detach().item())
+                        g_adv_t = g_adv.detach()
 
                 scaler.scale(total_g).backward()
                 scaler.unscale_(opt_g)
@@ -377,13 +413,14 @@ class LIAEUDTrainer:
                 scaler.update()
 
                 ema.update(model)
-                latest_loss = float(total_g.detach().item())
                 meta.current_step = step
                 meta.current_stage = stage
-                meta.latest_loss = round(latest_loss, 5)
 
-                is_final = step == target_steps
-                if step % cfg.preview_interval == 0 or is_final:
+                if need_scalars:
+                    latest_loss = float(total_g.detach().item())
+                    meta.latest_loss = round(latest_loss, 5)
+
+                if need_preview:
                     prev_name = f"step_{step:06d}.png"
                     render_preview_grid(
                         ema.shadow,  # type: ignore[arg-type]
@@ -407,9 +444,9 @@ class LIAEUDTrainer:
                         "src_loss": round(float(loss_src.detach().item()), 5),
                         "dst_loss": round(float(loss_dst.detach().item()), 5),
                         "mask_loss": round(float(loss_mask.detach().item()), 5),
-                        "vgg_loss": round(vgg_val, 5),
-                        "g_gan_loss": round(g_gan_val, 5),
-                        "d_loss": round(d_loss_val, 5),
+                        "vgg_loss": round(float(v_loss_t.item()), 5) if v_loss_t is not None else 0.0,
+                        "g_gan_loss": round(float(g_adv_t.item()), 5) if g_adv_t is not None else 0.0,
+                        "d_loss": round(float(d_loss_t.item()), 5) if d_loss_t is not None else 0.0,
                     }
                     with open(metrics_path, "a", encoding="utf-8") as mfh:
                         mfh.write(json.dumps(rec) + "\n")
@@ -433,8 +470,7 @@ class LIAEUDTrainer:
                     meta.inference_rel_path = f"training_runs/{run_id}/inference.pt"
                     self.ws.save_training_run(meta)
 
-                now = time.perf_counter()
-                if progress_cb and (now - last_report_t >= 1.5 or is_final):
+                if need_progress and progress_cb is not None:
                     sps = (step - start_step) / max(1e-3, now - t_start)
                     progress_cb(
                         min(0.99, step / max(1, target_steps)),

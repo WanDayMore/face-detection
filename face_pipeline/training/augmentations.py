@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -12,12 +14,26 @@ import torch
 from torch.utils.data import Dataset, WeightedRandomSampler
 
 
+@lru_cache(maxsize=16)
+def _pixel_grid(h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
+    return np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+
+
+@lru_cache(maxsize=16)
+def _unit_grid(h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
+    xs = np.linspace(-1.0, 1.0, w, dtype=np.float32)
+    ys = np.linspace(-1.0, 1.0, h, dtype=np.float32)
+    return np.meshgrid(xs, ys)
+
+
 def apply_elastic_warp(
     img_bgr: np.ndarray,
     mask: np.ndarray,
     prio: np.ndarray,
     rng: np.random.Generator,
     strength: float = 0.045,
+    *,
+    warp_image_only: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Apply smooth low-frequency elastic grid warp (Stage A) synchronously to image, mask & priority map."""
     h, w = img_bgr.shape[:2]
@@ -30,11 +46,13 @@ def apply_elastic_warp(
 
     dx = cv2.resize(dx_small, (w, h), interpolation=cv2.INTER_CUBIC)
     dy = cv2.resize(dy_small, (w, h), interpolation=cv2.INTER_CUBIC)
-    grid_x, grid_y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    grid_x, grid_y = _pixel_grid(h, w)
     map_x = grid_x + dx
     map_y = grid_y + dy
 
     w_img = cv2.remap(img_bgr, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    if warp_image_only:
+        return w_img, mask, prio
     w_mask = cv2.remap(mask, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     w_prio = cv2.remap(prio, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     return w_img, w_mask, w_prio
@@ -52,14 +70,12 @@ def apply_directional_relighting_aug(
     side shadows, and warm/cool ambient lighting even from 30-50 still photos.
     """
     h, w = img_bgr.shape[:2]
-    img_f = img_bgr.astype(np.float32) / 255.0
+    img_f = img_bgr.astype(np.float32) * (1.0 / 255.0)
 
     # Random directional lighting plane along angle theta
     theta = float(rng.uniform(0.0, 2.0 * np.pi))
     strength = float(rng.uniform(0.10, max_gradient))
-    xs = np.linspace(-1.0, 1.0, w, dtype=np.float32)
-    ys = np.linspace(-1.0, 1.0, h, dtype=np.float32)
-    xx, yy = np.meshgrid(xs, ys)
+    xx, yy = _unit_grid(h, w)
     grad = xx * np.cos(theta) + yy * np.sin(theta)  # in [-1.41, 1.41]
     shade = np.clip(1.0 + strength * grad, 0.45, 1.55)
 
@@ -127,6 +143,8 @@ class DenseFacesetDataset(Dataset):
         enable_relight: bool = True,
         allow_flip: bool = True,
         seed: int = 42,
+        cache_in_ram: bool = True,
+        max_cache_samples: int = 4000,
     ) -> None:
         self.dir = Path(faceset_dir)
         meta_path = self.dir / "dense_meta.json"
@@ -143,6 +161,19 @@ class DenseFacesetDataset(Dataset):
         self.enable_warp = enable_warp
         self.enable_relight = enable_relight
         self.allow_flip = allow_flip
+        self._rng = np.random.default_rng(seed)
+        self._cache: list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None
+        if cache_in_ram and len(self.samples) <= max_cache_samples:
+            self._preload_ram_cache()
+
+    def _preload_ram_cache(self) -> None:
+        """Load all raw uint8 crops/masks/priority maps into RAM once to eliminate Drive FUSE I/O."""
+        n = len(self.samples)
+        workers = min(8, max(1, n))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            self._cache = list(pool.map(self._read_disk_sample, range(n)))
+
+    def reseed(self, seed: int) -> None:
         self._rng = np.random.default_rng(seed)
 
     def set_stage_flags(self, stage: str) -> None:
@@ -162,7 +193,7 @@ class DenseFacesetDataset(Dataset):
     def __len__(self) -> int:
         return len(self.samples)
 
-    def _load_raw(self, idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _read_disk_sample(self, idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         item = self.samples[idx]
         img = cv2.imread(str(self.dir / item["image"]))
         if img is None:
@@ -180,10 +211,15 @@ class DenseFacesetDataset(Dataset):
             prio = cv2.resize(prio, (self.resolution, self.resolution), interpolation=cv2.INTER_LINEAR)
         return img, mask, prio
 
+    def _load_raw(self, idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self._cache is not None:
+            return self._cache[idx]
+        return self._read_disk_sample(idx)
+
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         img_raw, mask_u8, prio_u8 = self._load_raw(idx)
-        mask_f = mask_u8.astype(np.float32) / 255.0
-        prio_f = 1.0 + (prio_u8.astype(np.float32) / 255.0) * (self.eye_mouth_weight - 1.0)
+        mask_f = mask_u8.astype(np.float32) * (1.0 / 255.0)
+        prio_f = 1.0 + (prio_u8.astype(np.float32) * (1.0 / 255.0)) * (self.eye_mouth_weight - 1.0)
 
         # Geometric affine + flip (applied to both target and warped input)
         img_tgt, mask_tgt, prio_tgt = apply_affine_and_flip(
@@ -196,12 +232,14 @@ class DenseFacesetDataset(Dataset):
 
         # Stage A elastic warp is applied ONLY to encoder input so the autoencoder learns to un-warp expressions!
         if self.enable_warp:
-            img_inp, _, _ = apply_elastic_warp(img_tgt, mask_tgt, prio_tgt, self._rng)
+            img_inp, _, _ = apply_elastic_warp(
+                img_tgt, mask_tgt, prio_tgt, self._rng, warp_image_only=True
+            )
         else:
             img_inp = img_tgt
 
-        inp_rgb = cv2.cvtColor(img_inp, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        tgt_rgb = cv2.cvtColor(img_tgt, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        inp_rgb = cv2.cvtColor(img_inp, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+        tgt_rgb = cv2.cvtColor(img_tgt, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
 
         return {
             "inp": torch.from_numpy(np.transpose(inp_rgb, (2, 0, 1))),
