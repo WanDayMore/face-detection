@@ -428,15 +428,24 @@ def test_dfl_opencv48_numpy_scalar_shim_and_dead_generator_guard(tmp_path: Path)
     assert "OPENCV48_SHIM_OK" in res.stdout
     assert "FutureWarning" not in res.stderr
 
-    # 2. Verify `_guarded_generate_next` fails fast when all SubprocessGenerator workers have died
+    # 2. Verify `_guarded_generate_next` fails fast for both `self.p` (real DFL) and `self.processes`
     class _DeadProc:
+        pid = 12345
+
         def is_alive(self) -> bool:
             return False
 
-    class _DeadGen:
+    class _DeadSingleGen:
+        def __init__(self) -> None:
+            self.p = _DeadProc()
+            self.cs_queue: queue.Queue[object] = queue.Queue()
+
+    class _DeadListGen:
         def __init__(self) -> None:
             self.processes = [_DeadProc()]
             self.cs_queue: queue.Queue[object] = queue.Queue()
 
     with pytest.raises(RuntimeError, match="exited unexpectedly"):
-        _guarded_generate_next(_DeadGen())
+        _guarded_generate_next(_DeadSingleGen())
+    with pytest.raises(RuntimeError, match="exited unexpectedly"):
+        _guarded_generate_next(_DeadListGen())

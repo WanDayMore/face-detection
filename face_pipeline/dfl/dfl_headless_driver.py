@@ -245,30 +245,37 @@ def _install_non_interactive_io(stage_options: dict[str, Any]) -> None:
 
 
 def _guarded_generate_next(self: Any) -> Any:
-    """Fail fast instead of busy-waiting forever if all `SubprocessGenerator` worker processes died."""
+    """Fail fast instead of busy-waiting forever if `SubprocessGenerator` worker process(es) died."""
+    proc = getattr(self, "p", None)
     procs = getattr(self, "processes", None)
+    tracked: list[Any] = []
+    if proc is not None:
+        tracked.append(proc)
+    if isinstance(procs, (list, tuple)):
+        tracked.extend(procs)
+    started = [p for p in tracked if getattr(p, "pid", 1) is not None]
     cs_q = getattr(self, "cs_queue", None)
-    if isinstance(procs, (list, tuple)) and procs:
+    if started:
         if cs_q is not None:
             while cs_q.empty():
-                if not any(p.is_alive() for p in procs):
+                if not any(p.is_alive() for p in started):
                     raise RuntimeError(
-                        "All DFL SubprocessGenerator worker processes exited unexpectedly. "
+                        "DFL SubprocessGenerator worker process exited unexpectedly. "
                         "Inspect driver.log for the child worker traceback."
                     )
                 time.sleep(0.05)
-        elif not any(p.is_alive() for p in procs):
+        elif not any(p.is_alive() for p in started):
             raise RuntimeError(
-                "All DFL SubprocessGenerator worker processes exited unexpectedly. "
+                "DFL SubprocessGenerator worker process exited unexpectedly. "
                 "Inspect driver.log for the child worker traceback."
             )
     if _ORIG_SUBPROC_GEN_NEXT is None:
-        raise RuntimeError("SubprocessGenerator.generate_next original method not initialized.")
+        raise RuntimeError("SubprocessGenerator original next method not initialized.")
     return _ORIG_SUBPROC_GEN_NEXT(self)
 
 
 def _install_generator_liveness_guard() -> None:
-    """Guard `SubprocessGenerator.generate_next` against infinite hang when child workers crash."""
+    """Guard `SubprocessGenerator.__next__` (or `generate_next`) against infinite hang when child workers crash."""
     global _ORIG_SUBPROC_GEN_NEXT
     try:
         from core.joblib.SubprocessGenerator import SubprocessGenerator  # type: ignore[import-not-found]
@@ -276,9 +283,13 @@ def _install_generator_liveness_guard() -> None:
         return
     if getattr(SubprocessGenerator, "_fp_liveness_guarded", False):
         return
-    _ORIG_SUBPROC_GEN_NEXT = SubprocessGenerator.generate_next
-    SubprocessGenerator.generate_next = _guarded_generate_next
-    SubprocessGenerator._fp_liveness_guarded = True
+    for method_name in ("__next__", "generate_next"):
+        orig = getattr(SubprocessGenerator, method_name, None)
+        if callable(orig):
+            _ORIG_SUBPROC_GEN_NEXT = orig
+            setattr(SubprocessGenerator, method_name, _guarded_generate_next)
+            SubprocessGenerator._fp_liveness_guarded = True
+            return
 
 
 def _save_preview_png(model: Any, dest_path: Path, step: int, target_steps: int, stage: str, loss_val: float) -> bool:
