@@ -51,6 +51,7 @@ def list_jobs(
     state: Annotated[AppState, Depends(get_state)],
     project_id: Annotated[str | None, Query()] = None,
 ) -> dict:
+    state.sync_s3_queue_and_runs_throttled()
     jobs = state.queue.list_jobs(project_id=project_id)
     return {"jobs": [j.model_dump() for j in jobs]}
 
@@ -67,6 +68,7 @@ async def stream_job_events(
     async def event_generator() -> AsyncIterator[str]:
         sent = 0
         while True:
+            state.sync_s3_queue_and_runs_throttled()
             jobs = state.queue.list_jobs(project_id=project_id)
             workers = state.queue.list_workers(online_threshold_sec=60)
             aws_online = any(w["online"] and w["target"] in {"aws", "colab"} for w in workers) or (
@@ -184,18 +186,9 @@ def enqueue_job(
 
     if body.target == JobTarget.LOCAL and body.auto_run_local:
         state.drain_local_jobs_background()
-    elif (
-        body.target == JobTarget.AWS
-        and state.aws_config.enabled
-        and state.aws_config.auto_launch_ec2
-        and state.aws_config.s3_bucket.strip()
-        and state.aws_session.status in {"stopped", "terminated", "error"}
-    ):
+    elif body.target == JobTarget.AWS:
         try:
-            state.prestage_and_launch_aws(
-                project_id=body.project_id,
-                source_dataset_id=body.source_dataset_id,
-            )
+            state.dispatch_or_sync_aws_job(job)
         except Exception as exc:  # noqa: BLE001 — Keep queued job intact if AWS auto-launch fails
             job.message = f"Queued for AWS (auto-launch pending: {exc})"
 

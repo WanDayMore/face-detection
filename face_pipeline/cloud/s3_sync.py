@@ -262,10 +262,29 @@ class S3WorkspaceSyncer:
                     else:
                         total.skipped += 1
 
-        # 3. Optional source dataset (multi-video + photos) for DFL training
+        # 3. Source datasets (multi-video + photos) & reference sets for DFL training / Stage 2
         if source_dataset_id:
             ds_dir = ws.source_dataset_dir(project_id, source_dataset_id)
             _merge(self.sync_dir_to_s3(ds_dir, f"{proj_prefix}/source/source_datasets/{source_dataset_id}"))
+        else:
+            all_ds_root = ws.source_dir(project_id) / "source_datasets"
+            if all_ds_root.is_dir():
+                _merge(self.sync_dir_to_s3(all_ds_root, f"{proj_prefix}/source/source_datasets"))
+        refs_root = ws.project_dir(project_id) / "references"
+        if refs_root.is_dir():
+            _merge(self.sync_dir_to_s3(refs_root, f"{proj_prefix}/references"))
+
+        # 3b. Lightweight training run metadata (`run.json`) so queued/resumed DFL runs exist on S3
+        runs_root = ws.project_dir(project_id) / "training_runs"
+        if runs_root.is_dir():
+            for run_json in sorted(runs_root.glob("*/run.json")):
+                rel_run = run_json.relative_to(ws.project_dir(project_id)).as_posix()
+                did_up, nb = self.upload_file(run_json, f"{proj_prefix}/{rel_run}", remote_index=remote_proj)
+                if did_up:
+                    total.uploaded += 1
+                    total.bytes_transferred += nb
+                else:
+                    total.skipped += 1
 
         # 4. Stage 1 chunks & tracks index (if already computed locally or in prior run)
         if include_stage1_chunks:

@@ -403,6 +403,11 @@ def create_training_run(
     )
     if body.target == JobTarget.LOCAL and body.auto_run_local:
         state.drain_local_jobs_background()
+    elif body.target == JobTarget.AWS:
+        try:
+            state.dispatch_or_sync_aws_job(job)
+        except Exception as exc:  # noqa: BLE001
+            job.message = f"Queued for AWS (auto-launch pending: {exc})"
 
     return {"run": meta.model_dump(), "job": job.model_dump()}
 
@@ -455,6 +460,11 @@ def extend_training_run(
     )
     if body.target == JobTarget.LOCAL and body.auto_run_local:
         state.drain_local_jobs_background()
+    elif body.target == JobTarget.AWS:
+        try:
+            state.dispatch_or_sync_aws_job(job)
+        except Exception as exc:  # noqa: BLE001
+            job.message = f"Queued for AWS (auto-launch pending: {exc})"
 
     return {"run": meta.model_dump(), "job": job.model_dump()}
 
@@ -547,6 +557,11 @@ def render_merge_preview(
     )
     if body.target == JobTarget.LOCAL and body.auto_run_local:
         state.drain_local_jobs_background()
+    elif body.target == JobTarget.AWS:
+        try:
+            state.dispatch_or_sync_aws_job(job)
+        except Exception as exc:  # noqa: BLE001
+            job.message = f"Queued for AWS (auto-launch pending: {exc})"
 
     return {
         "mode": "queued",

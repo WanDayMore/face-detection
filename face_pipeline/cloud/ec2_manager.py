@@ -66,17 +66,44 @@ def build_worker_user_data(
     hostname = tailscale_hostname or f"fp-gpu-{session_id}"
     extra = " ".join(shlex.quote(a) for a in (extra_worker_args or []))
     alarm_env = shlex.quote(alarm_name or "")
+    clean_ts_key = tailscale_auth_key.strip()
+    if clean_ts_key:
+        tailscale_block = [
+            "# 2. Join Tailscale WireGuard mesh ephemerally (0 public inbound ports)",
+            "sudo systemctl enable --now tailscaled || true",
+            (
+                "sudo tailscale up "
+                f"--authkey={shlex.quote(clean_ts_key)} "
+                f"--hostname={shlex.quote(hostname)} "
+                "--ephemeral --accept-routes=false "
+                '|| echo "[fp-userdata] WARN: tailscale up failed; continuing in S3-backed mode"'
+            ),
+        ]
+    else:
+        tailscale_block = [
+            "# 2. Tailscale auth key not set; running in S3-backed headless mode",
+            'echo "[fp-userdata] No Tailscale auth key provided; using S3 control & telemetry sync."',
+        ]
+
+    s3_log_key = f"{s3_prefix.strip('/')}/sessions/{session_id}/userdata.log"
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         "",
-        "exec > >(tee -a /var/log/face-pipeline-userdata.log) 2>&1",
+        "exec > >(tee -a /var/log/face-pipeline-userdata.log /dev/console) 2>&1",
         'echo "[fp-userdata] Booting ephemeral GPU worker session ' + session_id + '"',
         "",
-        "# Layer-1 fail-safe: guarantee OS shutdown -> EC2 termination on any exit/crash",
+        "# Layer-1 fail-safe: upload session log to S3 and guarantee OS shutdown -> EC2 termination on any exit/crash",
         "cleanup_and_halt() {",
         "  local rc=$?",
-        '  echo "[fp-userdata] Worker exited (rc=$rc); halting instance for auto-termination..."',
+        '  echo "[fp-userdata] Worker exited (rc=$rc); uploading userdata.log to S3 and halting..."',
+        "  if [ -x /opt/face-pipeline/venv/bin/python ]; then",
+        (
+            "    /opt/face-pipeline/venv/bin/python -c "
+            f"\"import boto3; boto3.client('s3', region_name={region!r}).upload_file('/var/log/face-pipeline-userdata.log', {s3_bucket!r}, {s3_log_key!r})\" "
+            "|| true"
+        ),
+        "  fi",
         "  sync || true",
         "  sudo shutdown -h now || shutdown -h now || true",
         "}",
@@ -89,18 +116,17 @@ def build_worker_user_data(
         "  sudo mkdir -p /mnt/nvme_scratch",
         "  sudo chmod 1777 /mnt/nvme_scratch",
         "fi",
+        "mkdir -p /mnt/nvme_scratch/workspace /mnt/nvme_scratch/scratch",
         "",
-        "# 2. Join Tailscale WireGuard mesh ephemerally (0 public inbound ports)",
-        "sudo systemctl enable --now tailscaled || true",
-        (
-            "sudo tailscale up "
-            f"--authkey={shlex.quote(tailscale_auth_key)} "
-            f"--hostname={shlex.quote(hostname)} "
-            "--ephemeral --accept-routes=false"
-        ),
+        "# 1b. Fast-forward editable repo on Golden AMI if newer commits exist on main",
+        "if [ -d /opt/face-pipeline/face-detection/.git ]; then",
+        "  git -C /opt/face-pipeline/face-detection pull --ff-only origin main || true",
+        "fi",
+        "",
+        *tailscale_block,
         "",
         "# 3. Export runtime environment for AWS batch-chaining worker & watchdog",
-        "export FACE_PIPELINE_SCRATCH_DIR=/mnt/nvme_scratch",
+        "export FACE_PIPELINE_SCRATCH_DIR=/mnt/nvme_scratch/scratch",
         f"export FACE_PIPELINE_AWS_SESSION_ID={shlex.quote(session_id)}",
         f"export FACE_PIPELINE_AWS_REGION={shlex.quote(region)}",
         f"export FACE_PIPELINE_S3_BUCKET={shlex.quote(s3_bucket)}",
@@ -124,7 +150,9 @@ def build_worker_user_data(
         "fi",
         (
             '"$FP_BIN" worker '
+            "--workspace /mnt/nvme_scratch/workspace "
             "--backend aws "
+            "--target aws "
             "--device cuda "
             f"--worker-id {shlex.quote(hostname)} "
             f"--s3-bucket {shlex.quote(s3_bucket)} "
@@ -450,6 +478,23 @@ class EC2ComputeManager:
                 )
             except Exception as exc:
                 code = _extract_aws_error_code(exc)
+                if dry_run and code == "DryRunOperation":
+                    now_iso = utc_now_iso()
+                    return AWSSessionState(
+                        session_id=sid,
+                        status="stopped",
+                        region=self.config.region,
+                        availability_zone=az,
+                        instance_id="i-dryrun",
+                        instance_type=itype,
+                        market_type="spot" if market_type == "spot" else "on_demand",
+                        hourly_usd=round(hourly_usd, 4),
+                        hourly_php=usd_to_php(hourly_usd, self.config.php_per_usd),
+                        max_budget_php=self.config.max_session_budget_php,
+                        tailscale_hostname=ts_hostname,
+                        started_at=now_iso,
+                        updated_at=now_iso,
+                    )
                 if code in CAPACITY_FALLBACK_ERROR_CODES:
                     msg = f"{itype} ({market_type}, az={az or 'any'}): {code}"
                     logger.warning("Spot/EC2 capacity fallback triggered — %s", msg)
@@ -511,6 +556,19 @@ class EC2ComputeManager:
             "reason": reason,
             "terminating_instances": resp.get("TerminatingInstances", []),
         }
+
+    def describe_instance_state(self, instance_id: str) -> str | None:
+        """Return live EC2 state name (`pending`, `running`, `shutting-down`, `terminated`, etc.) or None."""
+        if not instance_id or instance_id == "i-dryrun":
+            return None
+        try:
+            resp = self.ec2.describe_instances(InstanceIds=[instance_id])
+            for res in resp.get("Reservations", []):
+                for inst in res.get("Instances", []):
+                    return str(inst.get("State", {}).get("Name", "")) or None
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("describe_instances(%s) failed: %s", instance_id, exc)
+        return None
 
     def list_ephemeral_instances(self) -> list[dict[str, Any]]:
         """List all active (`pending`/`running`) instances tagged `face-pipeline:ephemeral=true`."""

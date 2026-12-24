@@ -6,6 +6,7 @@ import json
 from collections.abc import Iterator
 from typing import Annotated
 
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -45,8 +46,11 @@ def update_aws_config(
 
 @router.get("/preflight")
 def aws_preflight(state: Annotated[AppState, Depends(get_state)]) -> dict:
-    report = state.run_aws_preflight()
-    return report.model_dump()
+    try:
+        report = state.run_aws_preflight()
+        return report.model_dump()
+    except (ClientError, BotoCoreError, OSError, ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=502, detail=f"AWS pre-flight failed: {exc}") from exc
 
 
 @router.post("/launch")
@@ -61,16 +65,23 @@ def launch_aws_session(
             dry_run=body.dry_run,
         )
         return session.model_dump()
-    except ValueError as exc:
+    except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (ClientError, BotoCoreError) as exc:
+        raise HTTPException(status_code=502, detail=f"AWS API error: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Pre-stage / EC2 launch failed: {exc}") from exc
 
 
 @router.get("/status")
 def get_aws_status(state: Annotated[AppState, Depends(get_state)]) -> dict:
-    session = state.get_aws_status()
-    return session.model_dump()
+    try:
+        session = state.get_aws_status()
+        return session.model_dump()
+    except (ClientError, BotoCoreError) as exc:
+        raise HTTPException(status_code=502, detail=f"AWS status query failed: {exc}") from exc
 
 
 @router.get("/logs/stream")
@@ -104,10 +115,16 @@ def stream_aws_logs(
 
 @router.post("/cancel-and-terminate")
 def cancel_and_terminate_aws(state: Annotated[AppState, Depends(get_state)]) -> dict:
-    return state.cancel_and_terminate_aws(reason="user_cancel")
+    try:
+        return state.cancel_and_terminate_aws(reason="user_cancel")
+    except (ClientError, BotoCoreError, RuntimeError) as exc:
+        raise HTTPException(status_code=502, detail=f"AWS terminate failed: {exc}") from exc
 
 
 @router.post("/cleanup-orphans")
 def cleanup_aws_orphans(state: Annotated[AppState, Depends(get_state)]) -> dict:
-    terminated = state.cleanup_aws_orphans()
-    return {"terminated_instance_ids": terminated, "count": len(terminated)}
+    try:
+        terminated = state.cleanup_aws_orphans()
+        return {"terminated_instance_ids": terminated, "count": len(terminated)}
+    except (ClientError, BotoCoreError, RuntimeError) as exc:
+        raise HTTPException(status_code=502, detail=f"AWS orphan cleanup failed: {exc}") from exc

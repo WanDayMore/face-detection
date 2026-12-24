@@ -61,6 +61,7 @@ class AppState:
         self._cached_detector: Any | None = None
         self._worker_lock = threading.Lock()
         self._aws_lock = threading.Lock()
+        self._last_s3_poll_mono: float = 0.0
         self._local_worker_thread: threading.Thread | None = None
         self.ws: WorkspaceManager = WorkspaceManager(workspace_root or resolve_default_workspace())
         self.queue: JobQueue = JobQueue(self.ws)
@@ -151,32 +152,138 @@ class AppState:
                 return self.aws_session
 
             self.aws_session = self.aws_session.model_copy(
-                update={"status": "prestaging", "region": cfg.region, "updated_at": utc_now_iso()}
+                update={
+                    "status": "prestaging",
+                    "region": cfg.region,
+                    "termination_reason": None,
+                    "updated_at": utc_now_iso(),
+                }
             )
-            syncer = self.get_s3_syncer()
-            if project_id:
-                syncer.prestage_project_for_aws(
-                    self.ws, project_id, source_dataset_id=source_dataset_id
-                )
-            if self.ws.jobs_dir.is_dir():
-                syncer.sync_dir_to_s3(self.ws.jobs_dir, "jobs")
+            try:
+                syncer = self.get_s3_syncer()
+                if project_id:
+                    syncer.prestage_project_for_aws(
+                        self.ws, project_id, source_dataset_id=source_dataset_id
+                    )
+                if self.ws.jobs_dir.is_dir():
+                    syncer.sync_dir_to_s3(self.ws.jobs_dir, "jobs")
 
-            ts_key = os.environ.get(cfg.tailscale_auth_key_env, "").strip()
-            ec2_mgr = self.get_ec2_manager()
-            launched = ec2_mgr.launch_session(
-                project_id=project_id,
-                tailscale_auth_key=ts_key,
-                dry_run=dry_run,
+                ts_key = os.environ.get(cfg.tailscale_auth_key_env, "").strip()
+                ec2_mgr = self.get_ec2_manager()
+                launched = ec2_mgr.launch_session(
+                    project_id=project_id,
+                    tailscale_auth_key=ts_key,
+                    dry_run=dry_run,
+                )
+                self.aws_session = launched
+                return launched
+            except Exception as exc:
+                self.aws_session = self.aws_session.model_copy(
+                    update={
+                        "status": "error",
+                        "termination_reason": str(exc)[:300],
+                        "updated_at": utc_now_iso(),
+                    }
+                )
+                raise
+
+    def dispatch_or_sync_aws_job(self, job: JobSpec) -> None:
+        """Sync newly queued AWS job/inputs to S3 and auto-launch EC2 Spot if configured."""
+        if (
+            job.target != JobTarget.AWS
+            or not self.aws_config.enabled
+            or not self.aws_config.s3_bucket.strip()
+        ):
+            return
+        if self.aws_session.status in {"booting", "running"} and self.aws_session.instance_id:
+            syncer = self.get_s3_syncer()
+            syncer.prestage_project_for_aws(
+                self.ws, job.project_id, source_dataset_id=job.source_dataset_id
             )
-            self.aws_session = launched
-            return launched
+            pending_f = self.ws.jobs_dir / "pending" / f"{job.job_id}.json"
+            if pending_f.is_file():
+                syncer.upload_file(pending_f, f"jobs/pending/{job.job_id}.json")
+            return
+        if self.aws_config.auto_launch_ec2:
+            self.prestage_and_launch_aws(
+                project_id=job.project_id,
+                source_dataset_id=job.source_dataset_id,
+            )
+
+    def sync_s3_queue_and_runs_throttled(self, min_interval_sec: float = 4.0) -> None:
+        """Pull updated AWS job states & lightweight DFL run progress from S3 into local workspace."""
+        if not self.aws_config.enabled or not self.aws_config.s3_bucket.strip():
+            return
+        now_mono = time.monotonic()
+        if (now_mono - self._last_s3_poll_mono) < min_interval_sec:
+            return
+        has_active_session = self.aws_session.status in {"booting", "running", "flushing"}
+        aws_jobs = [
+            j
+            for j in self.queue.list_jobs()
+            if j.target == JobTarget.AWS and j.status.value in {"pending", "running"}
+        ]
+        if not has_active_session and not aws_jobs:
+            return
+
+        self._last_s3_poll_mono = now_mono
+        try:
+            syncer = self.get_s3_syncer()
+            for folder in ("running", "completed", "failed"):
+                syncer.sync_s3_to_dir(f"jobs/{folder}", self.ws.jobs_dir / folder)
+
+            # Prune local pending/running duplicates once a job advances in S3
+            done_ids = {
+                p.stem
+                for folder in ("completed", "failed")
+                if (self.ws.jobs_dir / folder).is_dir()
+                for p in (self.ws.jobs_dir / folder).glob("*.json")
+            }
+            running_ids = {
+                p.stem
+                for p in (self.ws.jobs_dir / "running").glob("*.json")
+            } if (self.ws.jobs_dir / "running").is_dir() else set()
+
+            pending_dir = self.ws.jobs_dir / "pending"
+            if pending_dir.is_dir():
+                for jid in done_ids | running_ids:
+                    (pending_dir / f"{jid}.json").unlink(missing_ok=True)
+            running_dir = self.ws.jobs_dir / "running"
+            if running_dir.is_dir():
+                for jid in done_ids:
+                    (running_dir / f"{jid}.json").unlink(missing_ok=True)
+
+            # Pull lightweight run progress / Stage 1 outputs for touched projects
+            touched_projects = {(j.project_id, j.training_run_id) for j in aws_jobs}
+            for pid, rid in touched_projects:
+                syncer.pull_lightweight_results(
+                    self.ws, pid, training_run_id=rid, include_final_videos=False
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Throttled S3 queue/run sync skipped: %s", exc)
 
     def get_aws_status(self) -> AWSSessionState:
-        """Return live EC2 session state enriched with PHP/USD cost and Tailscale GPU telemetry."""
+        """Return live EC2 session state enriched with EC2 state, S3 sync, PHP/USD cost & Tailscale GPU telemetry."""
+        self.sync_s3_queue_and_runs_throttled()
         session = self.aws_session
         if session.instance_id and session.status in {"booting", "running", "flushing"}:
             ec2_mgr = self.get_ec2_manager()
             session = ec2_mgr.refresh_session_cost(session)
+            ec2_state = ec2_mgr.describe_instance_state(session.instance_id)
+            if ec2_state == "running" and session.status == "booting":
+                session = session.model_copy(update={"status": "running"})
+            elif ec2_state in {"shutting-down", "terminated", "stopped"}:
+                self.sync_s3_queue_and_runs_throttled(min_interval_sec=0.0)
+                session = session.model_copy(
+                    update={
+                        "status": "terminated",
+                        "active_job_id": None,
+                        "termination_reason": session.termination_reason or f"ec2_{ec2_state}",
+                    }
+                )
+                self.aws_session = session
+                return self.aws_session
+
             ts_client = self.get_tailscale_client()
             if ts_client is not None:
                 try:

@@ -449,6 +449,8 @@ class AWSBatchWorker(PipelineWorker):
                 message=f"Starting {job.job_type.value}",
             )
 
+        last_s3_prog_ts = 0.0
+
         def on_progress(
             pct: float,
             cur_chunk: int,
@@ -458,6 +460,7 @@ class AWSBatchWorker(PipelineWorker):
             fps: float,
             msg: str,
         ) -> None:
+            nonlocal last_s3_prog_ts
             self.queue.update_progress(
                 job,
                 progress=pct,
@@ -476,6 +479,24 @@ class AWSBatchWorker(PipelineWorker):
                     fps=fps,
                     message=msg,
                 )
+            now_mono = time.monotonic()
+            if now_mono - last_s3_prog_ts >= 8.0:
+                last_s3_prog_ts = now_mono
+                running_f = self.ws.jobs_dir / "running" / f"{job.job_id}.json"
+                if running_f.is_file():
+                    self.s3_syncer.upload_file(running_f, f"jobs/running/{job.job_id}.json")
+                if job.training_run_id:
+                    run_f = (
+                        self.ws.project_dir(job.project_id)
+                        / "training_runs"
+                        / job.training_run_id
+                        / "run.json"
+                    )
+                    if run_f.is_file():
+                        self.s3_syncer.upload_file(
+                            run_f,
+                            f"projects/{job.project_id}/training_runs/{job.training_run_id}/run.json",
+                        )
 
         try:
             self.sync_project_inputs_from_s3(job.project_id)
