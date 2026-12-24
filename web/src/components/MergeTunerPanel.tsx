@@ -26,7 +26,7 @@ interface MergeTunerPanelProps {
   index: TracksIndex | null;
   runs: TrainingRunMeta[];
   trimWindow: TrimWindow | null;
-  colabOnline: boolean;
+  awsOnline: boolean;
   onQueueFinalRender: (
     target: JobTarget,
     assignments: TrackSwapAssignment[],
@@ -41,7 +41,7 @@ export function MergeTunerPanel({
   index,
   runs,
   trimWindow,
-  colabOnline,
+  awsOnline,
   onQueueFinalRender,
   onOpenJobs,
 }: MergeTunerPanelProps) {
@@ -59,7 +59,7 @@ export function MergeTunerPanel({
     readyRuns[0]?.track_id ?? activeTracks[0]?.track_id ?? 1,
   );
   const [vfx, setVfx] = useState<VFXBlendConfig>({ ...DEFAULT_VFX_CONFIG });
-  const [target, setTarget] = useState<JobTarget>(colabOnline ? "colab" : "local");
+  const [target, setTarget] = useState<JobTarget>(awsOnline ? "aws" : "local");
   const [previews, setPreviews] = useState<MergePreviewItem[]>([]);
   const [activeIdx, setActiveIdx] = useState(0);
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -111,7 +111,7 @@ export function MergeTunerPanel({
     ];
   };
 
-  const handleRenderSamples = async (runOnColab: boolean) => {
+  const handleRenderSamples = async (runOnAws: boolean) => {
     const assigns = buildAssignments();
     if (assigns.length === 0) {
       setError("Complete at least one Real DeepFaceLab (.dfm) training run in Step 2 first.");
@@ -126,8 +126,8 @@ export function MergeTunerPanel({
         vfx_config: vfx,
         trim_window: trimWindow,
         num_samples: 6,
-        target: runOnColab ? "colab" : "local",
-        sync: !runOnColab,
+        target: runOnAws ? "aws" : "local",
+        sync: !runOnAws,
       });
       if (res.mode === "sync" && res.previews) {
         setPreviews(res.previews);
@@ -135,7 +135,7 @@ export function MergeTunerPanel({
         setCacheBust((v) => v + 1);
         setStatusMsg(`Rendered ${res.previews.length} tuned VFX + LaMa sample frame(s).`);
       } else {
-        setStatusMsg("Queued sample preview render on Colab Pro — refresh previews when job finishes.");
+        setStatusMsg("Queued sample preview render on AWS EC2 GPU — refresh previews when job finishes.");
         onOpenJobs();
       }
     } catch (err: unknown) {
@@ -276,7 +276,7 @@ export function MergeTunerPanel({
             className="py-1.5 px-2.5 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-45 border border-studio-border text-slate-100 font-medium text-xs inline-flex items-center justify-center gap-1"
           >
             <Zap className="w-3.5 h-3.5 text-amber-400" />
-            Preview on Colab GPU
+            Preview on AWS EC2 GPU
           </button>
         </div>
       </section>
@@ -511,7 +511,7 @@ export function MergeTunerPanel({
             onChange={(e) => setTarget(e.target.value as JobTarget)}
             className="bg-studio-bg border border-studio-border rounded px-2 py-2 text-xs text-slate-100"
           >
-            <option value="colab">Colab Pro GPU</option>
+            <option value="aws">AWS EC2 (GPU Spot)</option>
             <option value="local">Local CPU</option>
           </select>
           <button

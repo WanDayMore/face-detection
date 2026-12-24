@@ -28,7 +28,7 @@ interface SwapConfiguratorPanelProps {
   index: TracksIndex | null;
   referenceSets: ReferenceSetMeta[];
   swapperBackends: SwapperBackendInfo[];
-  colabOnline: boolean;
+  awsOnline: boolean;
   onUploadReferenceSet: (name: string, files: File[]) => Promise<void>;
   onReanalyzeReferenceSet: (refSetId: string) => Promise<void>;
   onDeleteReferenceSet: (refSetId: string) => Promise<void>;
@@ -46,7 +46,7 @@ export function SwapConfiguratorPanel({
   index,
   referenceSets,
   swapperBackends,
-  colabOnline,
+  awsOnline,
   onUploadReferenceSet,
   onReanalyzeReferenceSet,
   onDeleteReferenceSet,
@@ -139,7 +139,7 @@ export function SwapConfiguratorPanel({
     try {
       await onQueueStage2Swap(target, check.enabled, stage2Cfg);
       setActionIsError(false);
-      setActionMsg(`Queued Stage 2 swap job on ${target === "colab" ? "Colab Pro GPU" : "Local CPU"}.`);
+      setActionMsg(`Queued Stage 2 swap job on ${target === "aws" ? "AWS EC2 (GPU Spot)" : "Local (CPU · ₱0)"}.`);
     } catch (err: unknown) {
       setActionIsError(true);
       setActionMsg(err instanceof Error ? err.message : String(err));
@@ -417,11 +417,11 @@ export function SwapConfiguratorPanel({
           <button
             type="button"
             disabled={submitting}
-            onClick={() => handleQueueSwap("colab")}
+            onClick={() => handleQueueSwap("aws")}
             className="flex-1 py-2 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            Swap on Colab GPU {!colabOnline ? "(Queue)" : ""}
+            Swap on AWS EC2 {!awsOnline ? "(Auto-Boot)" : ""}
           </button>
           <button
             type="button"
@@ -430,14 +430,14 @@ export function SwapConfiguratorPanel({
             className="py-2 px-3 rounded-lg bg-studio-card hover:bg-slate-800 border border-studio-border text-slate-200 font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
           >
             <Cpu className="w-3.5 h-3.5" />
-            Local CPU
+            Local (CPU · ₱0)
           </button>
         </div>
 
         <div className="grid grid-cols-2 gap-2 pt-1">
           <button
             type="button"
-            onClick={() => onQueueRenderQa(colabOnline ? "colab" : "local")}
+            onClick={() => onQueueRenderQa(awsOnline ? "aws" : "local")}
             className="py-1.5 px-2.5 rounded-lg bg-studio-bg hover:bg-slate-800 border border-studio-border text-slate-300 inline-flex items-center justify-center gap-1.5"
           >
             <Film className="w-3.5 h-3.5 text-sky-400" />
@@ -455,7 +455,7 @@ export function SwapConfiguratorPanel({
             </select>
             <button
               type="button"
-              onClick={() => onQueueExportFaceset(colabOnline ? "colab" : "local", facesetSize)}
+              onClick={() => onQueueExportFaceset(awsOnline ? "aws" : "local", facesetSize)}
               className="flex-1 py-1.5 px-2 rounded-lg bg-studio-bg hover:bg-slate-800 border border-studio-border text-slate-300 inline-flex items-center justify-center gap-1"
             >
               <Database className="w-3.5 h-3.5 text-violet-400" />

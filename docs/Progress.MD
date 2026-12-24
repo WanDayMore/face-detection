@@ -520,3 +520,108 @@
 - [x] Build dedicated `web/src/components/ClassificationsPanel.tsx` (`Subject Profiles` dossier with probability bars + clickable `AttireSpan`s + Body Exposure Matrix + Wardrobe Inventory, `Live Frame Inspector`, `Tag & Attire Explorer`, and JSON export)
 - [x] Upgrade `MultiTrackTimeline.tsx` (Scene Attire Observation Lane), `VideoCanvasPlayer.tsx` (6 independent overlay layer toggles + 106-pt contour & body/clothes/HUD canvas rendering), `TrackInspectorPanel.tsx` (summary chips + jump to full classification), and `ReviewStudio.tsx`
 - [x] **Unit / Type / Build Tests**: `vitest run` (`web/src/utils/__tests__/classifications.test.ts`), `npx tsc --noEmit`, `npm run build`, full Python `pytest -v tests/` & `ruff check` (0 errors), and update `walkthrough.md`
+
+---
+
+# V4 Roadmap: Ephemeral AWS EC2 (`ap-northeast-2` Seoul) + S3 + Tailscale Encrypted Tunnel & 90–95%+ GPU Parallelization
+
+## Phase 19: AWS Config, Pre-Flight Quota/AZ Checker, S3 Resumable Storage & Golden AMI Builder (`face_pipeline/cloud/`, `infra/aws/`)
+
+### Subphase 19.1 — AWS Config Schema, Pre-Flight Validator & S3 Workspace Sync Engine (`aws_config.py`, `preflight.py`, `s3_sync.py`)
+- [x] Add `AWSConfig` (`region="ap-northeast-2"`, regional fallbacks `ap-northeast-1` / `ap-southeast-1`, 5-tier GPU Spot cascade `g6.2xlarge -> g6.xlarge -> g4dn.2xlarge -> g5.2xlarge -> opt-in On-Demand`, `max_session_budget_php`, `php_per_usd`, `idle_terminate_sec=120`, `s3_bucket`, `golden_ami_id`, `tailscale_auth_key_env`) and `AWSSessionState` to `face_pipeline/config.py` & `schemas.py`
+- [x] Implement `face_pipeline/cloud/preflight.py` querying AWS Service Quotas (`L-3819A6DF` Spot G/VT vCPUs & `L-DB2E81BA` On-Demand), `ec2:DescribeInstanceTypeOfferings` per AZ, `ec2:DescribeSpotPriceHistory` (returning live USD & PHP hourly rates), and dynamic SSM DLAMI resolution (`/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-amazon-linux-2023/latest/ami-id` + Ubuntu 22.04 & Proprietary fallbacks)
+- [x] Implement `face_pipeline/cloud/s3_sync.py` (`S3WorkspaceSyncer` using `boto3` parallel multipart transfers, ETag/size skip, **Pre-Stage-Before-Boot** local-to-S3 uploader, non-blocking background checkpoint mirror, and selective lightweight pull so multi-GB raw checkpoints never incur `$0.126/GB` internet egress)
+- [x] **Unit Tests** (`tests/test_v4_aws_storage_and_preflight.py`): `AWSConfig` validation, PHP cost math, 5-tier cascade selection under 4-vCPU vs 8-vCPU quotas, mocked `boto3` Service Quotas / SSM / AZ Spot history parsing, and `S3WorkspaceSyncer` ETag skip + atomic sync
+- [x] **Smoke Test**: Run `S3WorkspaceSyncer` against a mocked S3 client staging a project video, `track_edits.json`, and `models_cache/`
+- [x] **Integration Test**: Verify Pre-Stage-Before-Boot uploads only changed files and pulls back lightweight `tracks_index.json`, `observations.json`, `previews/`, and `model.dfm`
+
+### Subphase 19.2 — Golden AMI Builder, Least-Privilege IAM & S3 Lifecycle Provisioning (`infra/aws/`)
+- [x] Create `infra/aws/iam_worker_policy.json` (least-privilege IAM Instance Profile scoped to the configured S3 bucket, self-tagged `ec2:TerminateInstances`, and CloudWatch metric alarm permissions) and `infra/aws/s3_lifecycle.json` (S3 V2 `Filter` lifecycle expiring transient raw/chunk scratch after 14 days while retaining `models_cache/` and final `.dfm`/MP4 outputs)
+- [x] Create `infra/aws/build_golden_ami.sh` targeting `Deep Learning Base OSS Nvidia Driver GPU AMI (AL2023)` (with `--os ubuntu22` fallback flag): installs NVENC-enabled `ffmpeg` (verified via `ffmpeg -encoders | grep h264_nvenc`), lean `face_pipeline[colab]`, isolated Micromamba `dfl` env (`python=3.10`, `tensorflow[and-cuda]==2.15.1`, `numpy<2.0`, `onnx==1.16.2`), `iperov/DeepFaceLab`, `tailscale`, and NVMe mount helper
+- [x] Create `infra/aws/setup_aws_infra.py` (CLI helper to provision S3 bucket + V2 lifecycle, IAM role/instance profile, **0-inbound-rule** Security Group, and trigger Golden AMI snapshot creation via dynamic SSM base AMI lookup)
+- [x] **Unit Tests** (`tests/test_v4_infra_scripts.py`): Validate JSON policy syntax (`iam_worker_policy.json`, `s3_lifecycle.json`), shell script syntax/checks (`build_golden_ami.sh`), SSM parameter path constants (asserting zero deprecated `"Single CUDA"` references), and mocked `setup_aws_infra.py` dry-run
+- [x] **Smoke Test**: Run `setup_aws_infra.py --dry-run --region ap-northeast-2` verifying resolved SSM path, 0-inbound Security Group spec, and S3 V2 lifecycle payload
+- [x] **Integration Test**: Verify `setup_aws_infra.py` idempotency against mocked `boto3` EC2/S3/IAM/SSM clients
+
+---
+
+## Phase 20: Ephemeral EC2 Spot Orchestrator, IMDSv2 Spot Watchdog & 3-Layer Zero-Orphan Auto-Termination (`face_pipeline/cloud/`)
+
+### Subphase 20.1 — AZ-Aware Multi-Tier Spot EC2 Manager (`ec2_manager.py`)
+- [x] Implement `face_pipeline/cloud/ec2_manager.py` (`EC2ComputeManager`): launches ephemeral GPU instances via modern `ec2:RunInstances` with `InstanceMarketOptions={"MarketType": "spot", ...}`, cascading automatically across eligible AZs & tiers (`g6.2xlarge -> g6.xlarge -> g4dn.2xlarge -> g5.2xlarge -> opt-in On-Demand`) on `InsufficientInstanceCapacity`
+- [x] Configure `InstanceInitiatedShutdownBehavior="terminate"`, `DeleteOnTermination=True` on EBS, `MetadataOptions={"HttpTokens": "required"}` (IMDSv2), `0` public inbound Security Group, project/session tags (`face-pipeline:ephemeral=true`), and `user-data` script mounting local 225–450 GB NVMe + joining Tailscale ephemerally
+- [x] Attach CloudWatch dead-man's-switch alarm (`arn:aws:automate:<region>:ec2:terminate` on `CPUUtilization < 5%` for 15 minutes) and implement tag-based orphan scanner + `terminate_instance()` / `cleanup_orphans()`
+- [x] **Unit Tests** (`tests/test_v4_ec2_manager.py`): 5-tier Spot fallback cascade when `g6.2xlarge` returns `InsufficientInstanceCapacity`, opt-in On-Demand guard (blocked by default), `DeleteOnTermination=True` & 0-inbound SG enforcement, CloudWatch alarm ARN formatting per region, and orphan cleanup
+- [x] **Smoke Test**: Dry-run `EC2ComputeManager.launch_session()` against mocked `boto3` verifying generated `user-data` script (NVMe mount + ephemeral `tailscale up` + worker launch)
+- [x] **Integration Test**: Simulate full launch → live PHP cost tracking → graceful terminate → CloudWatch alarm deletion lifecycle
+
+### Subphase 20.2 — IMDSv2 2-Minute Spot Interruption, Idle & PHP Budget Watchdog (`spot_watchdog.py`)
+- [x] Implement `face_pipeline/cloud/spot_watchdog.py` (`SpotAndBudgetWatchdog`): acquires IMDSv2 session token (`PUT /latest/api/token`) and polls `/latest/meta-data/spot/instance-action` every 5s, monitors 2-minute idle timeout, and enforces hard per-session **Max PHP Budget / Max Hours Cap**
+- [x] On any trigger (Spot 2-min notice, PHP budget cap, idle timeout, or user Cancel), invoke registered graceful checkpoint callback (flushing Stage 1/DFL/Stage 2 state to S3), mark job `paused`/`cancelled`/`completed`, and execute self-termination (`ec2:TerminateInstances` + `shutdown -h now`)
+- [x] **Unit Tests** (`tests/test_v4_spot_watchdog.py`): IMDSv2 token acquisition + 200 interruption notice trigger, PHP budget cap trip calculation, 2-min idle trigger, and guaranteed checkpoint-before-terminate ordering
+- [x] **Smoke Test**: Run watchdog loop against a local mock IMDSv2 HTTP server returning `404` then `200` Spot termination JSON
+- [x] **Integration Test**: Verify interrupted DFL/Stage 1 runner flushes atomic checkpoint to S3 and invokes self-termination within <5s of mocked Spot notice
+
+---
+
+## Phase 21: Encrypted Ephemeral Tailscale Control Tunnel & Batch-Chaining AWS Worker (`face_pipeline/cloud/tailscale_agent.py`, `worker.py`)
+
+### Subphase 21.1 — WireGuard-Bound Telemetry, Log Streaming & Cancel Daemon (`tailscale_agent.py`)
+- [x] Implement `face_pipeline/cloud/tailscale_agent.py` binding strictly to the `tailscale0` WireGuard interface (`:8765`, never `0.0.0.0`): exposes `GET /telemetry` (`nvidia-smi` GPU %, VRAM used/total, temp, power, active job/step/FPS, live PHP/USD cost), `GET /logs/stream` (live SSE `driver.log`), `GET /preview/latest` (NVMe preview PNG), `POST /cancel` (graceful checkpoint + terminate), and `POST /terminate`
+- [x] Implement local `TailscaleWorkerClient` (auto-discovers ephemeral `fp-gpu-<session_id>` peer IP via `tailscale status --json` or S3 session beacon, proxies telemetry/SSE logs/cancel requests securely over WireGuard)
+- [x] **Unit Tests** (`tests/test_v4_tailscale_agent.py`): Strict non-public bind address check, `nvidia-smi` CSV parser, live PHP cost accumulator, `/telemetry` & `/cancel` HTTP endpoints, and `tailscale status --json` peer discovery
+- [x] **Smoke Test**: Start `TailscaleAgent` on `127.0.0.1` in test mode and verify `/telemetry`, `/logs/stream`, and `/cancel` responses
+- [x] **Integration Test**: Verify `/cancel` triggers graceful checkpoint callback and signals worker loop exit cleanly
+
+### Subphase 21.2 — Batch-Chaining S3 + NVMe AWS Headless Worker (`face_pipeline/worker.py`, `cli.py`)
+- [x] Upgrade `face_pipeline/worker.py` and `face-pipeline worker --backend aws` to claim and execute **all queued `aws` jobs back-to-back** in a single EC2 session (Stage 1 → DFL Train → Merge Preview → Stage 2 Swap) on `/mnt/nvme_scratch`, syncing models/inputs from S3 (`$0/GB`), streaming progress via S3 + Tailscale agent, and triggering immediate self-termination once the queue drains
+- [x] **Unit Tests** (`tests/test_v4_aws_worker.py`): Multi-job batch chaining order, S3 pre-stage pull & selective result push, and immediate self-terminate trigger on empty queue or cancel
+- [x] **Smoke Test**: Execute `face-pipeline worker --backend aws --once` against mocked S3 + NVMe scratchpad
+- [x] **Integration Test**: Run chained Stage 1 + Stage 2 jobs through AWS worker mode verifying zero idle wait between jobs and clean post-batch self-termination hook
+
+---
+
+## Phase 22: 90–95%+ GPU Parallelization Across Stage 1, DFL & Stage 2 (`face_pipeline/stage1/`, `dfl/`, `stage2/`)
+
+### Subphase 22.1 — Parallelized Stage 1 Keyframe Pool, Batched Crops & Async QA Annotation (`stage1/`)
+- [x] Parallelize `BodySceneAnalyzer._compute_keyframe()` (`face_pipeline/stage1/body_scene_analyzer.py`) using a `ThreadPoolExecutor` so CPU MediaPipe Pose & Hands execute **concurrently** with GPU SegFormer Clothes & NudeNet ONNX
+- [x] Batch multi-face `2d106det` / `FairFace` crops where supported and offload `draw_frame_annotations()` into a background CPU worker thread ahead of `AsyncVideoWriter` NVENC so the GPU starts frame `N+1` immediately
+- [x] **Unit Tests** (`tests/test_v4_stage1_parallel.py`): Verify bit-identical `FrameRecord` / `ProjectObservationsReport` output between serial and parallel Stage 1 execution, FIFO QA frame ordering, and exception propagation from background annotation threads
+- [x] **Smoke Test**: Run parallelized `Stage1Runner` on synthetic video with `scene_analysis_interval=3` and `render_annotated_qa=True`
+- [x] **Integration Test**: Confirm concurrent CPU+GPU keyframe execution achieves measurable wall-clock speedup on simulated latency stubs with zero race conditions
+
+### Subphase 22.2 — `g6.2xlarge` NVMe DFL & Stage 2 Throughput Tuning (`dfl/`, `stage2/`)
+- [x] Wire async S3 checkpoint/preview/`.dfm` mirroring directly into `dfl_headless_driver.py` / `DFLTrainerRunner` and `Stage2Runner` when running on EC2 NVMe (`/mnt/nvme_scratch`), keeping GPU loops 100% non-blocking
+- [x] Verify VRAM batch auto-scaling across all 4 cascade GPUs (`g6.2xlarge` L4 24 GB `batch_size=12`, `g6.xlarge` L4 24 GB `batch_size=12`, `g4dn.2xlarge` T4 16 GB `batch_size=8`, `g5.2xlarge` A10G 24 GB `batch_size=12`) and dual-NVENC hardware encoding
+- [x] **Unit / Smoke / Integration Tests** (`tests/test_v4_gpu_saturation.py`): Verify NVMe mount resolution, async S3 checkpoint mirror on mocked S3, and batch auto-scaling across L4 / T4 / A10G VRAM tiers
+
+---
+
+## Phase 23: FastAPI AWS Cloud Routes, Pre-Stage-Before-Boot & Colab Retirement (`server/`)
+
+### Subphase 23.1 — `/api/aws/*` Control Plane Routes & `JobTarget` Migration (`server/routes/aws.py`, `state.py`, `schemas.py`)
+- [x] Migrate `JobTarget` to `"local" | "aws" | "any"` (accepting legacy `"colab"` transparently as an alias for `"aws"` when reading old job JSONs) and remove Colab notebook worker assumptions from `server/state.py` & `server/routes/workspace.py`
+- [x] Create `server/routes/aws.py` exposing: `GET /api/aws/config`, `PUT /api/aws/config`, `GET /api/aws/preflight` (quotas + live Seoul/Tokyo/Singapore Spot USD & PHP rates), `POST /api/aws/launch` (Pre-Stage-to-S3 → launch Spot cascade), `GET /api/aws/status` (live EC2 + Tailscale GPU %/VRAM/PHP cost telemetry), `GET /api/aws/logs/stream` (SSE proxy over Tailscale), `POST /api/aws/cancel-and-terminate`, and `POST /api/aws/cleanup-orphans`
+- [x] Auto-trigger **Pre-Stage-Before-Boot + EC2 Launch** when queuing an `aws` job if `auto_launch_ec2=True` and no instance is running
+- [x] **Unit Tests** (`tests/test_v4_api_aws.py`): All `/api/aws/*` routes with mocked `EC2ComputeManager`, `S3WorkspaceSyncer`, and `TailscaleWorkerClient`, legacy `"colab"` job JSON compatibility, and HTTP 400 budget/quota validation
+- [x] **Smoke Test**: Boot FastAPI `create_app()` and verify `/api/aws/config`, `/api/aws/status`, and `/api/workspace` payloads
+- [x] **Integration Test**: Full API flow: update AWS config → preflight check → enqueue `aws` job → auto pre-stage to S3 → Spot launch → live telemetry → cancel-and-terminate
+
+---
+
+## Phase 24: React AWS Cloud Compute Studio UI & Full V4 E2E Verification (`web/`, `tests/`, `docs/`)
+
+### Subphase 24.1 — AWS Cloud Compute Header Bar, Drawer & Full Colab UI Replacement (`web/src/`)
+- [x] Remove all Colab badges, copy, and `colab` target buttons across `App.tsx`, `ReviewStudio.tsx`, `TrainingStudioPanel.tsx`, `MergeTunerPanel.tsx`, `SwapConfiguratorPanel.tsx`, and `JobMonitorDrawer.tsx`, replacing them cleanly with **`Local (CPU · ₱0)`** vs. **`AWS EC2 (GPU Spot)`**
+- [x] Build `web/src/components/AWSComputeBar.tsx` and `web/src/components/AWSComputeDrawer.tsx`:
+  - Live EC2 status pill (`Stopped ₱0/hr` / `Pre-Staging S3…` / `Booting Spot…` / `Running g6.2xlarge · 94% GPU` / `Flushing & Terminating…`)
+  - Live **PHP & USD Session Cost Meter**, **GPU % & VRAM Gauges**, and **Tailscale Tunnel Latency Pill**
+  - AWS Region selector (`ap-northeast-2` Seoul / `ap-northeast-1` Tokyo / `ap-southeast-1` Singapore), Spot Cascade / On-Demand Fallback toggle, **Max Session Budget (PHP)** input, Pre-Flight Quota & Live Spot Price check button, live streaming `driver.log` viewer, and red **Checkpoint & Terminate Now** emergency kill switch
+- [x] **Unit / Type Tests**: `web/src/utils/__tests__/awsCompute.test.ts` (PHP cost formatting, budget warning thresholds, instance tier labels) + `npx tsc --noEmit` + `npx vitest run`
+- [x] **Smoke Test**: `npm run build` compiles cleanly into `web/dist/` with zero remaining Colab UI strings
+
+### Subphase 24.2 — Full Mocked V4 AWS E2E Regression & Release Readiness (`tests/test_v4_aws_e2e.py`, `docs/`)
+- [x] Implement `tests/test_v4_aws_e2e.py`: Pre-Flight Quota Check → Pre-Stage to S3 (₱0) → AZ-Aware Spot Cascade Launch (`g6.2xlarge` fallback test) → Tailscale Telemetry & Live Log Stream → Parallelized Stage 1 + DFL Train + IMDSv2 2-Min Spot Interruption Checkpoint Resume → Stage 2 NVENC Render → Self-Termination & Orphan Check
+- [x] Run full Python regression suite (`pytest -v tests/` + `ruff check face_pipeline server tests`) — 100% pass, 0 errors
+- [x] Run full Frontend suite (`vitest run` + `tsc --noEmit` + `vite build`) — 0 errors
+- [x] Update `README.md` (AWS setup & Golden AMI build guide replacing Colab instructions) and `walkthrough.md`

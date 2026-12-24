@@ -15,6 +15,7 @@ from typing import Literal
 import cv2
 import numpy as np
 
+from face_pipeline.cloud.s3_sync import AsyncS3CheckpointSyncer, S3WorkspaceSyncer
 from face_pipeline.config import Stage2Config, resolve_onnx_providers
 from face_pipeline.dense.landmarker import DenseFaceLandmarker
 from face_pipeline.models.registry import ModelRegistry
@@ -103,6 +104,7 @@ class Stage2Runner:
         custom_swapper: BaseFaceSwapper | None = None,
         detector: InsightFaceDetector | None = None,
         landmarker: DenseFaceLandmarker | None = None,
+        s3_syncer: S3WorkspaceSyncer | None = None,
     ) -> None:
         self.ws = workspace
         self.device = device
@@ -110,6 +112,17 @@ class Stage2Runner:
         self._custom_swapper = custom_swapper
         self._custom_detector = detector
         self._custom_landmarker = landmarker
+        self._s3_syncer = s3_syncer
+
+    def _resolve_s3_mirror(self) -> AsyncS3CheckpointSyncer | None:
+        syncer = self._s3_syncer
+        if syncer is None:
+            bucket = os.environ.get("FACE_PIPELINE_S3_BUCKET", "").strip()
+            if bucket:
+                prefix = os.environ.get("FACE_PIPELINE_S3_PREFIX", "face-pipeline").strip()
+                region = os.environ.get("FACE_PIPELINE_AWS_REGION", "ap-northeast-2").strip()
+                syncer = S3WorkspaceSyncer(bucket=bucket, prefix=prefix, region=region)
+        return AsyncS3CheckpointSyncer(syncer) if syncer is not None else None
 
     def _get_optional_landmarker(self) -> DenseFaceLandmarker | None:
         if self._custom_landmarker is not None:
@@ -678,6 +691,19 @@ class Stage2Runner:
             manifest.swapped_output_rel_path = "stage2/output_swapped.mp4"
             manifest.stage2_status = "completed"
             self.ws.save_project(manifest)
+            s3_mirror = self._resolve_s3_mirror()
+            if s3_mirror is not None:
+                try:
+                    s3_mirror.enqueue_file(
+                        out_mp4, f"projects/{project_id}/stage2/output_swapped.mp4"
+                    )
+                    s3_mirror.enqueue_file(
+                        self.ws.project_manifest_path(project_id),
+                        f"projects/{project_id}/project.json",
+                    )
+                    s3_mirror.flush()
+                finally:
+                    s3_mirror.close()
             return out_mp4
         except Exception:
             if writer is not None:

@@ -12,6 +12,9 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from face_pipeline.cloud.s3_sync import S3WorkspaceSyncer
+from face_pipeline.cloud.spot_watchdog import SpotAndBudgetWatchdog
+from face_pipeline.cloud.tailscale_agent import TailscaleAgent, detect_tailscale_ipv4
 from face_pipeline.config import (
     FacesetExportConfig,
     Stage1Config,
@@ -42,7 +45,7 @@ from face_pipeline.storage import (
     WorkspaceManager,
 )
 from face_pipeline.video import probe_video
-from face_pipeline.worker import PipelineWorker
+from face_pipeline.worker import AWSBatchWorker, PipelineWorker
 
 app = typer.Typer(
     name="face-pipeline",
@@ -95,12 +98,16 @@ def serve(
 def run_worker(
     workspace: Annotated[
         Path | None,
-        typer.Option("--workspace", "-w", help="Shared Drive/local workspace path."),
+        typer.Option("--workspace", "-w", help="Shared Drive/local or NVMe scratch workspace path."),
     ] = None,
+    backend: Annotated[
+        str,
+        typer.Option("--backend", help="Worker backend: local or aws (batch-chaining S3+NVMe)."),
+    ] = "local",
     target: Annotated[
-        JobTarget,
-        typer.Option("--target", help="Queue target: colab, local, or any."),
-    ] = JobTarget.COLAB,
+        str,
+        typer.Option("--target", help="Queue target: aws, local, or any (legacy 'colab' aliases to 'aws')."),
+    ] = "aws",
     device: Annotated[
         str,
         typer.Option("--device", help="Execution device: auto, cpu, or cuda."),
@@ -111,9 +118,82 @@ def run_worker(
         bool,
         typer.Option("--once", help="Process at most one pending job and exit."),
     ] = False,
+    s3_bucket: Annotated[str, typer.Option("--s3-bucket", help="S3 bucket for --backend aws.")] = "",
+    s3_prefix: Annotated[str, typer.Option("--s3-prefix", help="S3 prefix for --backend aws.")] = "face-pipeline",
+    region: Annotated[str, typer.Option("--region", help="AWS region for --backend aws.")] = "ap-northeast-2",
+    session_id: Annotated[str, typer.Option("--session-id", help="Ephemeral AWS session ID.")] = "",
+    tailscale_port: Annotated[int, typer.Option("--tailscale-port")] = 8765,
+    auto_terminate: Annotated[
+        bool,
+        typer.Option("--auto-terminate/--no-auto-terminate", help="Self-terminate EC2 when AWS queue drains."),
+    ] = True,
 ) -> None:
-    """Start a headless polling worker (used in Google Colab Pro or locally)."""
+    """Start a headless polling worker (Local CPU or Ephemeral AWS EC2 S3+NVMe batch-chainer)."""
     ws_path = (workspace or resolve_default_workspace()).expanduser().resolve()
+    try:
+        resolved_target = JobTarget(target.strip().lower())
+    except ValueError as exc:
+        raise typer.BadParameter(f"Invalid --target {target!r}; choose aws, local, or any.") from exc
+
+    if backend.strip().lower() == "aws":
+        bucket = s3_bucket.strip() or os.environ.get("FACE_PIPELINE_S3_BUCKET", "").strip()
+        if not bucket:
+            raise typer.BadParameter("--s3-bucket (or FACE_PIPELINE_S3_BUCKET) is required for --backend aws.")
+        sid = session_id.strip() or os.environ.get("FACE_PIPELINE_AWS_SESSION_ID", "").strip() or uuid.uuid4().hex[:8]
+        hourly_usd = float(os.environ.get("FACE_PIPELINE_HOURLY_USD", "0.57"))
+        php_per_usd = float(os.environ.get("FACE_PIPELINE_PHP_PER_USD", "58.0"))
+        max_budget_php = float(os.environ.get("FACE_PIPELINE_MAX_BUDGET_PHP", "200.0"))
+        idle_sec = float(os.environ.get("FACE_PIPELINE_IDLE_TERMINATE_SEC", "120"))
+        alarm_name = os.environ.get("FACE_PIPELINE_ALARM_NAME", "").strip() or None
+
+        syncer = S3WorkspaceSyncer(bucket=bucket, prefix=s3_prefix, region=region)
+        watchdog = SpotAndBudgetWatchdog(
+            hourly_usd=hourly_usd,
+            php_per_usd=php_per_usd,
+            max_budget_php=max_budget_php,
+            idle_terminate_sec=idle_sec,
+            region=region,
+            alarm_name=alarm_name,
+            enable_os_shutdown=auto_terminate,
+        )
+        agent: TailscaleAgent | None = None
+        ts_ip = detect_tailscale_ipv4()
+        if ts_ip:
+            agent = TailscaleAgent(
+                bind_host=ts_ip,
+                port=tailscale_port,
+                session_id=sid,
+                hourly_usd=hourly_usd,
+                php_per_usd=php_per_usd,
+                max_budget_php=max_budget_php,
+                on_cancel=lambda: watchdog.trigger_shutdown("user_cancel"),
+                on_terminate=lambda: watchdog.trigger_shutdown("user_cancel", "Immediate terminate"),
+            )
+            agent.start()
+
+        aws_worker = AWSBatchWorker(
+            ws_path,
+            s3_syncer=syncer,
+            session_id=sid,
+            worker_id=worker_id,
+            target=resolved_target,
+            device=_normalize_device(device),
+            poll_interval_sec=poll_interval,
+            watchdog=watchdog,
+            tailscale_agent=agent,
+            auto_terminate_on_drain=auto_terminate,
+        )
+        watchdog.on_checkpoint = lambda _r: aws_worker.push_state_to_s3()
+        watchdog.start()
+        try:
+            ran_jobs = aws_worker.run_batch(once=once)
+            console.print(f"[green]AWS batch session {sid} completed {len(ran_jobs)} job(s).[/green]")
+        finally:
+            watchdog.stop()
+            if agent is not None:
+                agent.stop()
+        return
+
     w = PipelineWorker(
         ws_path,
         worker_id=worker_id,

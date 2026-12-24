@@ -1,28 +1,43 @@
-"""Shared FastAPI application state holding active WorkspaceManager, JobQueue, and local background runner."""
+"""Shared FastAPI application state holding WorkspaceManager, JobQueue, local runner, and V4 AWS controller."""
 
 from __future__ import annotations
 
+import logging
+import os
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from fastapi import Request
 
-from face_pipeline.config import resolve_default_workspace
+from face_pipeline.cloud.ec2_manager import EC2ComputeManager
+from face_pipeline.cloud.preflight import run_aws_preflight
+from face_pipeline.cloud.s3_sync import S3WorkspaceSyncer
+from face_pipeline.cloud.tailscale_agent import TailscaleWorkerClient
+from face_pipeline.config import AWSConfig, resolve_default_workspace
 from face_pipeline.models.registry import ModelRegistry
 from face_pipeline.stage1.detector import InsightFaceDetector
 from face_pipeline.storage import (
+    AWSConfigFile,
+    AWSPreflightReport,
+    AWSSessionState,
     JobQueue,
     JobSpec,
     JobTarget,
     WorkspaceManager,
+    atomic_write_json,
+    read_json_model,
 )
+from face_pipeline.storage.schemas import utc_now_iso
 from face_pipeline.worker import execute_pipeline_job
+
+logger = logging.getLogger(__name__)
 
 
 class AppState:
-    """Mutable control-plane state supporting runtime workspace switching (Local <-> Google Drive)."""
+    """Mutable control-plane state supporting local workspace management & ephemeral AWS EC2 orchestration."""
 
     def __init__(
         self,
@@ -30,17 +45,204 @@ class AppState:
         detector_factory: Callable[[ModelRegistry], Any] | None = None,
         swapper_factory: Callable[[], Any] | None = None,
         dfl_trainer_factory: Callable[[WorkspaceManager], Any] | None = None,
+        ec2_manager_factory: Callable[[AWSConfig], EC2ComputeManager] | None = None,
+        s3_syncer_factory: Callable[[AWSConfig], S3WorkspaceSyncer] | None = None,
+        tailscale_client_factory: Callable[[AWSSessionState, AWSConfig], TailscaleWorkerClient] | None = None,
+        preflight_fn: Callable[[AWSConfig], AWSPreflightReport] | None = None,
     ) -> None:
         self._detector_factory = detector_factory
         self._swapper_factory = swapper_factory
         self._dfl_trainer_factory = dfl_trainer_factory
+        self._ec2_manager_factory = ec2_manager_factory
+        self._s3_syncer_factory = s3_syncer_factory
+        self._tailscale_client_factory = tailscale_client_factory
+        self._preflight_fn = preflight_fn
+
         self._cached_detector: Any | None = None
         self._worker_lock = threading.Lock()
+        self._aws_lock = threading.Lock()
         self._local_worker_thread: threading.Thread | None = None
         self.ws: WorkspaceManager = WorkspaceManager(workspace_root or resolve_default_workspace())
         self.queue: JobQueue = JobQueue(self.ws)
         self.registry: ModelRegistry = ModelRegistry(self.ws.models_dir)
         self.download_status: dict[str, dict[str, Any]] = {}
+        self.aws_config: AWSConfig = self.load_aws_config()
+        self.aws_session: AWSSessionState = AWSSessionState(
+            session_id="idle",
+            status="stopped",
+            region=self.aws_config.region,
+            max_budget_php=self.aws_config.max_session_budget_php,
+        )
+
+    @property
+    def aws_config_path(self) -> Path:
+        return self.ws.root / "aws_config.json"
+
+    def load_aws_config(self) -> AWSConfig:
+        if self.aws_config_path.is_file():
+            try:
+                wrapper = read_json_model(self.aws_config_path, AWSConfigFile)
+                return wrapper.config
+            except (OSError, ValueError) as exc:
+                logger.warning("Failed to load aws_config.json (%s); using defaults.", exc)
+        return AWSConfig()
+
+    def save_aws_config(self, cfg: AWSConfig) -> AWSConfig:
+        wrapper = AWSConfigFile(config=cfg, updated_at=utc_now_iso())
+        atomic_write_json(self.aws_config_path, wrapper)
+        self.aws_config = cfg
+        if self.aws_session.status in {"stopped", "terminated", "error"}:
+            self.aws_session = self.aws_session.model_copy(
+                update={
+                    "region": cfg.region,
+                    "max_budget_php": cfg.max_session_budget_php,
+                    "updated_at": utc_now_iso(),
+                }
+            )
+        return cfg
+
+    def get_ec2_manager(self) -> EC2ComputeManager:
+        if self._ec2_manager_factory is not None:
+            return self._ec2_manager_factory(self.aws_config)
+        return EC2ComputeManager(self.aws_config)
+
+    def get_s3_syncer(self) -> S3WorkspaceSyncer:
+        if self._s3_syncer_factory is not None:
+            return self._s3_syncer_factory(self.aws_config)
+        return S3WorkspaceSyncer(
+            bucket=self.aws_config.s3_bucket,
+            prefix=self.aws_config.s3_prefix,
+            region=self.aws_config.region,
+        )
+
+    def get_tailscale_client(self) -> TailscaleWorkerClient | None:
+        if self.aws_session.status not in {"booting", "running", "flushing"}:
+            return None
+        if self._tailscale_client_factory is not None:
+            return self._tailscale_client_factory(self.aws_session, self.aws_config)
+        return TailscaleWorkerClient(
+            peer_ip=self.aws_session.tailscale_ip,
+            hostname=self.aws_session.tailscale_hostname,
+            port=self.aws_config.tailscale_agent_port,
+            s3_syncer=self.get_s3_syncer() if self.aws_config.s3_bucket else None,
+            session_id=self.aws_session.session_id,
+        )
+
+    def run_aws_preflight(self) -> AWSPreflightReport:
+        if self._preflight_fn is not None:
+            return self._preflight_fn(self.aws_config)
+        return run_aws_preflight(self.aws_config)
+
+    def prestage_and_launch_aws(
+        self,
+        *,
+        project_id: str | None = None,
+        source_dataset_id: str | None = None,
+        dry_run: bool = False,
+    ) -> AWSSessionState:
+        """Pre-Stage-Before-Boot to S3 at ₱0, then launch an ephemeral GPU Spot instance."""
+        with self._aws_lock:
+            cfg = self.aws_config
+            if not cfg.s3_bucket.strip():
+                raise ValueError("AWS S3 bucket must be configured before launching EC2.")
+            if cfg.max_session_budget_php <= 0:
+                raise ValueError("AWS max_session_budget_php must be greater than 0.")
+            if self.aws_session.status in {"booting", "running"} and self.aws_session.instance_id:
+                return self.aws_session
+
+            self.aws_session = self.aws_session.model_copy(
+                update={"status": "prestaging", "region": cfg.region, "updated_at": utc_now_iso()}
+            )
+            syncer = self.get_s3_syncer()
+            if project_id:
+                syncer.prestage_project_for_aws(
+                    self.ws, project_id, source_dataset_id=source_dataset_id
+                )
+            if self.ws.jobs_dir.is_dir():
+                syncer.sync_dir_to_s3(self.ws.jobs_dir, "jobs")
+
+            ts_key = os.environ.get(cfg.tailscale_auth_key_env, "").strip()
+            ec2_mgr = self.get_ec2_manager()
+            launched = ec2_mgr.launch_session(
+                project_id=project_id,
+                tailscale_auth_key=ts_key,
+                dry_run=dry_run,
+            )
+            self.aws_session = launched
+            return launched
+
+    def get_aws_status(self) -> AWSSessionState:
+        """Return live EC2 session state enriched with PHP/USD cost and Tailscale GPU telemetry."""
+        session = self.aws_session
+        if session.instance_id and session.status in {"booting", "running", "flushing"}:
+            ec2_mgr = self.get_ec2_manager()
+            session = ec2_mgr.refresh_session_cost(session)
+            ts_client = self.get_tailscale_client()
+            if ts_client is not None:
+                try:
+                    t0 = time.perf_counter()
+                    telem = ts_client.get_telemetry()
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    session = session.model_copy(
+                        update={
+                            "status": telem.get("status", "running"),
+                            "tailscale_ip": ts_client._peer_ip or session.tailscale_ip,
+                            "tailscale_latency_ms": latency_ms,
+                            "gpu_util_pct": telem.get("gpu_util_pct", session.gpu_util_pct),
+                            "vram_used_mb": telem.get("vram_used_mb", session.vram_used_mb),
+                            "vram_total_mb": telem.get("vram_total_mb", session.vram_total_mb),
+                            "gpu_temp_c": telem.get("gpu_temp_c", session.gpu_temp_c),
+                            "gpu_power_w": telem.get("gpu_power_w", session.gpu_power_w),
+                            "active_job_id": telem.get("active_job_id", session.active_job_id),
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001 — Instance may still be booting
+                    logger.debug("Tailscale telemetry poll unavailable yet: %s", exc)
+            self.aws_session = session
+        return self.aws_session
+
+    def cancel_and_terminate_aws(self, reason: str = "user_cancel") -> dict[str, Any]:
+        """Request graceful checkpoint over Tailscale, then terminate EC2 & delete CloudWatch alarm."""
+        with self._aws_lock:
+            ts_client = self.get_tailscale_client()
+            cancel_sent = False
+            if ts_client is not None:
+                try:
+                    ts_client.request_cancel()
+                    cancel_sent = True
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Tailscale /cancel unavailable during terminate: %s", exc)
+
+            iid = self.aws_session.instance_id
+            term_result: dict[str, Any] = {}
+            if iid:
+                ec2_mgr = self.get_ec2_manager()
+                term_result = ec2_mgr.terminate_instance(iid, reason=reason)
+
+            self.aws_session = self.aws_session.model_copy(
+                update={
+                    "status": "terminated",
+                    "termination_reason": reason,
+                    "active_job_id": None,
+                    "updated_at": utc_now_iso(),
+                }
+            )
+            return {
+                "ok": True,
+                "cancel_sent": cancel_sent,
+                "instance_id": iid,
+                "termination": term_result,
+                "session": self.aws_session.model_dump(),
+            }
+
+    def cleanup_aws_orphans(self) -> list[str]:
+        ec2_mgr = self.get_ec2_manager()
+        active_set = (
+            {self.aws_session.instance_id}
+            if (self.aws_session.instance_id and self.aws_session.status in {"booting", "running"})
+            else set()
+        )
+        return ec2_mgr.cleanup_orphans(exclude_instance_ids=active_set)
 
     def set_workspace(self, new_root: Path | str) -> WorkspaceManager:
         path = Path(new_root).expanduser().resolve()
@@ -48,6 +250,7 @@ class AppState:
         self.queue = JobQueue(self.ws)
         self.registry = ModelRegistry(self.ws.models_dir)
         self._cached_detector = None
+        self.aws_config = self.load_aws_config()
         return self.ws
 
     def get_detector(self) -> Any:

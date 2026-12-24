@@ -109,6 +109,6 @@ def test_colab_worker_command_smoke_and_fastapi_v3_workspace_integration(tmp_pat
     payload = r_workers.json()
     assert payload["colab_online"] is True
     assert any(
-        w["worker_id"] == "colab-pro-gpu" and w["target"] == "colab" and w["online"] is True
+        w["worker_id"] == "colab-pro-gpu" and w["target"] == "aws" and w["online"] is True
         for w in payload["workers"]
     )

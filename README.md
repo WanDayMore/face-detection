@@ -1,8 +1,8 @@
-# Hybrid Face Detection, Re-ID Tracking & V3 Real DeepFaceLab (`.dfm`) Face-Swapping Platform
+# Hybrid Face Detection, Re-ID Tracking, Rich Stage 1 Observations & V4 Ephemeral AWS EC2 + Real DeepFaceLab (`.dfm`) Platform
 
-A modular computer vision platform combining **Stage 1 arbitrary-length face detection & Re-ID tracking**, a **Desktop-style Local QA Review & DFL Training Studio** (FastAPI + React/Vite), and a **V3 Real DeepFaceLab Whole-Face (`WF`) SAEHD + Cinema VFX Engine** (Pretrained Whole-Face `LIAE-UD`/`LIAE-UDT` + DeepFaceLive `.dfm` ONNX Export + `LaMa` Neural Jaw/Neck Shape Inpainting + Optical-Flow Temporal Deflicker & Skin-Tone Stabilizer), with V1 `inswapper_128` retained as a Fast Draft mode.
+A modular computer vision platform combining **Stage 1 arbitrary-length face detection, Re-ID tracking & rich multi-modal observations** (106-pt landmarks, demographics, body parts, apparel & observational attire), a **Desktop-style Local QA Review & DFL Training Studio** (FastAPI + React/Vite), a **V3 Real DeepFaceLab Whole-Face (`WF`) SAEHD + Cinema VFX Engine** (`.dfm` ONNX export, `LaMa` jaw inpainting, optical-flow deflicker), and **V4 Ephemeral AWS EC2 (`ap-northeast-2` Seoul) + S3 + Tailscale WireGuard Cloud Compute**.
 
-Designed for **hybrid compute**: run the lightweight Studio UI and quick CPU checks on your **local Windows PC (CPU-only ONNX Runtime — zero local PyTorch/TensorFlow required)** while offloading heavy GPU tracking, isolated Micromamba Real DeepFaceLab training/retraining, and final cinema renders to **Google Colab Pro + Google Drive**.
+Designed for **budget-first hybrid compute**: run the lightweight Studio UI, Pre-Stage-Before-Boot, and quick CPU checks on your **local Windows PC (₱0)** while launching ephemeral, 90–95%+ GPU-saturated **AWS EC2 Spot** instances (`g6.2xlarge -> g6.xlarge -> g4dn.2xlarge -> g5.2xlarge`) that stream telemetry over an encrypted **0-inbound-port Tailscale WireGuard tunnel** and **auto-terminate immediately** after draining the batch queue (or hitting a hard PHP budget cap / 2-minute Spot notice).
 
 ---
 
@@ -47,16 +47,22 @@ Open **http://127.0.0.1:8000** in your browser. Switch between a local folder an
 
 ---
 
-## Google Colab Pro + Google Drive GPU Worker
+## V4 Ephemeral AWS EC2 (`ap-northeast-2` Seoul) + S3 + Tailscale Setup
 
-1. Sync this repository to Google Drive (e.g. `G:\My Drive\face-detection`) or push to GitHub.
-2. In your local Studio UI, point your workspace to a Google Drive for Desktop folder (e.g. `G:\My Drive\face-pipeline`).
-3. Open [notebooks/colab_worker.ipynb](notebooks/colab_worker.ipynb) in **Google Colab Pro** (`Runtime -> Change runtime type -> T4 / L4 / A100 GPU`).
-4. Run Cells 1–4:
-   - **Cell 2** installs lean `face_pipeline[colab]` (ONNX-GPU + MediaPipe) in the main env **and** builds the isolated Micromamba `dfl` env (`python=3.10`, `tensorflow[and-cuda]==2.15.1`, `numpy<2.0`) + clones `iperov/DeepFaceLab` + verifies `tf.config.list_physical_devices('GPU')`.
-   - **Cell 3** caches `face_landmarker`, `bisenet_resnet_34`, `face_occluder`, `lama_inpaint`, `inswapper_128`, and an optional Pretrained DFL Whole-Face base model (`dfl_wf_256_rtm`) once in Drive `models_cache/`.
-   - **Cell 4** starts the resumable polling worker with `FACE_PIPELINE_DFL_PYTHON` and `FACE_PIPELINE_DFL_REPO` exported.
-5. Your local Studio header switches to **Colab Online (GPU)** and executes Stage 1 tracking, Real DFL Whole-Face training / Extend batches, `.dfm` + LaMa merge previews, and final Optical-Flow stabilized renders automatically.
+1. **AWS Credentials & G/VT Spot Quota**:
+   - Configure AWS CLI on your Windows PC (`aws configure`) with your IAM user/role.
+   - Ensure your `ap-northeast-2` **All G and VT Spot Instance Requests** (`L-3819A6DF`) quota is at least `4` vCPUs (`g6.xlarge`) or `8` vCPUs (`g6.2xlarge`).
+2. **One-Time Infra Provisioning** (S3 bucket + 14-day V2 lifecycle, least-privilege IAM role/profile, 0-inbound Security Group, dynamic SSM AL2023 OSS Driver DLAMI lookup):
+   ```powershell
+   .\.venv\Scripts\python.exe infra/aws/setup_aws_infra.py --bucket <your-unique-bucket> --region ap-northeast-2 --dry-run
+   .\.venv\Scripts\python.exe infra/aws/setup_aws_infra.py --bucket <your-unique-bucket> --region ap-northeast-2
+   ```
+3. **Optional Golden AMI Bake** (reduces Spot boot time from ~5 min to ~35–45s):
+   - Launch a temporary GPU instance using the resolved `base-oss-nvidia-driver-gpu-amazon-linux-2023` AMI (or `--os ubuntu22` fallback), run `sudo bash infra/aws/build_golden_ami.sh`, snapshot it as your Golden AMI, and paste the `ami-...` ID into the Studio's **AWS EC2 Compute Drawer**.
+4. **Tailscale Ephemeral Auth Key**:
+   - Install Tailscale on your Windows PC and set `TAILSCALE_AUTH_KEY` to a **Reusable & Ephemeral** key from the Tailscale Admin Console.
+5. **Run from the Studio UI**:
+   - Open **http://127.0.0.1:8000**, open the **AWS EC2 Compute Drawer** in the header bar, set your S3 bucket & **Max Session Budget (PHP)**, click **Check Quotas & Live Spot Prices**, and queue jobs on **AWS EC2 (GPU Spot)** — inputs pre-stage to S3 at ₱0, the Spot cascade boots automatically, live GPU %/VRAM/PHP cost & `driver.log` stream over WireGuard, and the EC2 instance self-terminates cleanly on completion, idle timeout, PHP cap, or 2-minute Spot notice.
 
 ---
 
@@ -66,8 +72,9 @@ Open **http://127.0.0.1:8000** in your browser. Switch between a local folder an
 # Launch Web Studio + FastAPI control plane
 face-pipeline serve --workspace <path> --port 8000
 
-# Run a headless polling worker (Colab GPU or Local CPU)
-face-pipeline worker --workspace <path> --target colab --device cuda
+# Run a headless worker (Batch-Chaining AWS EC2 S3+NVMe or Local CPU)
+face-pipeline worker --backend aws --s3-bucket <bucket> --region ap-northeast-2 --device cuda
+face-pipeline worker --workspace <path> --target local --device cpu
 
 # Inspect or pre-download ONNX/MediaPipe weights & Pretrained DFL Whole-Face bases
 face-pipeline models status --workspace <path>

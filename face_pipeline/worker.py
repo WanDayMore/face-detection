@@ -13,6 +13,9 @@ from typing import Any, Literal
 
 from rich.console import Console
 
+from face_pipeline.cloud.s3_sync import S3WorkspaceSyncer
+from face_pipeline.cloud.spot_watchdog import SpotAndBudgetWatchdog
+from face_pipeline.cloud.tailscale_agent import TailscaleAgent
 from face_pipeline.dense.dataset_builder import (
     extract_dense_source_faceset,
     extract_dense_target_faceset,
@@ -305,3 +308,233 @@ class PipelineWorker:
             console.print("[yellow]Worker shutting down gracefully...[/yellow]")
         finally:
             self._beat(status="offline")
+
+
+# Canonical execution order when batch-chaining multiple queued jobs in one EC2 session
+_BATCH_JOB_PRIORITY: dict[JobType, int] = {
+    JobType.STAGE1_TRACK: 10,
+    JobType.RENDER_QA: 15,
+    JobType.EXPORT_FACESET: 20,
+    JobType.EXTRACT_DENSE_FACESET: 25,
+    JobType.TRAIN_DFL_MODEL: 30,
+    JobType.RENDER_MERGE_PREVIEW: 40,
+    JobType.STAGE2_SWAP: 50,
+}
+
+
+class AWSBatchWorker(PipelineWorker):
+    """Batch-chaining S3 + NVMe ephemeral EC2 worker that drains all queued jobs then self-terminates."""
+
+    def __init__(
+        self,
+        scratch_workspace: Path | str,
+        *,
+        s3_syncer: S3WorkspaceSyncer,
+        session_id: str = "aws-local",
+        worker_id: str | None = None,
+        target: JobTarget = JobTarget.COLAB,
+        device: Literal["auto", "cpu", "cuda"] = "cuda",
+        poll_interval_sec: float = 5.0,
+        stale_timeout_sec: int = 180,
+        watchdog: SpotAndBudgetWatchdog | None = None,
+        tailscale_agent: TailscaleAgent | None = None,
+        auto_terminate_on_drain: bool = True,
+        detector: Any | None = None,
+        custom_swapper: Any | None = None,
+        custom_dfl_trainer: DFLTrainerRunner | None = None,
+    ) -> None:
+        super().__init__(
+            scratch_workspace,
+            worker_id=worker_id or f"fp-gpu-{session_id}",
+            target=target,
+            device=device,
+            poll_interval_sec=poll_interval_sec,
+            stale_timeout_sec=stale_timeout_sec,
+            detector=detector,
+            custom_swapper=custom_swapper,
+            custom_dfl_trainer=custom_dfl_trainer,
+        )
+        self.s3_syncer = s3_syncer
+        self.session_id = session_id
+        self.watchdog = watchdog
+        self.tailscale_agent = tailscale_agent
+        self.auto_terminate_on_drain = auto_terminate_on_drain
+        self._synced_projects: set[str] = set()
+        self._models_synced = False
+
+    def sync_queue_from_s3(self) -> None:
+        """Pull pending/running job JSONs from S3 into local NVMe scratchpad (skipping already-finished jobs)."""
+        self.s3_syncer.sync_s3_to_dir("jobs", self.ws.jobs_dir)
+        # Belt-and-suspenders: never resurrect a pending/running file if it is already completed/failed locally
+        finished_ids = {
+            p.stem
+            for folder in ("completed", "failed")
+            if (self.ws.jobs_dir / folder).is_dir()
+            for p in (self.ws.jobs_dir / folder).glob("*.json")
+        }
+        for folder in ("pending", "running"):
+            d = self.ws.jobs_dir / folder
+            if not d.is_dir():
+                continue
+            for jid in finished_ids:
+                stale = d / f"{jid}.json"
+                if stale.exists():
+                    stale.unlink(missing_ok=True)
+
+    def sync_project_inputs_from_s3(self, project_id: str) -> None:
+        """Pull shared `models_cache/` (once) and project workspace inputs from same-region S3 ($0/GB)."""
+        if not self._models_synced:
+            self.s3_syncer.sync_s3_to_dir("models_cache", self.ws.models_dir)
+            self._models_synced = True
+        if project_id not in self._synced_projects:
+            self.s3_syncer.sync_s3_to_dir(
+                f"projects/{project_id}", self.ws.project_dir(project_id)
+            )
+            self._synced_projects.add(project_id)
+
+    def push_state_to_s3(
+        self,
+        project_id: str | None = None,
+        *,
+        finished_job_id: str | None = None,
+    ) -> None:
+        """Push updated project outputs/checkpoints and `jobs/` queue state back to S3, pruning stale S3 keys."""
+        if project_id:
+            proj_dir = self.ws.project_dir(project_id)
+            if proj_dir.is_dir():
+                self.s3_syncer.sync_dir_to_s3(proj_dir, f"projects/{project_id}")
+        if self.ws.jobs_dir.is_dir():
+            self.s3_syncer.sync_dir_to_s3(self.ws.jobs_dir, "jobs")
+        if finished_job_id:
+            self.s3_syncer.delete_key(f"jobs/pending/{finished_job_id}.json")
+            self.s3_syncer.delete_key(f"jobs/running/{finished_job_id}.json")
+
+    def _claim_next_prioritized(self) -> JobSpec | None:
+        """Claim the highest-priority pending matching job (Stage 1 -> DFL Train -> Preview -> Stage 2)."""
+        pending = [
+            j
+            for j in self.queue.list_jobs()
+            if j.status.value == "pending"
+            and (
+                self.target == JobTarget.ANY
+                or j.target == JobTarget.ANY
+                or j.target == self.target
+            )
+        ]
+        if not pending:
+            return None
+        pending.sort(key=lambda j: (_BATCH_JOB_PRIORITY.get(j.job_type, 99), j.created_at))
+        # Claim via JobQueue.claim_next for atomic transition (or claim specific highest-priority job)
+        top = pending[0]
+        claimed = self.queue.claim_job(
+            top.job_id,
+            worker_id=self.worker_id,
+            worker_device=self.device,
+        )
+        return claimed if claimed is not None else self.queue.claim_next(
+            worker_id=self.worker_id,
+            worker_target=self.target,
+            worker_device=self.device,
+            stale_timeout_sec=self.stale_timeout_sec,
+        )
+
+    def execute_job(self, job: JobSpec) -> JobSpec:
+        self._beat(status="busy", current_job_id=job.job_id)
+        if self.watchdog is not None:
+            self.watchdog.mark_active()
+        if self.tailscale_agent is not None:
+            self.tailscale_agent.update_state(
+                status="running",
+                active_job_id=job.job_id,
+                message=f"Starting {job.job_type.value}",
+            )
+
+        def on_progress(
+            pct: float,
+            cur_chunk: int,
+            total_chunks: int,
+            processed: int,
+            total: int,
+            fps: float,
+            msg: str,
+        ) -> None:
+            self.queue.update_progress(
+                job,
+                progress=pct,
+                current_chunk=cur_chunk,
+                total_chunks=total_chunks,
+                processed_frames=processed,
+                total_frames=total,
+                fps=fps,
+                message=msg,
+            )
+            self._beat(status="busy", current_job_id=job.job_id)
+            if self.tailscale_agent is not None:
+                self.tailscale_agent.update_state(
+                    active_job_id=job.job_id,
+                    current_step=processed,
+                    fps=fps,
+                    message=msg,
+                )
+
+        try:
+            self.sync_project_inputs_from_s3(job.project_id)
+            result = execute_pipeline_job(
+                self.ws,
+                self.queue,
+                job,
+                device=self.device,
+                on_progress=on_progress,
+                custom_detector=self._custom_detector,
+                custom_swapper=self._custom_swapper,
+                custom_dfl_trainer=self._custom_dfl_trainer,
+            )
+            self.push_state_to_s3(job.project_id, finished_job_id=job.job_id)
+            return result
+        except Exception:  # noqa: BLE001 — Top-level AWS worker isolation boundary
+            err = traceback.format_exc()
+            console.print(f"[red]AWS Job {job.job_id} failed:[/red]\n{err}")
+            failed = self.queue.fail_job(job, err)
+            self.push_state_to_s3(job.project_id, finished_job_id=job.job_id)
+            return failed
+        finally:
+            self._beat(status="idle", current_job_id=None)
+            if self.watchdog is not None:
+                self.watchdog.mark_idle()
+            if self.tailscale_agent is not None:
+                self.tailscale_agent.update_state(active_job_id=None)
+
+    def run_batch(self, *, once: bool = False) -> list[JobSpec]:
+        """Drain all queued matching jobs back-to-back on NVMe, push to S3, and trigger self-termination."""
+        completed: list[JobSpec] = []
+        self.sync_queue_from_s3()
+        try:
+            while True:
+                if self.watchdog is not None and self.watchdog.is_triggered:
+                    break
+                job = self._claim_next_prioritized()
+                if job is None:
+                    break
+                console.print(
+                    f"[cyan][AWS {self.session_id}] Chaining {job.job_type.value} job {job.job_id} "
+                    f"for project {job.project_id}[/cyan]"
+                )
+                res = self.execute_job(job)
+                completed.append(res)
+                if once:
+                    break
+                # Refresh queue from S3 in case user enqueued another job mid-run
+                self.sync_queue_from_s3()
+        finally:
+            self._beat(status="offline")
+            self.push_state_to_s3()
+            if (
+                self.auto_terminate_on_drain
+                and self.watchdog is not None
+                and self.watchdog.shutdown_result is None
+            ):
+                self.watchdog.execute_shutdown(
+                    "queue_drained",
+                    f"Completed {len(completed)} AWS job(s); draining session.",
+                )
+        return completed

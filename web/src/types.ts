@@ -6,7 +6,7 @@ export type JobType =
   | "extract_dense_faceset"
   | "train_dfl_model"
   | "render_merge_preview";
-export type JobTarget = "any" | "local" | "colab";
+export type JobTarget = "any" | "local" | "aws";
 export type JobStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
 export type StageStatus = "not_started" | "queued" | "running" | "completed" | "failed";
 
@@ -412,8 +412,9 @@ export interface DFLPretrainedItem {
 export interface WorkspaceInfo {
   root: string;
   models_dir: string;
-  colab_online: boolean;
+  aws_online: boolean;
   local_online: boolean;
+  aws_session?: AWSSessionState;
   workers: WorkerHeartbeat[];
   models: ModelStatusItem[];
   dfl_pretrained: DFLPretrainedItem[];
@@ -569,4 +570,114 @@ export interface MergePreviewItem {
   pts_sec?: number;
   swapped_rel_path: string | null;
   compare_rel_path: string;
+}
+
+// --- V4 Ephemeral AWS EC2 + S3 + Tailscale Types ---
+
+export interface AWSConfig {
+  enabled: boolean;
+  region: string;
+  fallback_regions: string[];
+  s3_bucket: string;
+  s3_prefix: string;
+  golden_ami_id: string;
+  ami_os_preference: "al2023" | "ubuntu22" | "al2023_proprietary";
+  instance_cascade: string[];
+  use_spot: boolean;
+  allow_ondemand_fallback: boolean;
+  max_session_budget_php: number;
+  max_session_hours: number;
+  php_per_usd: number;
+  idle_terminate_sec: number;
+  s3_scratch_lifecycle_days: number;
+  iam_instance_profile: string;
+  security_group_name: string;
+  security_group_id: string;
+  subnet_id: string;
+  tailscale_auth_key_env: string;
+  tailscale_agent_port: number;
+  auto_launch_ec2: boolean;
+}
+
+export interface SpotTierQuote {
+  instance_type: string;
+  gpu_name: string;
+  vcpus: number;
+  ram_gb: number;
+  vram_gb: number;
+  nvme_gb: number;
+  available_azs: string[];
+  cheapest_az: string | null;
+  spot_usd_hr: number | null;
+  spot_php_hr: number | null;
+  ondemand_usd_hr: number;
+  ondemand_php_hr: number;
+  eligible_for_quota: boolean;
+  notes: string;
+}
+
+export interface AWSPreflightReport {
+  ok: boolean;
+  region: string;
+  account_id: string | null;
+  caller_arn: string | null;
+  spot_g_vcpu_quota: number;
+  ondemand_g_vcpu_quota: number;
+  quota_ok: boolean;
+  quota_help_cmd: string;
+  resolved_base_ami_id: string | null;
+  resolved_base_ami_ssm_path: string | null;
+  golden_ami_ready: boolean;
+  s3_bucket_ready: boolean;
+  tailscale_key_configured: boolean;
+  recommended_tier: string | null;
+  recommended_az: string | null;
+  tier_quotes: SpotTierQuote[];
+  warnings: string[];
+  errors: string[];
+  checked_at: string;
+}
+
+export type AWSSessionStatus =
+  | "stopped"
+  | "prestaging"
+  | "booting"
+  | "running"
+  | "flushing"
+  | "terminating"
+  | "terminated"
+  | "error";
+
+export interface AWSSessionState {
+  session_id: string;
+  status: AWSSessionStatus;
+  region: string;
+  availability_zone: string | null;
+  instance_id: string | null;
+  instance_type: string | null;
+  market_type: "spot" | "on_demand";
+  hourly_usd: number;
+  hourly_php: number;
+  elapsed_sec: number;
+  estimated_cost_usd: number;
+  estimated_cost_php: number;
+  max_budget_php: number;
+  tailscale_hostname: string | null;
+  tailscale_ip: string | null;
+  tailscale_latency_ms: number | null;
+  gpu_util_pct: number | null;
+  vram_used_mb: number | null;
+  vram_total_mb: number | null;
+  gpu_temp_c: number | null;
+  gpu_power_w: number | null;
+  active_job_id: string | null;
+  termination_reason: string | null;
+  started_at: string | null;
+  updated_at: string;
+}
+
+export interface AWSConfigResponse {
+  config: AWSConfig;
+  regions: Record<string, { region: string; label: string; est_ph_latency_ms: string; notes: string }>;
+  instance_specs: Record<string, { instance_type: string; gpu_name: string; vcpus: number; vram_gb: number }>;
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api/client";
+import { AWSComputeDrawer } from "./components/AWSComputeDrawer";
 import { JobMonitorDrawer } from "./components/JobMonitorDrawer";
 import { ProjectDashboard } from "./components/ProjectDashboard";
 import { ReviewStudio } from "./components/ReviewStudio";
@@ -18,6 +19,7 @@ export default function App() {
   const [jobs, setJobs] = useState<JobSpec[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [jobsDrawerOpen, setJobsDrawerOpen] = useState(false);
+  const [awsDrawerOpen, setAwsDrawerOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const refreshAll = useCallback(async () => {
@@ -45,8 +47,9 @@ export default function App() {
           ? {
               ...prev,
               workers: ev.workers,
-              colab_online: ev.colab_online,
+              aws_online: ev.aws_online,
               local_online: ev.local_online,
+              aws_session: ev.aws_session ?? prev.aws_session,
             }
           : prev,
       );
@@ -124,6 +127,7 @@ export default function App() {
         onSwitchWorkspace={handleSwitchWorkspace}
         onDownloadModel={handleDownloadModel}
         onOpenJobs={() => setJobsDrawerOpen(true)}
+        onOpenAws={() => setAwsDrawerOpen(true)}
       />
 
       {error && (
@@ -137,7 +141,7 @@ export default function App() {
       {activeProject ? (
         <ReviewStudio
           project={activeProject}
-          colabOnline={Boolean(workspace?.colab_online)}
+          awsOnline={Boolean(workspace?.aws_online)}
           swapperBackends={workspace?.swapper_backends ?? []}
           dflPretrained={workspace?.dfl_pretrained ?? []}
           onProjectMutated={refreshAll}
@@ -147,7 +151,7 @@ export default function App() {
         <ProjectDashboard
           projects={projects}
           jobs={jobs}
-          colabOnline={Boolean(workspace?.colab_online)}
+          awsOnline={Boolean(workspace?.aws_online)}
           onCreateFromPath={handleCreateFromPath}
           onUploadVideo={handleUploadVideo}
           onDeleteProject={handleDeleteProject}
@@ -161,6 +165,25 @@ export default function App() {
         jobs={jobs}
         onClose={() => setJobsDrawerOpen(false)}
         onCancelJob={handleCancelJob}
+      />
+
+      <AWSComputeDrawer
+        open={awsDrawerOpen}
+        session={workspace?.aws_session}
+        activeProjectId={activeProjectId}
+        onClose={() => setAwsDrawerOpen(false)}
+        onSessionUpdated={(aws_session) =>
+          setWorkspace((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  aws_session,
+                  aws_online:
+                    aws_session.status === "booting" || aws_session.status === "running",
+                }
+              : prev,
+          )
+        }
       />
     </div>
   );

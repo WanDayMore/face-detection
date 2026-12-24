@@ -15,3 +15,7 @@ models_cache/
 *.mov
 *.onnx
 .env
+.env.*
+*.pem
+*.key
+aws_config.json

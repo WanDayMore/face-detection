@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import logging
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -840,11 +841,13 @@ class BodySceneAnalyzer:
         pose_analyzer: PoseAndHandsAnalyzer | None = None,
         clothes_segmenter: ClothesSegmenter | None = None,
         nudenet_analyzer: NudeNetObservationalAnalyzer | None = None,
+        parallel: bool = True,
     ) -> None:
         self.enable_body = enable_body
         self.enable_clothes = enable_clothes
         self.enable_attire = enable_attire
         self.interval = max(1, int(interval))
+        self.parallel = bool(parallel)
         self.pose_analyzer = pose_analyzer or (
             PoseAndHandsAnalyzer(model_registry, auto_download=auto_download) if enable_body else None
         )
@@ -860,6 +863,16 @@ class BodySceneAnalyzer:
         )
         self._last_keyframe: int = -999999
         self._cached: SceneAnalysisResult | None = None
+        self._pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=3, thread_name_prefix="stage1-scene")
+            if self.parallel
+            else None
+        )
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
 
     def analyze_frame(
         self,
@@ -892,16 +905,48 @@ class BodySceneAnalyzer:
     ) -> SceneAnalysisResult:
         body_parts: list[BodyPartAnnotation] = []
         envelopes: list[PersonEnvelope] = []
-        if self.pose_analyzer is not None:
-            body_parts, envelopes = self.pose_analyzer.detect(frame_bgr, faces)
-
         clothes: list[ClothingAnnotation] = []
-        if self.clothes_segmenter is not None:
-            clothes = self.clothes_segmenter.detect(frame_bgr, envelopes, faces)
-
         nudenet_dets: list[NudeNetDetection] = []
-        if self.nudenet_analyzer is not None:
-            nudenet_dets = self.nudenet_analyzer.detect(frame_bgr)
+
+        if self._pool is not None:
+            # Run CPU MediaPipe Pose/Hands concurrently with GPU SegFormer Clothes & NudeNet ONNX
+            f_pose: Future[tuple[list[BodyPartAnnotation], list[PersonEnvelope]]] | None = (
+                self._pool.submit(self.pose_analyzer.detect, frame_bgr, faces)
+                if self.pose_analyzer is not None
+                else None
+            )
+            f_clothes: Future[list[ClothingAnnotation]] | None = (
+                self._pool.submit(self.clothes_segmenter.detect, frame_bgr, [], faces)
+                if self.clothes_segmenter is not None
+                else None
+            )
+            f_nude: Future[list[NudeNetDetection]] | None = (
+                self._pool.submit(self.nudenet_analyzer.detect, frame_bgr)
+                if self.nudenet_analyzer is not None
+                else None
+            )
+
+            if f_pose is not None:
+                body_parts, envelopes = f_pose.result()
+            if f_clothes is not None:
+                clothes = f_clothes.result()
+                # Re-associate clothing boxes using freshly computed pose envelopes (bit-identical to serial)
+                if envelopes and clothes:
+                    clothes = [
+                        cl.model_copy(
+                            update={"track_id": _match_box_to_envelope(cl.bbox, envelopes, faces)}
+                        )
+                        for cl in clothes
+                    ]
+            if f_nude is not None:
+                nudenet_dets = f_nude.result()
+        else:
+            if self.pose_analyzer is not None:
+                body_parts, envelopes = self.pose_analyzer.detect(frame_bgr, faces)
+            if self.clothes_segmenter is not None:
+                clothes = self.clothes_segmenter.detect(frame_bgr, envelopes, faces)
+            if self.nudenet_analyzer is not None:
+                nudenet_dets = self.nudenet_analyzer.detect(frame_bgr)
 
         # Enrich stomach & feet exposure (`covered` vs `exposed`) from NudeNet boxes, and add fallback boxes if pose missed
         body_parts = self._enrich_body_parts_with_exposure(body_parts, nudenet_dets, envelopes, faces)

@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
@@ -438,8 +440,24 @@ class Stage1Runner:
                 drive_syncer=drive_syncer,
             )
 
+        qa_annot_pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=2, thread_name_prefix="stage1-qa-draw")
+            if cfg.render_annotated_qa
+            else None
+        )
+        qa_in_flight: deque[Future[np.ndarray]] = deque()
+
+        def drain_qa_queue(*, drain_all: bool = False) -> None:
+            limit = 0 if drain_all else 3
+            while len(qa_in_flight) > limit:
+                fut = qa_in_flight.popleft()
+                annotated = fut.result()  # propagates any background draw exception
+                if qa_writer is not None:
+                    qa_writer.write_frame(annotated)
+
         def flush_chunk(cidx: int, last_fidx: int) -> None:
             nonlocal qa_writer
+            drain_qa_queue(drain_all=True)
             if chunk_lines:
                 cpath = chunks_dir / f"chunk_{cidx:04d}.jsonl"
                 atomic_write_bytes(cpath, ("\n".join(chunk_lines) + "\n").encode("utf-8"))
@@ -545,10 +563,23 @@ class Stage1Runner:
                         thumb_rel_map[face.track_id] = f"stage1/thumbnails/{tname}"
 
                 if qa_writer is not None:
-                    annotated = draw_frame_annotations(
-                        df.bgr, rec, resolver=None, draw_landmarks=True, config=cfg
-                    )
-                    qa_writer.write_frame(annotated)
+                    if qa_annot_pool is not None:
+                        qa_in_flight.append(
+                            qa_annot_pool.submit(
+                                draw_frame_annotations,
+                                df.bgr,
+                                rec,
+                                None,
+                                True,
+                                cfg,
+                            )
+                        )
+                        drain_qa_queue(drain_all=False)
+                    else:
+                        annotated = draw_frame_annotations(
+                            df.bgr, rec, resolver=None, draw_landmarks=True, config=cfg
+                        )
+                        qa_writer.write_frame(annotated)
 
                 last_seen_frame = fidx
                 processed_count = fidx + 1
@@ -634,6 +665,10 @@ class Stage1Runner:
             self.ws.save_project(manifest)
             raise
         finally:
+            if qa_annot_pool is not None:
+                qa_annot_pool.shutdown(wait=True)
+            if body_analyzer is not None and self._custom_body_analyzer is None:
+                body_analyzer.close()
             if drive_syncer is not None:
                 drive_syncer.close()
 

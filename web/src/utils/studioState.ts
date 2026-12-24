@@ -30,21 +30,21 @@ export function formatBytes(bytes: number | undefined): string {
 }
 
 export interface WorkerSummary {
-  colabOnline: boolean;
-  colabGpu: string | null;
-  colabBusy: boolean;
+  awsOnline: boolean;
+  awsGpu: string | null;
+  awsBusy: boolean;
   localOnline: boolean;
   onlineCount: number;
 }
 
 export function summarizeWorkers(workers: WorkerHeartbeat[]): WorkerSummary {
   const online = workers.filter((w) => w.online);
-  const colab = online.find((w) => w.target === "colab");
+  const aws = online.find((w) => w.target === "aws");
   const local = online.find((w) => w.target === "local");
   return {
-    colabOnline: Boolean(colab),
-    colabGpu: colab?.gpu_name ?? null,
-    colabBusy: colab?.status === "busy",
+    awsOnline: Boolean(aws),
+    awsGpu: aws?.gpu_name ?? null,
+    awsBusy: aws?.status === "busy",
     localOnline: Boolean(local),
     onlineCount: online.length,
   };

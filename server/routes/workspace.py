@@ -21,13 +21,17 @@ class SwitchWorkspaceRequest(BaseModel):
 
 def _workspace_payload(state: AppState) -> dict:
     workers = state.queue.list_workers(online_threshold_sec=60)
-    colab_online = any(w["online"] and w["target"] == "colab" for w in workers)
+    aws_online = any(w["online"] and w["target"] in {"aws", "colab"} for w in workers) or (
+        state.aws_session.status in {"booting", "running"}
+    )
     local_online = any(w["online"] and w["target"] == "local" for w in workers)
     return {
         "root": str(state.ws.root),
         "models_dir": str(state.ws.models_dir),
-        "colab_online": colab_online,
+        "aws_online": aws_online,
+        "colab_online": aws_online,
         "local_online": local_online,
+        "aws_session": state.aws_session.model_dump(),
         "workers": workers,
         "models": state.registry.status(),
         "dfl_pretrained": state.registry.list_dfl_pretrained(),
@@ -64,9 +68,13 @@ def switch_workspace(
 @router.get("/workers")
 def list_workers(state: Annotated[AppState, Depends(get_state)]) -> dict:
     workers = state.queue.list_workers(online_threshold_sec=60)
+    aws_online = any(w["online"] and w["target"] in {"aws", "colab"} for w in workers) or (
+        state.aws_session.status in {"booting", "running"}
+    )
     return {
         "workers": workers,
-        "colab_online": any(w["online"] and w["target"] == "colab" for w in workers),
+        "aws_online": aws_online,
+        "colab_online": aws_online,
         "local_online": any(w["online"] and w["target"] == "local" for w in workers),
     }
 

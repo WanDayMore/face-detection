@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import json
 import logging
+import os
 import subprocess
 import threading
 import time
@@ -12,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
+from face_pipeline.cloud.s3_sync import AsyncS3CheckpointSyncer, S3WorkspaceSyncer
 from face_pipeline.config import detect_gpu_vram_mb
 from face_pipeline.models.registry import DFL_PRETRAINED_SPECS, ModelRegistry
 from face_pipeline.storage.schemas import (
@@ -107,6 +109,7 @@ class DFLTrainerRunner:
         dfl_repo: Path | None = None,
         driver_script: Path | None = None,
         extract_command_runner: CommandRunner | None = None,
+        s3_syncer: S3WorkspaceSyncer | None = None,
     ) -> None:
         self.ws = workspace
         self.device = device
@@ -115,6 +118,17 @@ class DFLTrainerRunner:
         self._dfl_repo = dfl_repo
         self._driver_script = driver_script or (Path(__file__).resolve().parent / "dfl_headless_driver.py")
         self._extract_command_runner = extract_command_runner
+        self._s3_syncer = s3_syncer
+
+    def _resolve_s3_mirror(self) -> AsyncS3CheckpointSyncer | None:
+        syncer = self._s3_syncer
+        if syncer is None:
+            bucket = os.environ.get("FACE_PIPELINE_S3_BUCKET", "").strip()
+            if bucket:
+                prefix = os.environ.get("FACE_PIPELINE_S3_PREFIX", "face-pipeline").strip()
+                region = os.environ.get("FACE_PIPELINE_AWS_REGION", "ap-northeast-2").strip()
+                syncer = S3WorkspaceSyncer(bucket=bucket, prefix=prefix, region=region)
+        return AsyncS3CheckpointSyncer(syncer) if syncer is not None else None
 
     def _resolve_runtime(self) -> tuple[Path, Path]:
         auto_py, auto_repo = discover_dfl_runtime()
@@ -348,72 +362,93 @@ class DFLTrainerRunner:
             )
             drain_thread.start()
 
+            s3_mirror = self._resolve_s3_mirror()
+            s3_run_prefix = f"projects/{project_id}/training_runs/{run_id}"
             last_step_seen = start_step
             last_heartbeat_ts = time.perf_counter()
-            while proc.poll() is None:
-                recs = _read_latest_metrics(metrics_path)
-                if recs:
-                    latest = recs[-1]
-                    step_now = int(latest.get("step", last_step_seen))
-                    if step_now > last_step_seen:
-                        last_step_seen = step_now
-                        last_heartbeat_ts = time.perf_counter()
-                        stage_now = str(latest.get("stage", meta.current_stage))
-                        loss_now = float(latest.get("total_loss", latest.get("loss_total", 0.0)))
-                        meta.current_step = step_now
-                        if stage_now in ("A", "B", "C"):
-                            meta.current_stage = stage_now  # type: ignore[assignment]
-                        meta.latest_loss = round(loss_now, 5)
-                        if using_scratch:
-                            sync_dir_atomic(previews_dir, drive_previews_dir, suffixes={".png"})
-                            if metrics_path.is_file():
-                                copy_file_atomic(metrics_path, drive_metrics_path)
-                        self._sync_artifacts_to_meta(
-                            meta, run_id, drive_previews_dir, drive_dfl_ws / "model", drive_dfm_path
-                        )
-                        self.ws.save_training_run(meta)
-                        if progress_cb:
-                            elapsed = max(1e-3, time.perf_counter() - t_start)
-                            sps = (step_now - start_step) / elapsed
-                            progress_cb(
-                                min(0.99, step_now / max(1, target_steps)),
-                                step_now,
-                                target_steps,
-                                step_now,
-                                target_steps,
-                                sps,
-                                f"DFL SAEHD Stage {meta.current_stage} · Step {step_now}/{target_steps} · Loss {loss_now:.4f}",
+            try:
+                while proc.poll() is None:
+                    recs = _read_latest_metrics(metrics_path)
+                    if recs:
+                        latest = recs[-1]
+                        step_now = int(latest.get("step", last_step_seen))
+                        if step_now > last_step_seen:
+                            last_step_seen = step_now
+                            last_heartbeat_ts = time.perf_counter()
+                            stage_now = str(latest.get("stage", meta.current_stage))
+                            loss_now = float(latest.get("total_loss", latest.get("loss_total", 0.0)))
+                            meta.current_step = step_now
+                            if stage_now in ("A", "B", "C"):
+                                meta.current_stage = stage_now  # type: ignore[assignment]
+                            meta.latest_loss = round(loss_now, 5)
+                            if using_scratch:
+                                sync_dir_atomic(previews_dir, drive_previews_dir, suffixes={".png"})
+                                if metrics_path.is_file():
+                                    copy_file_atomic(metrics_path, drive_metrics_path)
+                            if s3_mirror is not None:
+                                s3_mirror.enqueue_dir(previews_dir, f"{s3_run_prefix}/previews")
+                                if metrics_path.is_file():
+                                    s3_mirror.enqueue_file(
+                                        metrics_path, f"{s3_run_prefix}/metrics.jsonl"
+                                    )
+                            self._sync_artifacts_to_meta(
+                                meta, run_id, drive_previews_dir, drive_dfl_ws / "model", drive_dfm_path
                             )
-                elif progress_cb and (time.perf_counter() - last_heartbeat_ts) >= 20.0:
-                    last_heartbeat_ts = time.perf_counter()
-                    progress_cb(
-                        min(0.99, max(0.01, last_step_seen / max(1, target_steps))),
-                        last_step_seen,
-                        target_steps,
-                        last_step_seen,
-                        target_steps,
-                        0.0,
-                        f"DFL SAEHD Stage {meta.current_stage} · Initializing GPU graph & samples…",
+                            self.ws.save_training_run(meta)
+                            if progress_cb:
+                                elapsed = max(1e-3, time.perf_counter() - t_start)
+                                sps = (step_now - start_step) / elapsed
+                                progress_cb(
+                                    min(0.99, step_now / max(1, target_steps)),
+                                    step_now,
+                                    target_steps,
+                                    step_now,
+                                    target_steps,
+                                    sps,
+                                    f"DFL SAEHD Stage {meta.current_stage} · Step {step_now}/{target_steps} · Loss {loss_now:.4f}",
+                                )
+                    elif progress_cb and (time.perf_counter() - last_heartbeat_ts) >= 20.0:
+                        last_heartbeat_ts = time.perf_counter()
+                        progress_cb(
+                            min(0.99, max(0.01, last_step_seen / max(1, target_steps))),
+                            last_step_seen,
+                            target_steps,
+                            last_step_seen,
+                            target_steps,
+                            0.0,
+                            f"DFL SAEHD Stage {meta.current_stage} · Initializing GPU graph & samples…",
+                        )
+                    time.sleep(poll_interval_sec)
+
+                drain_thread.join(timeout=10.0)
+                if using_scratch and driver_log_path.is_file():
+                    copy_file_atomic(driver_log_path, drive_dfl_ws / "driver.log")
+                if proc.returncode != 0:
+                    tail = "\n".join(tail_lines)
+                    raise RuntimeError(
+                        f"DFL headless trainer exited with code {proc.returncode}:\n{tail}"
                     )
-                time.sleep(poll_interval_sec)
 
-            drain_thread.join(timeout=10.0)
-            if using_scratch and driver_log_path.is_file():
-                copy_file_atomic(driver_log_path, drive_dfl_ws / "driver.log")
-            if proc.returncode != 0:
-                tail = "\n".join(tail_lines)
-                raise RuntimeError(
-                    f"DFL headless trainer exited with code {proc.returncode}:\n{tail}"
-                )
+                # Final authoritative sync from local NVMe scratch back to Drive workspace
+                if using_scratch:
+                    sync_dir_atomic(model_dir, drive_dfl_ws / "model")
+                    sync_dir_atomic(previews_dir, drive_previews_dir, suffixes={".png"})
+                    if metrics_path.is_file():
+                        copy_file_atomic(metrics_path, drive_metrics_path)
+                    if dfm_path.is_file():
+                        copy_file_atomic(dfm_path, drive_dfm_path)
 
-            # Final authoritative sync from local NVMe scratch back to Drive workspace
-            if using_scratch:
-                sync_dir_atomic(model_dir, drive_dfl_ws / "model")
-                sync_dir_atomic(previews_dir, drive_previews_dir, suffixes={".png"})
-                if metrics_path.is_file():
-                    copy_file_atomic(metrics_path, drive_metrics_path)
-                if dfm_path.is_file():
-                    copy_file_atomic(dfm_path, drive_dfm_path)
+                if s3_mirror is not None:
+                    s3_mirror.enqueue_dir(model_dir, f"{s3_run_prefix}/dfl_workspace/model")
+                    s3_mirror.enqueue_dir(previews_dir, f"{s3_run_prefix}/previews")
+                    if metrics_path.is_file():
+                        s3_mirror.enqueue_file(metrics_path, f"{s3_run_prefix}/metrics.jsonl")
+                    if dfm_path.is_file():
+                        s3_mirror.enqueue_file(dfm_path, f"{s3_run_prefix}/model.dfm")
+                    s3_mirror.flush()
+            finally:
+                if s3_mirror is not None:
+                    s3_mirror.close()
 
             # Final sync of metrics, previews, model dir, and exported model.dfm
             recs = _read_latest_metrics(drive_metrics_path)

@@ -37,7 +37,7 @@ import { VideoCanvasPlayer } from "./VideoCanvasPlayer";
 
 interface ReviewStudioProps {
   project: ProjectManifest;
-  colabOnline: boolean;
+  awsOnline: boolean;
   swapperBackends: SwapperBackendInfo[];
   dflPretrained: DFLPretrainedItem[];
   onProjectMutated: () => void;
@@ -48,7 +48,7 @@ const WINDOW_SIZE = 600;
 
 export function ReviewStudio({
   project,
-  colabOnline,
+  awsOnline,
   swapperBackends,
   dflPretrained,
   onProjectMutated,
@@ -472,7 +472,7 @@ export function ReviewStudio({
                 selectedRunId={selectedRunId}
                 dflPretrained={dflPretrained}
                 trimWindow={trimWindow}
-                colabOnline={colabOnline}
+                awsOnline={awsOnline}
                 onSelectRun={setSelectedRunId}
                 onChangeTrimWindow={setTrimWindow}
                 onStartTraining={handleStartTraining}
@@ -516,7 +516,7 @@ export function ReviewStudio({
                   index={tracksIndex}
                   runs={trainingRuns}
                   trimWindow={trimWindow}
-                  colabOnline={colabOnline}
+                  awsOnline={awsOnline}
                   onQueueFinalRender={handleQueueV2FinalRender}
                   onOpenJobs={onOpenJobs}
                 />
@@ -526,7 +526,7 @@ export function ReviewStudio({
                   index={tracksIndex}
                   referenceSets={referenceSets}
                   swapperBackends={swapperBackends}
-                  colabOnline={colabOnline}
+                  awsOnline={awsOnline}
                   onUploadReferenceSet={handleUploadRefSet}
                   onReanalyzeReferenceSet={handleReanalyzeRefSet}
                   onDeleteReferenceSet={handleDeleteRefSet}

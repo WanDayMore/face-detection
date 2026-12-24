@@ -29,7 +29,7 @@ router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 class EnqueueJobRequest(BaseModel):
     project_id: str
     job_type: JobType
-    target: JobTarget = JobTarget.COLAB
+    target: JobTarget = JobTarget.AWS
     stage1_config: Stage1Config | None = None
     stage2_config: Stage2Config | None = None
     faceset_config: FacesetExportConfig | None = None
@@ -69,11 +69,16 @@ async def stream_job_events(
         while True:
             jobs = state.queue.list_jobs(project_id=project_id)
             workers = state.queue.list_workers(online_threshold_sec=60)
+            aws_online = any(w["online"] and w["target"] in {"aws", "colab"} for w in workers) or (
+                state.aws_session.status in {"booting", "running"}
+            )
             payload = {
                 "jobs": [j.model_dump() for j in jobs],
                 "workers": workers,
-                "colab_online": any(w["online"] and w["target"] == "colab" for w in workers),
+                "aws_online": aws_online,
+                "colab_online": aws_online,
                 "local_online": any(w["online"] and w["target"] == "local" for w in workers),
+                "aws_session": state.aws_session.model_dump(),
             }
             yield f"data: {json.dumps(payload)}\n\n"
             sent += 1
@@ -179,6 +184,20 @@ def enqueue_job(
 
     if body.target == JobTarget.LOCAL and body.auto_run_local:
         state.drain_local_jobs_background()
+    elif (
+        body.target == JobTarget.AWS
+        and state.aws_config.enabled
+        and state.aws_config.auto_launch_ec2
+        and state.aws_config.s3_bucket.strip()
+        and state.aws_session.status in {"stopped", "terminated", "error"}
+    ):
+        try:
+            state.prestage_and_launch_aws(
+                project_id=body.project_id,
+                source_dataset_id=body.source_dataset_id,
+            )
+        except Exception as exc:  # noqa: BLE001 — Keep queued job intact if AWS auto-launch fails
+            job.message = f"Queued for AWS (auto-launch pending: {exc})"
 
     return job.model_dump()
 

@@ -76,11 +76,17 @@ class JobQueue:
         return self.enqueue(spec)
 
     def get_job(self, job_id: str) -> JobSpec | None:
-        found = self.find_job_path(job_id)
-        if not found:
-            return None
-        path, _ = found
-        return read_json_model(path, JobSpec)
+        for _ in range(3):
+            found = self.find_job_path(job_id)
+            if not found:
+                return None
+            path, _ = found
+            try:
+                return read_json_model(path, JobSpec)
+            except FileNotFoundError:
+                # Job transitioned between pending/running/completed concurrently; re-lookup
+                continue
+        return None
 
     def list_jobs(self, project_id: str | None = None) -> list[JobSpec]:
         jobs: list[JobSpec] = []
@@ -149,6 +155,43 @@ class JobQueue:
             atomic_write_json(dst_path, job)
             return job
         return None
+
+    def claim_job(
+        self,
+        job_id: str,
+        *,
+        worker_id: str,
+        worker_device: str,
+    ) -> JobSpec | None:
+        """Atomically claim a specific pending job by ID (used for prioritized AWS batch chaining)."""
+        src_path = self._job_path(job_id, JobStatus.PENDING)
+        if not src_path.is_file():
+            return None
+        try:
+            job = read_json_model(src_path, JobSpec)
+        except (OSError, ValueError):
+            return None
+        dst_path = self._job_path(job_id, JobStatus.RUNNING)
+        moved = False
+        for attempt in range(6):
+            try:
+                os.replace(src_path, dst_path)
+                moved = True
+                break
+            except PermissionError:
+                time.sleep(0.025 * (attempt + 1))
+            except OSError:
+                return None
+        if not moved:
+            return None
+        job.status = JobStatus.RUNNING
+        job.worker_id = worker_id
+        job.worker_device = worker_device
+        job.started_at = job.started_at or utc_now_iso()
+        job.updated_at = utc_now_iso()
+        job.message = f"Claimed by {worker_id} ({worker_device})"
+        atomic_write_json(dst_path, job)
+        return job
 
     def update_progress(
         self,

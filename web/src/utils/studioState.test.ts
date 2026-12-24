@@ -17,12 +17,12 @@ describe("studioState utilities", () => {
     expect(formatBytes(529 * 1024 * 1024)).toBe("529.0 MB");
   });
 
-  it("summarizes online Colab GPU and local workers accurately", () => {
+  it("summarizes online AWS EC2 GPU and local workers accurately", () => {
     const workers: WorkerHeartbeat[] = [
       {
-        worker_id: "colab-pro-gpu",
-        target: "colab",
-        hostname: "colab-vm",
+        worker_id: "fp-gpu-sess1",
+        target: "aws",
+        hostname: "fp-gpu-sess1",
         device: "cuda",
         gpu_name: "NVIDIA L4",
         status: "busy",
@@ -45,9 +45,9 @@ describe("studioState utilities", () => {
       },
     ];
     const summary = summarizeWorkers(workers);
-    expect(summary.colabOnline).toBe(true);
-    expect(summary.colabGpu).toBe("NVIDIA L4");
-    expect(summary.colabBusy).toBe(true);
+    expect(summary.awsOnline).toBe(true);
+    expect(summary.awsGpu).toBe("NVIDIA L4");
+    expect(summary.awsBusy).toBe(true);
     expect(summary.localOnline).toBe(false);
     expect(summary.onlineCount).toBe(1);
   });

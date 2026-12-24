@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from face_pipeline import __version__
 from face_pipeline.models.registry import ModelRegistry
+from server.routes.aws import router as aws_router
 from server.routes.jobs import router as jobs_router
 from server.routes.media import router as media_router
 from server.routes.projects import router as projects_router
@@ -28,6 +29,10 @@ def create_app(
     detector_factory: Callable[[ModelRegistry], Any] | None = None,
     swapper_factory: Callable[[], Any] | None = None,
     dfl_trainer_factory: Callable[[Any], Any] | None = None,
+    ec2_manager_factory: Callable[[Any], Any] | None = None,
+    s3_syncer_factory: Callable[[Any], Any] | None = None,
+    tailscale_client_factory: Callable[[Any, Any], Any] | None = None,
+    preflight_fn: Callable[[Any], Any] | None = None,
     web_dist_dir: Path | None = None,
 ) -> FastAPI:
     app = FastAPI(
@@ -53,6 +58,10 @@ def create_app(
         detector_factory=detector_factory,
         swapper_factory=swapper_factory,
         dfl_trainer_factory=dfl_trainer_factory,
+        ec2_manager_factory=ec2_manager_factory,
+        s3_syncer_factory=s3_syncer_factory,
+        tailscale_client_factory=tailscale_client_factory,
+        preflight_fn=preflight_fn,
     )
 
     @app.get("/api/health", tags=["system"])
@@ -64,6 +73,7 @@ def create_app(
         }
 
     app.include_router(workspace_router)
+    app.include_router(aws_router)
     app.include_router(projects_router)
     app.include_router(media_router)
     app.include_router(tracks_router)

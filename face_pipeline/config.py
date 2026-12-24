@@ -108,6 +108,61 @@ class FacesetExportConfig(BaseModel):
     export_masks: bool = Field(default=True)
 
 
+class AWSConfig(BaseModel):
+    """V4 Ephemeral AWS EC2 + S3 + Tailscale compute configuration (defaults tuned for Philippines -> Seoul)."""
+
+    enabled: bool = Field(default=False, description="Enable AWS EC2 ephemeral GPU compute orchestration.")
+    region: str = Field(default="ap-northeast-2", description="Primary AWS region (default: Seoul).")
+    fallback_regions: list[str] = Field(
+        default_factory=lambda: ["ap-northeast-1", "ap-southeast-1"],
+        description="Ordered APAC fallback regions (Tokyo, Singapore).",
+    )
+    s3_bucket: str = Field(default="", description="Authoritative same-region S3 bucket for models & checkpoints.")
+    s3_prefix: str = Field(default="face-pipeline", description="Top-level S3 key prefix inside the bucket.")
+    golden_ami_id: str = Field(
+        default="",
+        description="Pre-baked Golden AMI ID (leave blank to resolve latest active OSS Nvidia Driver DLAMI via SSM).",
+    )
+    ami_os_preference: Literal["al2023", "ubuntu22", "al2023_proprietary"] = Field(default="al2023")
+    instance_cascade: list[str] = Field(
+        default_factory=lambda: ["g6.2xlarge", "g6.xlarge", "g4dn.2xlarge", "g5.2xlarge"],
+        description="Ordered Spot GPU fallback cascade (all share G/VT vCPU quota & local NVMe).",
+    )
+    use_spot: bool = Field(default=True, description="Prefer EC2 Spot (~52% savings vs On-Demand).")
+    allow_ondemand_fallback: bool = Field(
+        default=False,
+        description="Opt-in On-Demand fallback if all Spot tiers lack capacity.",
+    )
+    max_session_budget_php: float = Field(
+        default=200.0,
+        ge=10.0,
+        le=50_000.0,
+        description="Hard per-session budget cap in Philippine Pesos (triggers checkpoint flush + terminate).",
+    )
+    max_session_hours: float = Field(default=6.0, ge=0.25, le=24.0)
+    php_per_usd: float = Field(default=58.0, ge=30.0, le=100.0, description="USD -> PHP display & budget conversion rate.")
+    idle_terminate_sec: int = Field(
+        default=120,
+        ge=30,
+        le=1800,
+        description="Self-terminate EC2 after this many seconds with an empty AWS job queue.",
+    )
+    s3_scratch_lifecycle_days: int = Field(default=14, ge=1, le=90)
+    iam_instance_profile: str = Field(default="face-pipeline-gpu-worker-profile")
+    security_group_name: str = Field(default="face-pipeline-tailscale-only-sg")
+    security_group_id: str = Field(default="")
+    subnet_id: str = Field(default="")
+    tailscale_auth_key_env: str = Field(
+        default="TAILSCALE_AUTH_KEY",
+        description="Environment variable holding a reusable ephemeral Tailscale auth key.",
+    )
+    tailscale_agent_port: int = Field(default=8765, ge=1024, le=65535)
+    auto_launch_ec2: bool = Field(
+        default=True,
+        description="Automatically pre-stage to S3 and launch EC2 when an AWS job is queued.",
+    )
+
+
 def resolve_default_workspace() -> Path:
     """Resolve the default workspace directory from env var or local fallback."""
     env_val = os.environ.get(DEFAULT_WORKSPACE_ENV)

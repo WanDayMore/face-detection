@@ -63,7 +63,7 @@ interface TrainingStudioPanelProps {
   selectedRunId: string | null;
   dflPretrained: DFLPretrainedItem[];
   trimWindow: TrimWindow | null;
-  colabOnline: boolean;
+  awsOnline: boolean;
   onSelectRun: (runId: string) => void;
   onChangeTrimWindow: (trim: TrimWindow | null) => void;
   onStartTraining: (payload: StartDFLTrainingPayload) => Promise<void>;
@@ -80,7 +80,7 @@ export function TrainingStudioPanel({
   selectedRunId,
   dflPretrained,
   trimWindow,
-  colabOnline,
+  awsOnline,
   onSelectRun,
   onChangeTrimWindow,
   onStartTraining,
@@ -101,7 +101,7 @@ export function TrainingStudioPanel({
   const [uniformYaw, setUniformYaw] = useState<boolean>(true);
   const [useXseg, setUseXseg] = useState<boolean>(true);
   const [ctMode, setCtMode] = useState<"lct" | "rct" | "sot" | "mkl" | "none">("lct");
-  const [target, setTarget] = useState<JobTarget>(colabOnline ? "colab" : "local");
+  const [target, setTarget] = useState<JobTarget>(awsOnline ? "aws" : "local");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -490,8 +490,8 @@ export function TrainingStudioPanel({
                 onChange={(e) => setTarget(e.target.value as JobTarget)}
                 className="w-full bg-studio-card border border-studio-border rounded px-2 py-1 text-xs text-slate-100"
               >
-                <option value="colab">Colab GPU {colabOnline ? "(On)" : "(Q)"}</option>
-                <option value="local">Local CPU</option>
+                <option value="aws">AWS EC2 (GPU Spot) {awsOnline ? "(On)" : "(Auto-Boot)"}</option>
+                <option value="local">Local (CPU · ₱0)</option>
               </select>
             </label>
           </div>

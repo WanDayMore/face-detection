@@ -1,0 +1,44 @@
+{
+  "Rules": [
+    {
+      "ID": "abort-incomplete-multipart-1d",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": ""
+      },
+      "AbortIncompleteMultipartUpload": {
+        "DaysAfterInitiation": 1
+      }
+    },
+    {
+      "ID": "expire-transient-scratch-14d",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "__S3_PREFIX__/scratch/"
+      },
+      "Expiration": {
+        "Days": 14
+      }
+    },
+    {
+      "ID": "expire-transient-jobs-14d",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "__S3_PREFIX__/jobs/completed/"
+      },
+      "Expiration": {
+        "Days": 14
+      }
+    },
+    {
+      "ID": "expire-failed-jobs-14d",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "__S3_PREFIX__/jobs/failed/"
+      },
+      "Expiration": {
+        "Days": 14
+      }
+    }
+  ]
+}

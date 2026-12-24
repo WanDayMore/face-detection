@@ -9,7 +9,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from face_pipeline.config import FacesetExportConfig, Stage1Config, Stage2Config
+from face_pipeline.config import (
+    AWSConfig,
+    FacesetExportConfig,
+    Stage1Config,
+    Stage2Config,
+)
 
 MAX_V2_DURATION_SEC = 300.0  # Hard 5-minute ceiling for V2 neural training & swapping
 
@@ -498,7 +503,15 @@ class TrainingRunMeta(BaseModel):
 class JobTarget(str, Enum):
     ANY = "any"
     LOCAL = "local"
-    COLAB = "colab"
+    AWS = "aws"
+    # Transparent legacy alias so old Colab job JSONs & callers map cleanly to AWS
+    COLAB = "aws"  # noqa: PIE796 — intentional legacy alias for old Colab job JSONs
+
+    @classmethod
+    def _missing_(cls, value: object) -> JobTarget | None:
+        if isinstance(value, str) and value.strip().lower() == "colab":
+            return cls.AWS
+        return None
 
 
 class JobStatus(str, Enum):
@@ -513,7 +526,7 @@ class JobSpec(BaseModel):
     job_id: str
     project_id: str
     job_type: JobType
-    target: JobTarget = JobTarget.COLAB
+    target: JobTarget = JobTarget.AWS
     status: JobStatus = JobStatus.PENDING
     created_at: str = Field(default_factory=utc_now_iso)
     started_at: str | None = None
@@ -549,4 +562,94 @@ class WorkerHeartbeat(BaseModel):
     gpu_name: str | None = None
     status: Literal["idle", "busy", "offline"] = "idle"
     current_job_id: str | None = None
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class SpotTierQuote(BaseModel):
+    """Live AZ-aware Spot & On-Demand pricing quote for one GPU instance tier."""
+
+    instance_type: str
+    gpu_name: str
+    vcpus: int
+    ram_gb: int
+    vram_gb: int
+    nvme_gb: int
+    available_azs: list[str] = Field(default_factory=list)
+    cheapest_az: str | None = None
+    spot_usd_hr: float | None = None
+    spot_php_hr: float | None = None
+    ondemand_usd_hr: float
+    ondemand_php_hr: float
+    eligible_for_quota: bool = True
+    notes: str = ""
+
+
+class AWSPreflightReport(BaseModel):
+    """Pre-flight verification of AWS credentials, G/VT vCPU quotas, active SSM DLAMI, AZ Spot quotes & S3."""
+
+    ok: bool = False
+    region: str
+    account_id: str | None = None
+    caller_arn: str | None = None
+    spot_g_vcpu_quota: int = 0
+    ondemand_g_vcpu_quota: int = 0
+    quota_ok: bool = False
+    quota_help_cmd: str = ""
+    resolved_base_ami_id: str | None = None
+    resolved_base_ami_ssm_path: str | None = None
+    golden_ami_ready: bool = False
+    s3_bucket_ready: bool = False
+    tailscale_key_configured: bool = False
+    recommended_tier: str | None = None
+    recommended_az: str | None = None
+    tier_quotes: list[SpotTierQuote] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    checked_at: str = Field(default_factory=utc_now_iso)
+
+
+class AWSSessionState(BaseModel):
+    """Live ephemeral AWS EC2 compute session telemetry & PHP/USD cost state."""
+
+    session_id: str
+    status: Literal[
+        "stopped",
+        "prestaging",
+        "booting",
+        "running",
+        "flushing",
+        "terminating",
+        "terminated",
+        "error",
+    ] = "stopped"
+    region: str = "ap-northeast-2"
+    availability_zone: str | None = None
+    instance_id: str | None = None
+    instance_type: str | None = None
+    market_type: Literal["spot", "on_demand"] = "spot"
+    hourly_usd: float = 0.0
+    hourly_php: float = 0.0
+    elapsed_sec: float = 0.0
+    estimated_cost_usd: float = 0.0
+    estimated_cost_php: float = 0.0
+    max_budget_php: float = 200.0
+    tailscale_hostname: str | None = None
+    tailscale_ip: str | None = None
+    tailscale_latency_ms: float | None = None
+    gpu_util_pct: float | None = None
+    vram_used_mb: int | None = None
+    vram_total_mb: int | None = None
+    gpu_temp_c: int | None = None
+    gpu_power_w: float | None = None
+    active_job_id: str | None = None
+    termination_reason: str | None = None
+    started_at: str | None = None
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class AWSConfigFile(BaseModel):
+    """Persisted workspace AWS configuration wrapper."""
+
+    version: int = 1
+    config: AWSConfig = Field(default_factory=AWSConfig)
     updated_at: str = Field(default_factory=utc_now_iso)

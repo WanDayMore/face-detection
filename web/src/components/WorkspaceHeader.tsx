@@ -3,7 +3,6 @@ import {
   Activity,
   ArrowLeft,
   CheckCircle2,
-  Cloud,
   Cpu,
   Download,
   FolderSync,
@@ -13,7 +12,8 @@ import {
   X,
 } from "lucide-react";
 import type { JobSpec, WorkspaceInfo } from "../types";
-import { computeModelReadiness, formatBytes, summarizeWorkers } from "../utils/studioState";
+import { computeModelReadiness, formatBytes } from "../utils/studioState";
+import { AWSComputeBar } from "./AWSComputeBar";
 
 interface WorkspaceHeaderProps {
   workspace: WorkspaceInfo | null;
@@ -23,6 +23,7 @@ interface WorkspaceHeaderProps {
   onSwitchWorkspace: (newRoot: string) => Promise<void>;
   onDownloadModel: (key: string) => Promise<void>;
   onOpenJobs?: () => void;
+  onOpenAws?: () => void;
 }
 
 export function WorkspaceHeader({
@@ -33,6 +34,7 @@ export function WorkspaceHeader({
   onSwitchWorkspace,
   onDownloadModel,
   onOpenJobs,
+  onOpenAws,
 }: WorkspaceHeaderProps) {
   const [wsModalOpen, setWsModalOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
@@ -41,7 +43,6 @@ export function WorkspaceHeader({
   const [wsError, setWsError] = useState<string | null>(null);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
 
-  const workerSummary = summarizeWorkers(workspace?.workers ?? []);
   const modelReadiness = computeModelReadiness(workspace?.models ?? []);
   const activeJobsCount = jobs.filter((j) => j.status === "running" || j.status === "pending").length;
 
@@ -117,42 +118,15 @@ export function WorkspaceHeader({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {/* Live Colab Pro Worker Indicator */}
-          <div
-            title={
-              workerSummary.colabOnline
-                ? `Colab Pro worker online (${workerSummary.colabGpu ?? "GPU"})`
-                : "Run notebooks/colab_worker.ipynb on Google Colab Pro to process jobs on cloud GPU"
-            }
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${
-              workerSummary.colabOnline
-                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
-                : "bg-slate-800/80 text-slate-400 border-studio-border"
-            }`}
-          >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                workerSummary.colabOnline
-                  ? workerSummary.colabBusy
-                    ? "bg-amber-400 animate-pulse"
-                    : "bg-emerald-400"
-                  : "bg-slate-500"
-              }`}
-            />
-            <Cloud className="w-3.5 h-3.5" />
-            <span>
-              {workerSummary.colabOnline
-                ? workerSummary.colabGpu
-                  ? `Colab (${workerSummary.colabGpu})`
-                  : "Colab Online"
-                : "Colab Offline"}
-            </span>
-          </div>
+          {/* Live AWS EC2 GPU Spot Compute & Tailscale Bar */}
+          {onOpenAws && (
+            <AWSComputeBar session={workspace?.aws_session} onOpenDrawer={onOpenAws} />
+          )}
 
           {/* Local CPU Badge */}
           <div className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs border bg-studio-card text-slate-300 border-studio-border">
             <Cpu className="w-3.5 h-3.5 text-sky-400" />
-            <span>Local CPU</span>
+            <span>Local (CPU · ₱0)</span>
           </div>
 
           {/* Model Cache Button */}
@@ -204,10 +178,10 @@ export function WorkspaceHeader({
               </button>
             </div>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Point to a local folder for offline work, or a{" "}
-              <strong className="text-slate-200">Google Drive for Desktop</strong> folder (e.g.{" "}
-              <code className="text-sky-300">G:\My Drive\face-pipeline</code>) to sync jobs,
-              checkpoints, and cached models directly with your Colab Pro GPU worker.
+              Point to a local workspace folder (e.g.{" "}
+              <code className="text-sky-300">C:\workspace_data</code>). When launching GPU jobs,
+              inputs are automatically pre-staged to your S3 bucket at ₱0 before booting an
+              ephemeral AWS EC2 Spot worker.
             </p>
             <form onSubmit={handleSwitch} className="space-y-3">
               <input

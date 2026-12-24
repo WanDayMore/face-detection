@@ -1,0 +1,555 @@
+"""V4 Ephemeral AWS EC2 Spot Orchestrator with AZ-aware 5-tier cascade & 3-layer auto-termination."""
+
+from __future__ import annotations
+
+import logging
+import shlex
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from face_pipeline.config import AWSConfig
+from face_pipeline.storage.schemas import AWSSessionState, SpotTierQuote, utc_now_iso
+
+from .aws_config import (
+    GPU_INSTANCE_SPECS,
+    cloudwatch_terminate_arn,
+    estimate_session_cost,
+    usd_to_php,
+)
+from .preflight import query_az_spot_quotes, resolve_latest_dlami
+
+logger = logging.getLogger(__name__)
+
+EPHEMERAL_TAG_KEY = "face-pipeline:ephemeral"
+EPHEMERAL_TAG_VALUE = "true"
+CLOUDWATCH_ALARM_PREFIX = "face-pipeline-idle-"
+
+# AWS EC2 error codes that justify cascading to the next AZ or GPU tier
+CAPACITY_FALLBACK_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "InsufficientInstanceCapacity",
+        "SpotMaxPriceTooLow",
+        "MaxSpotInstanceCountExceeded",
+        "Unsupported",
+        "InstanceLimitExceeded",
+    }
+)
+
+
+def _extract_aws_error_code(exc: Exception) -> str:
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        err = resp.get("Error")
+        if isinstance(err, dict) and err.get("Code"):
+            return str(err["Code"])
+    return exc.__class__.__name__
+
+
+def build_worker_user_data(
+    *,
+    session_id: str,
+    s3_bucket: str,
+    s3_prefix: str,
+    region: str,
+    tailscale_auth_key: str,
+    hourly_usd: float,
+    php_per_usd: float,
+    max_budget_php: float,
+    idle_terminate_sec: int,
+    max_session_hours: float = 4.0,
+    tailscale_hostname: str | None = None,
+    alarm_name: str | None = None,
+    extra_worker_args: list[str] | None = None,
+) -> str:
+    """Generate an ephemeral EC2 bootstrap script with NVMe mount, Tailscale WireGuard & fail-safe shutdown."""
+    hostname = tailscale_hostname or f"fp-gpu-{session_id}"
+    extra = " ".join(shlex.quote(a) for a in (extra_worker_args or []))
+    alarm_env = shlex.quote(alarm_name or "")
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "",
+        "exec > >(tee -a /var/log/face-pipeline-userdata.log) 2>&1",
+        'echo "[fp-userdata] Booting ephemeral GPU worker session ' + session_id + '"',
+        "",
+        "# Layer-1 fail-safe: guarantee OS shutdown -> EC2 termination on any exit/crash",
+        "cleanup_and_halt() {",
+        "  local rc=$?",
+        '  echo "[fp-userdata] Worker exited (rc=$rc); halting instance for auto-termination..."',
+        "  sync || true",
+        "  sudo shutdown -h now || shutdown -h now || true",
+        "}",
+        "trap cleanup_and_halt EXIT",
+        "",
+        "# 1. Mount local NVMe instance store (225-450 GB ephemeral scratchpad)",
+        "if [ -x /usr/local/bin/mount-nvme-scratch.sh ]; then",
+        "  sudo /usr/local/bin/mount-nvme-scratch.sh /mnt/nvme_scratch",
+        "else",
+        "  sudo mkdir -p /mnt/nvme_scratch",
+        "  sudo chmod 1777 /mnt/nvme_scratch",
+        "fi",
+        "",
+        "# 2. Join Tailscale WireGuard mesh ephemerally (0 public inbound ports)",
+        "sudo systemctl enable --now tailscaled || true",
+        (
+            "sudo tailscale up "
+            f"--authkey={shlex.quote(tailscale_auth_key)} "
+            f"--hostname={shlex.quote(hostname)} "
+            "--ephemeral --accept-routes=false"
+        ),
+        "",
+        "# 3. Export runtime environment for AWS batch-chaining worker & watchdog",
+        "export FACE_PIPELINE_SCRATCH_DIR=/mnt/nvme_scratch",
+        f"export FACE_PIPELINE_AWS_SESSION_ID={shlex.quote(session_id)}",
+        f"export FACE_PIPELINE_AWS_REGION={shlex.quote(region)}",
+        f"export FACE_PIPELINE_S3_BUCKET={shlex.quote(s3_bucket)}",
+        f"export FACE_PIPELINE_S3_PREFIX={shlex.quote(s3_prefix)}",
+        f"export FACE_PIPELINE_HOURLY_USD={hourly_usd:.4f}",
+        f"export FACE_PIPELINE_PHP_PER_USD={php_per_usd:.2f}",
+        f"export FACE_PIPELINE_MAX_BUDGET_PHP={max_budget_php:.2f}",
+        f"export FACE_PIPELINE_MAX_SESSION_HOURS={max_session_hours:.2f}",
+        f"export FACE_PIPELINE_IDLE_TERMINATE_SEC={int(idle_terminate_sec)}",
+        f"export FACE_PIPELINE_ALARM_NAME={alarm_env}",
+        "export FACE_PIPELINE_DFL_PYTHON=/opt/face-pipeline/micromamba/envs/dfl/bin/python",
+        "export FACE_PIPELINE_DFL_REPO=/opt/face-pipeline/DeepFaceLab",
+        "",
+        "# 4. Launch batch-chaining AWS worker (drains all queued AWS jobs then exits cleanly)",
+        "if [ -x /opt/face-pipeline/venv/bin/face-pipeline ]; then",
+        "  FP_BIN=/opt/face-pipeline/venv/bin/face-pipeline",
+        "elif [ -x /opt/face-pipeline/.venv/bin/face-pipeline ]; then",
+        "  FP_BIN=/opt/face-pipeline/.venv/bin/face-pipeline",
+        "else",
+        "  FP_BIN=face-pipeline",
+        "fi",
+        (
+            '"$FP_BIN" worker '
+            "--backend aws "
+            "--device cuda "
+            f"--worker-id {shlex.quote(hostname)} "
+            f"--s3-bucket {shlex.quote(s3_bucket)} "
+            f"--s3-prefix {shlex.quote(s3_prefix)} "
+            f"--region {shlex.quote(region)} "
+            f"--session-id {shlex.quote(session_id)}"
+            + (f" {extra}" if extra else "")
+        ),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+class EC2ComputeManager:
+    """Manages ephemeral GPU Spot EC2 sessions with AZ-aware cascade, CloudWatch kill-switch & orphan cleanup."""
+
+    def __init__(
+        self,
+        config: AWSConfig,
+        *,
+        ec2_client: Any | None = None,
+        cw_client: Any | None = None,
+        ssm_client: Any | None = None,
+    ) -> None:
+        self.config = config
+        self._ec2_client = ec2_client
+        self._cw_client = cw_client
+        self._ssm_client = ssm_client
+
+    @property
+    def ec2(self) -> Any:
+        if self._ec2_client is None:
+            import boto3
+
+            self._ec2_client = boto3.client("ec2", region_name=self.config.region)
+        return self._ec2_client
+
+    @property
+    def cw(self) -> Any:
+        if self._cw_client is None:
+            import boto3
+
+            self._cw_client = boto3.client("cloudwatch", region_name=self.config.region)
+        return self._cw_client
+
+    @property
+    def ssm(self) -> Any:
+        if self._ssm_client is None:
+            import boto3
+
+            self._ssm_client = boto3.client("ssm", region_name=self.config.region)
+        return self._ssm_client
+
+    def verify_zero_inbound_security_group(self, security_group_id: str) -> None:
+        """Raise ValueError if `security_group_id` exposes any public/inbound rules."""
+        resp = self.ec2.describe_security_groups(GroupIds=[security_group_id])
+        groups = resp.get("SecurityGroups", [])
+        if not groups:
+            raise ValueError(f"Security Group {security_group_id} not found in {self.config.region}.")
+        inbound = groups[0].get("IpPermissions", [])
+        if inbound:
+            raise ValueError(
+                f"Security Group {security_group_id} has {len(inbound)} inbound rule(s); "
+                "V4 Tailscale-only architecture requires 0 inbound rules."
+            )
+
+    def attach_idle_terminate_alarm(
+        self,
+        instance_id: str,
+        *,
+        region: str | None = None,
+        threshold_cpu_pct: float = 5.0,
+        period_sec: int = 300,
+        evaluation_periods: int = 3,
+    ) -> str:
+        """Attach Layer-3 CloudWatch dead-man's-switch alarm (`CPUUtilization < 5%` for 15 min -> terminate)."""
+        target_region = region or self.config.region
+        alarm_name = f"{CLOUDWATCH_ALARM_PREFIX}{instance_id}"
+        self.cw.put_metric_alarm(
+            AlarmName=alarm_name,
+            AlarmDescription=(
+                f"Auto-terminate ephemeral face-pipeline GPU instance {instance_id} "
+                f"if CPU < {threshold_cpu_pct}% for {(period_sec * evaluation_periods) // 60} min."
+            ),
+            ActionsEnabled=True,
+            AlarmActions=[cloudwatch_terminate_arn(target_region)],
+            MetricName="CPUUtilization",
+            Namespace="AWS/EC2",
+            Statistic="Average",
+            Dimensions=[{"Name": "InstanceId", "Value": instance_id}],
+            Period=int(period_sec),
+            EvaluationPeriods=int(evaluation_periods),
+            Threshold=float(threshold_cpu_pct),
+            ComparisonOperator="LessThanThreshold",
+            TreatMissingData="notBreaching",
+        )
+        return alarm_name
+
+    def delete_idle_alarm(self, alarm_name: str) -> None:
+        """Best-effort delete of a CloudWatch idle auto-terminate alarm."""
+        if not alarm_name:
+            return
+        try:
+            self.cw.delete_alarms(AlarmNames=[alarm_name])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to delete CloudWatch alarm %s: %s", alarm_name, exc)
+
+    def _build_launch_attempts(
+        self,
+        tier_quotes: list[SpotTierQuote],
+        *,
+        spot_vcpu_quota: int | None = None,
+        ondemand_vcpu_quota: int | None = None,
+    ) -> list[tuple[str, str | None, str, float]]:
+        """Build ordered `(instance_type, az, market_type, hourly_usd)` attempts respecting cascade & opt-in guard."""
+        quote_by_type = {q.instance_type: q for q in tier_quotes}
+        attempts: list[tuple[str, str | None, str, float]] = []
+
+        # 1. Spot attempts (ordered by instance_cascade, cheapest AZ first per tier)
+        if self.config.use_spot:
+            for itype in self.config.instance_cascade:
+                spec = GPU_INSTANCE_SPECS.get(itype)
+                if spec is None:
+                    continue
+                if spot_vcpu_quota is not None and spot_vcpu_quota > 0 and spec.vcpus > spot_vcpu_quota:
+                    continue
+                q = quote_by_type.get(itype)
+                az_candidates: list[str | None] = []
+                if q and q.cheapest_az:
+                    az_candidates.append(q.cheapest_az)
+                if q:
+                    for az in q.available_azs:
+                        if az not in az_candidates:
+                            az_candidates.append(az)
+                if not az_candidates:
+                    az_candidates = [None]
+                hourly_usd = (
+                    q.spot_usd_hr
+                    if (q is not None and q.spot_usd_hr is not None)
+                    else spec.fallback_spot_usd_hr
+                )
+                for az in az_candidates:
+                    attempts.append((itype, az, "spot", float(hourly_usd)))
+
+        # 2. On-Demand attempts (STRICTLY opt-in via allow_ondemand_fallback=True or use_spot=False)
+        if (not self.config.use_spot) or self.config.allow_ondemand_fallback:
+            for itype in self.config.instance_cascade:
+                spec = GPU_INSTANCE_SPECS.get(itype)
+                if spec is None:
+                    continue
+                if (
+                    ondemand_vcpu_quota is not None
+                    and ondemand_vcpu_quota > 0
+                    and spec.vcpus > ondemand_vcpu_quota
+                ):
+                    continue
+                q = quote_by_type.get(itype)
+                az_candidates = list(q.available_azs) if (q and q.available_azs) else [None]
+                for az in az_candidates:
+                    attempts.append((itype, az, "on_demand", float(spec.ondemand_usd_hr)))
+
+        return attempts
+
+    def launch_session(
+        self,
+        *,
+        project_id: str | None = None,
+        session_id: str | None = None,
+        tailscale_auth_key: str = "",
+        tier_quotes: list[SpotTierQuote] | None = None,
+        spot_vcpu_quota: int | None = None,
+        ondemand_vcpu_quota: int | None = None,
+        root_ebs_gb: int = 80,
+        root_device_name: str = "/dev/xvda",
+        verify_sg: bool = True,
+        attach_alarm: bool = True,
+        dry_run: bool = False,
+    ) -> AWSSessionState:
+        """Launch an ephemeral GPU instance via modern `ec2:RunInstances` with AZ-aware Spot cascade."""
+        if not self.config.s3_bucket:
+            raise ValueError("AWSConfig.s3_bucket must be configured before launching an EC2 session.")
+        resolved_sg_id = self.config.security_group_id.strip()
+        if verify_sg and resolved_sg_id:
+            self.verify_zero_inbound_security_group(resolved_sg_id)
+
+        sid = session_id or f"sess_{uuid.uuid4().hex[:8]}"
+        ts_hostname = f"fp-gpu-{sid}"
+
+        # Resolve Golden AMI or dynamic non-deprecated SSM DLAMI
+        ami_id = self.config.golden_ami_id.strip()
+        if not ami_id:
+            resolved_ami, _ssm_path = resolve_latest_dlami(
+                self.ssm,
+                os_preference=self.config.ami_os_preference,
+            )
+            if not resolved_ami:
+                raise RuntimeError(
+                    f"Could not resolve an active Deep Learning Base AMI in {self.config.region}."
+                )
+            ami_id = resolved_ami
+
+        quotes = (
+            tier_quotes
+            if tier_quotes is not None
+            else query_az_spot_quotes(
+                self.ec2,
+                self.config.instance_cascade,
+                php_per_usd=self.config.php_per_usd,
+                spot_vcpu_quota=spot_vcpu_quota,
+            )
+        )
+        attempts = self._build_launch_attempts(
+            quotes,
+            spot_vcpu_quota=spot_vcpu_quota,
+            ondemand_vcpu_quota=ondemand_vcpu_quota,
+        )
+        if not attempts:
+            raise RuntimeError(
+                f"No eligible GPU instance tiers available for cascade {self.config.instance_cascade} "
+                f"in {self.config.region}."
+            )
+
+        last_errors: list[str] = []
+        for itype, az, market_type, hourly_usd in attempts:
+            user_data = build_worker_user_data(
+                session_id=sid,
+                s3_bucket=self.config.s3_bucket,
+                s3_prefix=self.config.s3_prefix,
+                region=self.config.region,
+                tailscale_auth_key=tailscale_auth_key,
+                hourly_usd=hourly_usd,
+                php_per_usd=self.config.php_per_usd,
+                max_budget_php=self.config.max_session_budget_php,
+                idle_terminate_sec=self.config.idle_terminate_sec,
+                max_session_hours=self.config.max_session_hours,
+                tailscale_hostname=ts_hostname,
+            )
+
+            tags = [
+                {"Key": "Name", "Value": ts_hostname},
+                {"Key": EPHEMERAL_TAG_KEY, "Value": EPHEMERAL_TAG_VALUE},
+                {"Key": "face-pipeline:session", "Value": sid},
+                {"Key": "face-pipeline:market", "Value": market_type},
+            ]
+            if project_id:
+                tags.append({"Key": "face-pipeline:project", "Value": project_id})
+
+            run_kwargs: dict[str, Any] = {
+                "ImageId": ami_id,
+                "InstanceType": itype,
+                "MinCount": 1,
+                "MaxCount": 1,
+                "InstanceInitiatedShutdownBehavior": "terminate",
+                "MetadataOptions": {
+                    "HttpTokens": "required",
+                    "HttpEndpoint": "enabled",
+                    "HttpPutResponseHopLimit": 1,
+                },
+                "BlockDeviceMappings": [
+                    {
+                        "DeviceName": root_device_name,
+                        "Ebs": {
+                            "VolumeSize": int(root_ebs_gb),
+                            "VolumeType": "gp3",
+                            "DeleteOnTermination": True,
+                        },
+                    }
+                ],
+                "TagSpecifications": [
+                    {"ResourceType": "instance", "Tags": tags},
+                    {"ResourceType": "volume", "Tags": tags},
+                ],
+                "UserData": user_data,
+                "DryRun": dry_run,
+            }
+            if market_type == "spot":
+                run_kwargs["InstanceMarketOptions"] = {
+                    "MarketType": "spot",
+                    "SpotOptions": {
+                        "SpotInstanceType": "one-time",
+                        "InstanceInterruptionBehavior": "terminate",
+                    },
+                }
+            if az:
+                run_kwargs["Placement"] = {"AvailabilityZone": az}
+            if self.config.security_group_id:
+                run_kwargs["SecurityGroupIds"] = [self.config.security_group_id]
+            if self.config.subnet_id:
+                run_kwargs["SubnetId"] = self.config.subnet_id
+            if self.config.iam_instance_profile:
+                run_kwargs["IamInstanceProfile"] = {"Name": self.config.iam_instance_profile}
+
+            try:
+                resp = self.ec2.run_instances(**run_kwargs)
+                instances = resp.get("Instances", [])
+                if not instances:
+                    raise RuntimeError("ec2:RunInstances returned an empty Instances list.")
+                inst = instances[0]
+                instance_id = str(inst["InstanceId"])
+                actual_az = str(inst.get("Placement", {}).get("AvailabilityZone") or az or "")
+                now_iso = utc_now_iso()
+
+                if attach_alarm and not dry_run:
+                    self.attach_idle_terminate_alarm(instance_id, region=self.config.region)
+
+                return AWSSessionState(
+                    session_id=sid,
+                    status="booting",
+                    region=self.config.region,
+                    availability_zone=actual_az or None,
+                    instance_id=instance_id,
+                    instance_type=itype,
+                    market_type="spot" if market_type == "spot" else "on_demand",
+                    hourly_usd=round(hourly_usd, 4),
+                    hourly_php=usd_to_php(hourly_usd, self.config.php_per_usd),
+                    elapsed_sec=0.0,
+                    estimated_cost_usd=0.0,
+                    estimated_cost_php=0.0,
+                    max_budget_php=self.config.max_session_budget_php,
+                    tailscale_hostname=ts_hostname,
+                    started_at=now_iso,
+                    updated_at=now_iso,
+                )
+            except Exception as exc:
+                code = _extract_aws_error_code(exc)
+                if code in CAPACITY_FALLBACK_ERROR_CODES:
+                    msg = f"{itype} ({market_type}, az={az or 'any'}): {code}"
+                    logger.warning("Spot/EC2 capacity fallback triggered — %s", msg)
+                    last_errors.append(msg)
+                    continue
+                raise
+
+        ondemand_hint = (
+            ""
+            if self.config.allow_ondemand_fallback
+            else " On-Demand fallback is disabled (set allow_ondemand_fallback=True to opt in)."
+        )
+        raise RuntimeError(
+            f"All EC2 GPU launch tiers exhausted in {self.config.region}.{ondemand_hint} "
+            f"Attempts: {'; '.join(last_errors)}"
+        )
+
+    def refresh_session_cost(
+        self,
+        state: AWSSessionState,
+        *,
+        now: datetime | None = None,
+    ) -> AWSSessionState:
+        """Return an updated copy of `state` with live elapsed seconds and USD/PHP session cost."""
+        if not state.started_at:
+            return state
+        started = datetime.fromisoformat(state.started_at)
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        ref_now = now or datetime.now(timezone.utc)
+        elapsed = max(0.0, (ref_now - started).total_seconds())
+        cost_usd, cost_php = estimate_session_cost(
+            elapsed, state.hourly_usd, self.config.php_per_usd
+        )
+        return state.model_copy(
+            update={
+                "elapsed_sec": round(elapsed, 2),
+                "estimated_cost_usd": cost_usd,
+                "estimated_cost_php": cost_php,
+                "updated_at": ref_now.isoformat(),
+            }
+        )
+
+    def terminate_instance(
+        self,
+        instance_id: str,
+        *,
+        alarm_name: str | None = None,
+        reason: str = "completed",
+    ) -> dict[str, Any]:
+        """Delete the instance's CloudWatch dead-man's-switch alarm and terminate the EC2 instance."""
+        resolved_alarm = alarm_name or f"{CLOUDWATCH_ALARM_PREFIX}{instance_id}"
+        self.delete_idle_alarm(resolved_alarm)
+        resp = self.ec2.terminate_instances(InstanceIds=[instance_id])
+        logger.info("Terminated ephemeral EC2 instance %s (reason=%s)", instance_id, reason)
+        return {
+            "instance_id": instance_id,
+            "alarm_deleted": resolved_alarm,
+            "reason": reason,
+            "terminating_instances": resp.get("TerminatingInstances", []),
+        }
+
+    def list_ephemeral_instances(self) -> list[dict[str, Any]]:
+        """List all active (`pending`/`running`) instances tagged `face-pipeline:ephemeral=true`."""
+        resp = self.ec2.describe_instances(
+            Filters=[
+                {"Name": f"tag:{EPHEMERAL_TAG_KEY}", "Values": [EPHEMERAL_TAG_VALUE]},
+                {"Name": "instance-state-name", "Values": ["pending", "running"]},
+            ]
+        )
+        found: list[dict[str, Any]] = []
+        for res in resp.get("Reservations", []):
+            for inst in res.get("Instances", []):
+                tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
+                found.append(
+                    {
+                        "instance_id": str(inst["InstanceId"]),
+                        "instance_type": str(inst.get("InstanceType", "")),
+                        "state": str(inst.get("State", {}).get("Name", "")),
+                        "availability_zone": str(
+                            inst.get("Placement", {}).get("AvailabilityZone", "")
+                        ),
+                        "session_id": tags.get("face-pipeline:session"),
+                        "project_id": tags.get("face-pipeline:project"),
+                    }
+                )
+        return found
+
+    def cleanup_orphans(
+        self,
+        *,
+        exclude_instance_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Terminate all lingering ephemeral GPU instances (and remove their CloudWatch alarms)."""
+        excluded = exclude_instance_ids or set()
+        terminated: list[str] = []
+        for inst in self.list_ephemeral_instances():
+            iid = inst["instance_id"]
+            if iid in excluded:
+                continue
+            self.terminate_instance(iid, reason="orphan_cleanup")
+            terminated.append(iid)
+        return terminated

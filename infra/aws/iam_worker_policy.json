@@ -1,0 +1,56 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "S3WorkspaceBucketList",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket",
+        "s3:GetBucketLocation"
+      ],
+      "Resource": "arn:aws:s3:::__S3_BUCKET__"
+    },
+    {
+      "Sid": "S3WorkspaceObjectsRW",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:AbortMultipartUpload",
+        "s3:ListMultipartUploadParts"
+      ],
+      "Resource": "arn:aws:s3:::__S3_BUCKET__/*"
+    },
+    {
+      "Sid": "EC2SelfTerminateEphemeralOnly",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:TerminateInstances"
+      ],
+      "Resource": "arn:aws:ec2:__AWS_REGION__:*:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/face-pipeline:ephemeral": "true"
+        }
+      }
+    },
+    {
+      "Sid": "EC2DescribeSelf",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeInstances",
+        "ec2:DescribeTags"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CloudWatchAlarmCleanup",
+      "Effect": "Allow",
+      "Action": [
+        "cloudwatch:DeleteAlarms"
+      ],
+      "Resource": "arn:aws:cloudwatch:__AWS_REGION__:*:alarm:face-pipeline-idle-*"
+    }
+  ]
+}

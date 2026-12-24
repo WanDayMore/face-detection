@@ -1,0 +1,371 @@
+"""High-throughput Amazon S3 workspace syncer with ETag/size skipping, Pre-Stage-Before-Boot, and async checkpoints."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import queue
+import threading
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from face_pipeline.storage.workspace import WorkspaceManager
+
+logger = logging.getLogger(__name__)
+
+# Heavy raw DFL checkpoint weights that MUST stay inside same-region S3 ($0/GB to EC2)
+# and NEVER be pulled over $0.126/GB AWS internet egress to the local Philippines PC.
+HEAVY_CLOUD_ONLY_SUFFIXES: frozenset[str] = frozenset({".npy", ".dat", ".h5"})
+HEAVY_CLOUD_ONLY_SEGMENTS: frozenset[str] = frozenset({"dfl_workspace"})
+
+
+def _md5_file(path: Path) -> str:
+    # S3 ETag comparison only (non-cryptographic)
+    h = hashlib.md5()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+@dataclass
+class S3SyncStats:
+    uploaded: int = 0
+    downloaded: int = 0
+    skipped: int = 0
+    bytes_transferred: int = 0
+
+
+class S3WorkspaceSyncer:
+    """Manages idempotent multipart transfers between local/NVMe directories and `s3://<bucket>/<prefix>/`."""
+
+    def __init__(
+        self,
+        bucket: str,
+        prefix: str = "face-pipeline",
+        region: str = "ap-northeast-2",
+        s3_client: Any | None = None,
+    ) -> None:
+        self.bucket = bucket.strip()
+        self.prefix = prefix.strip("/")
+        self.region = region
+        self._s3_client = s3_client
+
+    @property
+    def client(self) -> Any:
+        if self._s3_client is None:
+            import boto3
+
+            self._s3_client = boto3.client("s3", region_name=self.region)
+        return self._s3_client
+
+    def s3_key(self, rel_path: str) -> str:
+        clean = rel_path.replace("\\", "/").lstrip("/")
+        return f"{self.prefix}/{clean}" if self.prefix else clean
+
+    def list_remote_objects(self, rel_prefix: str) -> dict[str, tuple[int, str]]:
+        """Return `{s3_key: (size_bytes, clean_etag)}` under `rel_prefix`."""
+        full_prefix = self.s3_key(rel_prefix)
+        out: dict[str, tuple[int, str]] = {}
+        token: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": self.bucket, "Prefix": full_prefix}
+            if token:
+                kwargs["ContinuationToken"] = token
+            resp = self.client.list_objects_v2(**kwargs)
+            for item in resp.get("Contents", []):
+                key = str(item["Key"])
+                size = int(item.get("Size", 0))
+                etag = str(item.get("ETag", "")).strip('"')
+                out[key] = (size, etag)
+            if not resp.get("IsTruncated"):
+                break
+            token = resp.get("NextContinuationToken")
+        return out
+
+    def upload_file(
+        self,
+        local_path: Path,
+        rel_key: str,
+        *,
+        remote_index: dict[str, tuple[int, str]] | None = None,
+    ) -> tuple[bool, int]:
+        """Upload `local_path` to `rel_key` if missing or changed (size/MD5 ETag check)."""
+        if not local_path.is_file():
+            return False, 0
+        key = self.s3_key(rel_key)
+        fsize = local_path.stat().st_size
+
+        if remote_index is not None and key in remote_index:
+            rsize, retag = remote_index[key]
+            # Single-part S3 ETags equal hex MD5; multipart ETags contain '-'
+            if rsize == fsize and ("-" in retag or _md5_file(local_path) == retag):
+                return False, 0
+
+        self.client.upload_file(str(local_path), self.bucket, key)
+        return True, fsize
+
+    def delete_key(self, rel_key: str) -> None:
+        """Best-effort delete a single S3 object key (e.g. removing claimed/completed `jobs/pending/<id>.json`)."""
+        key = self.s3_key(rel_key)
+        try:
+            self.client.delete_object(Bucket=self.bucket, Key=key)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("S3 delete_object skipped for %s: %s", key, exc)
+
+    def download_file(
+        self,
+        rel_key: str,
+        local_path: Path,
+        *,
+        expected_size: int | None = None,
+        expected_etag: str | None = None,
+    ) -> tuple[bool, int]:
+        """Atomically download `rel_key` to `local_path` if missing or changed."""
+        key = self.s3_key(rel_key)
+        if (
+            local_path.is_file()
+            and expected_size is not None
+            and local_path.stat().st_size == expected_size
+            and (not expected_etag or "-" in expected_etag or _md5_file(local_path) == expected_etag)
+        ):
+            return False, 0
+
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = local_path.parent / f".{local_path.name}.s3tmp.{uuid.uuid4().hex[:8]}"
+        try:
+            self.client.download_file(self.bucket, key, str(tmp))
+            size = tmp.stat().st_size
+            os.replace(tmp, local_path)
+            return True, size
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+
+    def sync_dir_to_s3(
+        self,
+        local_dir: Path,
+        rel_prefix: str,
+        *,
+        skip_suffixes: frozenset[str] = frozenset(),
+    ) -> S3SyncStats:
+        stats = S3SyncStats()
+        if not local_dir.is_dir():
+            return stats
+        remote_idx = self.list_remote_objects(rel_prefix)
+        base_prefix = rel_prefix.strip("/")
+        for child in sorted(local_dir.rglob("*")):
+            if not child.is_file():
+                continue
+            if child.name.startswith(".") and ".tmp." in child.name:
+                continue
+            if skip_suffixes and child.suffix.lower() in skip_suffixes:
+                continue
+            rel_child = child.relative_to(local_dir).as_posix()
+            rel_key = f"{base_prefix}/{rel_child}" if base_prefix else rel_child
+            did_up, nbytes = self.upload_file(child, rel_key, remote_index=remote_idx)
+            if did_up:
+                stats.uploaded += 1
+                stats.bytes_transferred += nbytes
+            else:
+                stats.skipped += 1
+        return stats
+
+    def sync_s3_to_dir(
+        self,
+        rel_prefix: str,
+        local_dir: Path,
+        *,
+        exclude_segments: frozenset[str] = frozenset(),
+        exclude_suffixes: frozenset[str] = frozenset(),
+    ) -> S3SyncStats:
+        stats = S3SyncStats()
+        local_dir.mkdir(parents=True, exist_ok=True)
+        full_prefix = self.s3_key(rel_prefix).rstrip("/") + "/"
+        remote_idx = self.list_remote_objects(rel_prefix)
+        for full_key, (rsize, retag) in sorted(remote_idx.items()):
+            if not full_key.startswith(full_prefix):
+                continue
+            rel_sub = full_key[len(full_prefix) :]
+            if not rel_sub or rel_sub.endswith("/"):
+                continue
+            parts = rel_sub.split("/")
+            if exclude_segments and any(seg in exclude_segments for seg in parts):
+                stats.skipped += 1
+                continue
+            dest = local_dir / Path(*parts)
+            if exclude_suffixes and dest.suffix.lower() in exclude_suffixes:
+                stats.skipped += 1
+                continue
+            rel_key_for_dl = f"{rel_prefix.strip('/')}/{rel_sub}"
+            did_dl, nbytes = self.download_file(
+                rel_key_for_dl,
+                dest,
+                expected_size=rsize,
+                expected_etag=retag,
+            )
+            if did_dl:
+                stats.downloaded += 1
+                stats.bytes_transferred += nbytes
+            else:
+                stats.skipped += 1
+        return stats
+
+    def prestage_project_for_aws(
+        self,
+        ws: WorkspaceManager,
+        project_id: str,
+        *,
+        source_dataset_id: str | None = None,
+        include_stage1_chunks: bool = True,
+    ) -> S3SyncStats:
+        """Pre-Stage-Before-Boot: Upload source media, edits, and datasets to S3 at ₱0 before EC2 boots."""
+        total = S3SyncStats()
+        proj_prefix = f"projects/{project_id}"
+
+        def _merge(sub: S3SyncStats) -> None:
+            total.uploaded += sub.uploaded
+            total.downloaded += sub.downloaded
+            total.skipped += sub.skipped
+            total.bytes_transferred += sub.bytes_transferred
+
+        # 1. Manifest + edits
+        remote_proj = self.list_remote_objects(proj_prefix)
+        for local_f, rel_sub in (
+            (ws.project_manifest_path(project_id), f"{proj_prefix}/project.json"),
+            (ws.edits_path(project_id), f"{proj_prefix}/edits/track_edits.json"),
+        ):
+            if local_f.is_file():
+                did_up, nb = self.upload_file(local_f, rel_sub, remote_index=remote_proj)
+                if did_up:
+                    total.uploaded += 1
+                    total.bytes_transferred += nb
+                else:
+                    total.skipped += 1
+
+        # 2. Source video (excluding source_datasets handled explicitly below so we don't upload unused datasets)
+        src_dir = ws.source_dir(project_id)
+        if src_dir.is_dir():
+            for child in sorted(src_dir.iterdir()):
+                if child.is_file():
+                    did_up, nb = self.upload_file(
+                        child,
+                        f"{proj_prefix}/source/{child.name}",
+                        remote_index=remote_proj,
+                    )
+                    if did_up:
+                        total.uploaded += 1
+                        total.bytes_transferred += nb
+                    else:
+                        total.skipped += 1
+
+        # 3. Optional source dataset (multi-video + photos) for DFL training
+        if source_dataset_id:
+            ds_dir = ws.source_dataset_dir(project_id, source_dataset_id)
+            _merge(self.sync_dir_to_s3(ds_dir, f"{proj_prefix}/source/source_datasets/{source_dataset_id}"))
+
+        # 4. Stage 1 chunks & tracks index (if already computed locally or in prior run)
+        if include_stage1_chunks:
+            _merge(self.sync_dir_to_s3(ws.stage1_chunks_dir(project_id), f"{proj_prefix}/stage1/chunks"))
+            tidx = ws.tracks_index_path(project_id)
+            if tidx.is_file():
+                did_up, nb = self.upload_file(tidx, f"{proj_prefix}/stage1/tracks_index.json", remote_index=remote_proj)
+                if did_up:
+                    total.uploaded += 1
+                    total.bytes_transferred += nb
+                else:
+                    total.skipped += 1
+
+        return total
+
+    def pull_lightweight_results(
+        self,
+        ws: WorkspaceManager,
+        project_id: str,
+        *,
+        training_run_id: str | None = None,
+        include_final_videos: bool = True,
+    ) -> S3SyncStats:
+        """Pull lightweight manifests, tracks, observations, previews & final `.dfm`/MP4 (skips multi-GB DFL ckpts)."""
+        total = S3SyncStats()
+        proj_prefix = f"projects/{project_id}"
+
+        def _merge(sub: S3SyncStats) -> None:
+            total.uploaded += sub.uploaded
+            total.downloaded += sub.downloaded
+            total.skipped += sub.skipped
+            total.bytes_transferred += sub.bytes_transferred
+
+        # Stage 1 tracks, chunks, observations, thumbnails
+        _merge(
+            self.sync_s3_to_dir(
+                f"{proj_prefix}/stage1",
+                ws.stage1_dir(project_id),
+                exclude_segments=frozenset({"qa_chunks"}),
+            )
+        )
+
+        # Training run: pull run.json, metrics.jsonl, previews/*.png, and model.dfm — NEVER dfl_workspace/*.npy
+        if training_run_id:
+            _merge(
+                self.sync_s3_to_dir(
+                    f"{proj_prefix}/training_runs/{training_run_id}",
+                    ws.training_run_dir(project_id, training_run_id),
+                    exclude_segments=HEAVY_CLOUD_ONLY_SEGMENTS,
+                    exclude_suffixes=HEAVY_CLOUD_ONLY_SUFFIXES,
+                )
+            )
+
+        # Stage 2 merge previews & final swapped MP4 (skip intermediate swap chunks)
+        if include_final_videos:
+            _merge(
+                self.sync_s3_to_dir(
+                    f"{proj_prefix}/stage2",
+                    ws.stage2_dir(project_id),
+                    exclude_segments=frozenset({"chunks"}),
+                )
+            )
+
+        return total
+
+
+class AsyncS3CheckpointSyncer:
+    """Non-blocking background daemon thread mirroring NVMe checkpoints/previews/`.dfm` to same-region S3 ($0/GB)."""
+
+    def __init__(self, syncer: S3WorkspaceSyncer) -> None:
+        self._syncer = syncer
+        self._queue: queue.Queue[tuple[str, Path, str] | None] = queue.Queue()
+        self._thread = threading.Thread(target=self._run, name="aws-s3-sync", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                if item is None:
+                    return
+                kind, src_path, rel_target = item
+                if kind == "file" and src_path.is_file():
+                    self._syncer.upload_file(src_path, rel_target)
+                elif kind == "dir" and src_path.is_dir():
+                    self._syncer.sync_dir_to_s3(src_path, rel_target)
+            except Exception as exc:  # noqa: BLE001 — never crash GPU training loop on transient S3 blip
+                logger.warning("Background S3 checkpoint sync skipped: %s", exc)
+            finally:
+                self._queue.task_done()
+
+    def enqueue_file(self, src_path: Path, rel_key: str) -> None:
+        self._queue.put(("file", src_path, rel_key))
+
+    def enqueue_dir(self, src_dir: Path, rel_prefix: str) -> None:
+        self._queue.put(("dir", src_dir, rel_prefix))
+
+    def flush(self) -> None:
+        self._queue.join()
+
+    def close(self) -> None:
+        self._queue.put(None)
+        self._thread.join(timeout=180.0)

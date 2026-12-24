@@ -19,7 +19,7 @@ import { activeJobForProject, filterAndSortProjects, formatDuration } from "../u
 interface ProjectDashboardProps {
   projects: ProjectManifest[];
   jobs: JobSpec[];
-  colabOnline: boolean;
+  awsOnline: boolean;
   onCreateFromPath: (videoPath: string, name?: string, copyIntoWorkspace?: boolean) => Promise<void>;
   onUploadVideo: (file: File, name?: string) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
@@ -42,7 +42,7 @@ const STATUS_STYLE: Record<string, string> = {
 export function ProjectDashboard({
   projects,
   jobs,
-  colabOnline,
+  awsOnline,
   onCreateFromPath,
   onUploadVideo,
   onDeleteProject,
@@ -200,7 +200,7 @@ export function ProjectDashboard({
                 onChange={(e) => setCopyIntoWs(e.target.checked)}
                 className="rounded border-studio-border bg-studio-bg text-sky-500"
               />
-              Copy video into workspace folder (recommended so Google Colab Pro can read it from Drive)
+              Copy video into workspace folder (recommended so AWS S3 pre-staging can sync it reliably)
             </label>
           )}
         </form>
@@ -382,11 +382,11 @@ export function ProjectDashboard({
                         <button
                           type="button"
                           disabled={isBusy}
-                          onClick={() => handleDispatchStage1(proj.project_id, "colab")}
+                          onClick={() => handleDispatchStage1(proj.project_id, "aws")}
                           className="flex-1 py-1.5 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                         >
                           <Cloud className="w-3.5 h-3.5" />
-                          Queue on Colab GPU {!colabOnline ? "(Pending)" : ""}
+                          AWS EC2 (GPU Spot) {!awsOnline ? "(Auto-Boot)" : ""}
                         </button>
                         <button
                           type="button"
@@ -395,7 +395,7 @@ export function ProjectDashboard({
                           className="py-1.5 px-3 rounded-lg bg-studio-card hover:bg-slate-800 border border-studio-border text-slate-200 font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
                         >
                           <Cpu className="w-3.5 h-3.5" />
-                          Run Local CPU
+                          Local (CPU · ₱0)
                         </button>
                       </div>
                     </div>

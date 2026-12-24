@@ -1,4 +1,8 @@
 import type {
+  AWSConfig,
+  AWSConfigResponse,
+  AWSPreflightReport,
+  AWSSessionState,
   DFLPretrainedItem,
   FacesetExportConfig,
   FrameWindowResponse,
@@ -356,12 +360,62 @@ export const api = {
       method: "POST",
     }),
 
+  // --- V4 AWS EC2 Cloud Compute Control Plane ---
+  getAwsConfig: () => requestJson<AWSConfigResponse>("/api/aws/config"),
+
+  updateAwsConfig: (config: AWSConfig) =>
+    requestJson<{ config: AWSConfig }>("/api/aws/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(config),
+    }),
+
+  runAwsPreflight: () => requestJson<AWSPreflightReport>("/api/aws/preflight"),
+
+  launchAwsSession: (payload?: { project_id?: string | null; source_dataset_id?: string | null; dry_run?: boolean }) =>
+    requestJson<AWSSessionState>("/api/aws/launch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  getAwsStatus: () => requestJson<AWSSessionState>("/api/aws/status"),
+
+  cancelAndTerminateAws: () =>
+    requestJson<{ ok: boolean; cancel_sent: boolean; instance_id: string | null; session: AWSSessionState }>(
+      "/api/aws/cancel-and-terminate",
+      { method: "POST" },
+    ),
+
+  cleanupAwsOrphans: () =>
+    requestJson<{ terminated_instance_ids: string[]; count: number }>("/api/aws/cleanup-orphans", {
+      method: "POST",
+    }),
+
+  subscribeAwsLogs: (onLine: (line: string) => void, onError?: (err: string) => void): (() => void) => {
+    const es = new EventSource("/api/aws/logs/stream?tail=80");
+    es.onmessage = (ev) => {
+      try {
+        const parsed = JSON.parse(ev.data) as { line?: string; error?: string };
+        if (parsed.line !== undefined) onLine(parsed.line);
+        if (parsed.error && onError) onError(parsed.error);
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    };
+    es.onerror = () => {
+      if (onError) onError("Log stream disconnected");
+    };
+    return () => es.close();
+  },
+
   subscribeJobEvents: (
     onMessage: (data: {
       jobs: JobSpec[];
       workers: WorkerHeartbeat[];
-      colab_online: boolean;
+      aws_online: boolean;
       local_online: boolean;
+      aws_session?: AWSSessionState;
     }) => void,
     projectId?: string,
   ): (() => void) => {
