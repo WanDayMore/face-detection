@@ -40,7 +40,9 @@ if [[ "${OS_TARGET}" == "ubuntu22" ]]; then
     python3 python3-venv python3-pip ffmpeg
   curl -fsSL https://tailscale.com/install.sh | sudo sh
 else
-  sudo dnf install -y git curl tar bzip2 xz nvme-cli xfsprogs python3.11 python3.11-pip
+  sudo dnf install -y --allowerasing \
+    git tar bzip2 xz nvme-cli xfsprogs gcc gcc-c++ \
+    python3.11 python3.11-pip python3.11-devel mesa-libGL
   # Amazon Linux 2023 dnf does not bundle NVENC ffmpeg; install BtbN GPL/NVENC static build linked to DLAMI libnvidia-encode
   FFMPEG_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz"
   curl -fsSL "${FFMPEG_URL}" -o /tmp/ffmpeg-btbn.tar.xz
@@ -99,7 +101,7 @@ fi
 
 PY_BIN="$(command -v python3.11 || command -v python3)"
 "${PY_BIN}" -m venv "${MAIN_VENV}"
-"${MAIN_VENV}/bin/pip" install --upgrade pip wheel
+"${MAIN_VENV}/bin/pip" install --upgrade pip wheel cython
 "${MAIN_VENV}/bin/pip" install --prefer-binary -e "${REPO_DIR}[colab]"
 # Prevent CPU onnxruntime pulled by insightface from shadowing onnxruntime-gpu
 "${MAIN_VENV}/bin/pip" uninstall -y onnxruntime || true
@@ -129,7 +131,7 @@ fi
 
 echo "=== [6/7] Running smoke import checks for both isolated environments ==="
 "${MAIN_VENV}/bin/python" -c "import boto3, mediapipe, ml_dtypes, onnxruntime as ort, face_pipeline; assert hasattr(ml_dtypes, 'float4_e2m1fn'); print('Main venv OK | ORT:', ort.get_available_providers())"
-"${DFL_PYTHON}" -c "import numpy, numexpr, onnx, tf2onnx, tensorflow as tf; print('DFL env OK | TF:', tf.__version__, '| onnx:', onnx.__version__, '| numpy:', numpy.__version__)"
+"${DFL_PYTHON}" -c "import numpy, numexpr, onnx, tf2onnx, tensorflow as tf; print('DFL env OK | TF:', tf.__version__, '| GPUs:', tf.config.list_physical_devices('GPU'), '| onnx:', onnx.__version__, '| numpy:', numpy.__version__)"
 
 echo "=== [7/7] Cleaning caches before AMI snapshot ==="
 "${MAIN_VENV}/bin/pip" cache purge || true
