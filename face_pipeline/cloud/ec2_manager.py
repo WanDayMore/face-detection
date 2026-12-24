@@ -456,7 +456,14 @@ class EC2ComputeManager:
                 now_iso = utc_now_iso()
 
                 if attach_alarm and not dry_run:
-                    self.attach_idle_terminate_alarm(instance_id, region=self.config.region)
+                    try:
+                        self.attach_idle_terminate_alarm(instance_id, region=self.config.region)
+                    except Exception as alarm_exc:  # noqa: BLE001
+                        logger.warning(
+                            "CloudWatch idle alarm skipped for %s (%s); UserData EXIT trap & SpotAndBudgetWatchdog remain active.",
+                            instance_id,
+                            alarm_exc,
+                        )
 
                 return AWSSessionState(
                     session_id=sid,
