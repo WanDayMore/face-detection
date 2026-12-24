@@ -103,9 +103,21 @@ PY_BIN="$(command -v python3.11 || command -v python3)"
 "${PY_BIN}" -m venv "${MAIN_VENV}"
 "${MAIN_VENV}/bin/pip" install --upgrade pip wheel cython
 "${MAIN_VENV}/bin/pip" install --prefer-binary -e "${REPO_DIR}[colab]"
-# Prevent CPU onnxruntime pulled by insightface from shadowing onnxruntime-gpu
+# Prevent CPU onnxruntime pulled by insightface from shadowing onnxruntime-gpu, and bundle CUDA 12 / cuDNN 9 runtime wheels
 "${MAIN_VENV}/bin/pip" uninstall -y onnxruntime || true
 "${MAIN_VENV}/bin/pip" install --prefer-binary --force-reinstall --no-deps onnxruntime-gpu
+"${MAIN_VENV}/bin/pip" install --prefer-binary \
+  nvidia-cudnn-cu12 nvidia-cublas-cu12 nvidia-cufft-cu12 \
+  nvidia-curand-cu12 nvidia-cuda-runtime-cu12 nvidia-cuda-nvrtc-cu12
+for libdir in "${MAIN_VENV}"/lib*/python*/site-packages/nvidia/*/lib; do
+  if [[ -d "${libdir}" ]]; then
+    for f in "${libdir}"/lib*.so.[0-9]*; do
+      [[ -e "${f}" ]] || continue
+      base="${f%%.so.*}.so"
+      [[ -e "${base}" ]] || ln -sf "$(basename "${f}")" "${base}"
+    done
+  fi
+done
 
 echo "=== [5/7] Provisioning isolated Micromamba 'dfl' env (Python 3.10 + TF 2.15.1 CUDA + onnx==1.16.2) ==="
 mkdir -p "${MAMBA_ROOT}"

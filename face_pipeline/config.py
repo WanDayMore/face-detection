@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
+import glob
 import logging
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Literal
 
@@ -171,8 +174,43 @@ def resolve_default_workspace() -> Path:
     return (Path.cwd() / "workspace_data").resolve()
 
 
+_NVIDIA_LIBS_PRELOADED = False
+
+
+def preload_nvidia_cuda_wheels() -> None:
+    """Preload pip-installed `nvidia-*-cu12` shared libraries (`libcudnn`, `libcublas`, etc.) for `onnxruntime-gpu`."""
+    global _NVIDIA_LIBS_PRELOADED
+    if _NVIDIA_LIBS_PRELOADED or sys.platform == "win32":
+        return
+    _NVIDIA_LIBS_PRELOADED = True
+
+    try:
+        import onnxruntime as ort
+
+        preload_fn = getattr(ort, "preload_dlls", None)
+        if callable(preload_fn):
+            preload_fn()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("onnxruntime.preload_dlls skipped: %s", exc)
+
+    # Also preload any site-packages/nvidia/*/lib/*.so* with RTLD_GLOBAL so dlopen('libcudnn.so') succeeds
+    for site_dir in sys.path:
+        if not site_dir or not os.path.isdir(site_dir):
+            continue
+        nv_root = os.path.join(site_dir, "nvidia")
+        if not os.path.isdir(nv_root):
+            continue
+        for so_path in sorted(glob.glob(os.path.join(nv_root, "*", "lib", "lib*.so*"))):
+            try:
+                ctypes.CDLL(so_path, mode=ctypes.RTLD_GLOBAL)
+            except OSError:
+                continue
+
+
 def resolve_onnx_providers(device: Literal["auto", "cpu", "cuda"] = "auto") -> list[str]:
     """Return available ONNX Runtime execution providers for the requested device."""
+    if device != "cpu":
+        preload_nvidia_cuda_wheels()
     try:
         import onnxruntime as ort
 
