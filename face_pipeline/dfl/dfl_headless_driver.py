@@ -480,6 +480,80 @@ class _BackgroundDriveSync:
             self._thread = None
 
 
+def _export_dfm_in_clean_subprocess(cfg: dict[str, Any]) -> bool:
+    """Run `export_dfm()` in a fresh `is_training=False` subprocess (zero SampleGenerators/optimizers -> ~3 GB RAM)."""
+    model_dir = Path(cfg["model_dir"])
+    model_dir.mkdir(parents=True, exist_ok=True)
+    export_cfg_path = model_dir.parent / "driver_export_dfm.json"
+    _atomic_write_bytes(export_cfg_path, json.dumps(cfg, indent=2).encode("utf-8"))
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--config",
+            str(export_cfg_path),
+            "--export-dfm-only",
+        ],
+        check=False,
+    )
+    if res.returncode != 0:
+        print(
+            f"[dfl_headless_driver] Warning: isolated export_dfm subprocess exited with code {res.returncode}; "
+            "SAEHD checkpoint weights remain safely saved.",
+            flush=True,
+        )
+        return False
+    return Path(cfg["dfm_output_path"]).is_file()
+
+
+def _run_export_dfm_only(cfg: dict[str, Any]) -> None:
+    """Load saved SAEHD weights with `is_training=False` (no optimizer/sample workers) and export `.dfm` atomically."""
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+    os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
+    _apply_numpy_compat_shims()
+
+    dfl_repo = Path(cfg["dfl_repo"]).resolve()
+    if str(dfl_repo) not in sys.path:
+        sys.path.insert(0, str(dfl_repo))
+
+    model_dir = Path(cfg["model_dir"])
+    dfm_output_path = Path(cfg["dfm_output_path"])
+    sync_drive_dir = Path(cfg["sync_drive_run_dir"]) if cfg.get("sync_drive_run_dir") else None
+    drive_sync = _BackgroundDriveSync(sync_drive_dir)
+
+    resolved_model_name = _resolve_or_normalize_model_name(model_dir)
+    import models as dfl_models  # type: ignore[import-not-found]
+    from core.leras import nn as dfl_nn  # type: ignore[import-not-found]
+
+    if hasattr(dfl_nn, "initialize_main_env"):
+        dfl_nn.initialize_main_env()
+
+    # Use CPU for lean ONNX graph export so GPU VRAM & CUDA allocator overhead stay at zero
+    dfl_nn.initialize(dfl_nn.DeviceConfig.CPU())
+    _install_non_interactive_io({})
+
+    try:
+        saehd_cls = dfl_models.import_model("SAEHD")
+        model = saehd_cls(
+            is_training=False,
+            is_exporting=True,
+            saved_models_path=model_dir,
+            force_model_name=resolved_model_name,
+            cpu_only=True,
+            silent_start=True,
+            debug=False,
+        )
+        try:
+            ok = _export_dfm_atomic(model, model_dir, dfm_output_path)
+            if ok:
+                drive_sync.sync_file(dfm_output_path, "model.dfm")
+        finally:
+            if hasattr(model, "finalize"):
+                model.finalize()
+    finally:
+        drive_sync.close()
+
+
 def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
     """Execute a single Stage A / B / C segment in a clean TensorFlow graph and export `.dfm` on completion."""
     os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
@@ -508,7 +582,6 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
     dst_aligned = Path(cfg["dst_aligned_dir"])
     previews_dir = Path(cfg["previews_dir"])
     metrics_path = Path(cfg["metrics_path"])
-    dfm_output_path = Path(cfg["dfm_output_path"])
     pretrained_dir = Path(cfg["pretrained_model_dir"]) if cfg.get("pretrained_model_dir") else None
     sync_drive_dir = Path(cfg["sync_drive_run_dir"]) if cfg.get("sync_drive_run_dir") else None
     drive_sync = _BackgroundDriveSync(sync_drive_dir)
@@ -649,7 +722,6 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
                     loss_val=last_loss_val,
                     model_dir=model_dir,
                 )
-            _export_dfm_atomic(model, model_dir, dfm_output_path)
             marker_payload = {
                 "step": last_step_num,
                 "stage": stage_name,
@@ -661,7 +733,6 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
                 json.dumps(marker_payload, indent=2).encode("utf-8"),
             )
             drive_sync.sync_dir(model_dir, "dfl_workspace/model")
-            drive_sync.sync_file(dfm_output_path, "model.dfm")
             if hasattr(model, "finalize"):
                 model.finalize()
     finally:
@@ -677,12 +748,12 @@ def run_driver(cfg: dict[str, Any]) -> None:
     stage_segments: list[dict[str, Any]] = cfg["stage_segments"]
     if not stage_segments:
         return
-    if len(stage_segments) == 1:
+    if cfg.get("_is_segment_child", False):
         _run_single_segment(cfg, stage_segments[0])
         return
 
-    # Run each stage segment (Stage A -> B -> C) in its own fresh subprocess so TensorFlow 1 graph
-    # variable scopes (e.g. Stage B enabling GAN discriminator) and CUDA VRAM reset 100% cleanly.
+    # Run each stage segment in its own fresh subprocess so TensorFlow 1 graph variable scopes,
+    # SubprocessGenerator RAM, and CUDA VRAM release 100% cleanly before the next stage or `.dfm` export.
     model_dir = Path(cfg["model_dir"])
     model_dir.mkdir(parents=True, exist_ok=True)
     for idx, seg in enumerate(stage_segments):
@@ -690,6 +761,7 @@ def run_driver(cfg: dict[str, Any]) -> None:
             break
         seg_cfg = dict(cfg)
         seg_cfg["stage_segments"] = [seg]
+        seg_cfg["_is_segment_child"] = True
         seg_cfg_path = model_dir.parent / f"driver_segment_{idx}_{seg['stage']}.json"
         _atomic_write_bytes(seg_cfg_path, json.dumps(seg_cfg, indent=2).encode("utf-8"))
         child = subprocess.Popen(
@@ -705,13 +777,25 @@ def run_driver(cfg: dict[str, Any]) -> None:
         if _STOP_REQUESTED.is_set():
             break
 
+    # Export `.dfm` in a clean `is_training=False` subprocess AFTER all training workers/optimizers have exited
+    # so `tf2onnx` never collides with training RAM (prevents Linux OOM killer exit -9 on 32 GB instances).
+    _export_dfm_in_clean_subprocess(cfg)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Headless DeepFaceLab SAEHD Training Driver")
     parser.add_argument("--config", required=True, help="Path to driver_config.json")
+    parser.add_argument(
+        "--export-dfm-only",
+        action="store_true",
+        help="Load saved SAEHD checkpoint in lean `is_training=False` mode and export `.dfm` only.",
+    )
     args = parser.parse_args()
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
-    run_driver(cfg)
+    if args.export_dfm_only:
+        _run_export_dfm_only(cfg)
+    else:
+        run_driver(cfg)
 
 
 if __name__ == "__main__":
