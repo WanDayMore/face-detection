@@ -340,11 +340,47 @@ def _extract_preview_ndarray(previews: Any) -> np.ndarray | None:
     return None
 
 
-def _save_preview_png(model: Any, dest_path: Path, step: int, target_steps: int, stage: str, loss_val: float) -> bool:
-    """Extract DFL's live preview grid and write a titled PNG atomically."""
+def _find_history_preview_fallback(model_dir: Path | None) -> np.ndarray | None:
+    """Fallback to DFL's built-in `*_history/SAEHD/_last.jpg` preview image if `get_preview_images()` is empty."""
+    if model_dir is None or not model_dir.is_dir():
+        return None
+    candidates = sorted(
+        model_dir.glob("*_history/SAEHD/_last.jpg"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not candidates:
+        candidates = sorted(
+            model_dir.glob("*_history/*/_last.jpg"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    for cand in candidates:
+        img = cv2.imread(str(cand), cv2.IMREAD_COLOR)
+        if img is not None and img.size > 0:
+            return img
+    return None
+
+
+def _save_preview_png(
+    model: Any,
+    dest_path: Path,
+    step: int,
+    target_steps: int,
+    stage: str,
+    loss_val: float,
+    model_dir: Path | None = None,
+) -> bool:
+    """Extract DFL's live preview grid (or `*_history/SAEHD/_last.jpg` fallback) and write a titled PNG atomically."""
     try:
-        previews = model.get_preview_images()
-        img = _extract_preview_ndarray(previews)
+        img: np.ndarray | None = None
+        try:
+            previews = model.get_preview_images()
+            img = _extract_preview_ndarray(previews)
+        except Exception:  # noqa: BLE001
+            img = None
+        if img is None:
+            img = _find_history_preview_fallback(model_dir)
         if img is None:
             return False
         arr = np.asarray(img)
@@ -594,6 +630,7 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
                         target_steps=target_steps,
                         stage=stage_name,
                         loss_val=total_loss,
+                        model_dir=model_dir,
                     ):
                         drive_sync.sync_file(previews_dir / prev_name, f"previews/{prev_name}")
 
@@ -610,6 +647,7 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
                     target_steps=target_steps,
                     stage=stage_name,
                     loss_val=last_loss_val,
+                    model_dir=model_dir,
                 )
             _export_dfm_atomic(model, model_dir, dfm_output_path)
             marker_payload = {

@@ -145,3 +145,57 @@ def test_job_queue_requeue_for_spot_resume(tmp_path: Path) -> None:
     assert requeued.worker_id is None
     assert (ws.jobs_dir / "pending" / f"{job.job_id}.json").is_file()
     assert not (ws.jobs_dir / "running" / f"{job.job_id}.json").exists()
+
+
+def test_s3_sync_always_reuploads_multipart_mutable_npy_weights_but_skips_static_tar(tmp_path: Path) -> None:
+    """Fixed-size `.npy` weights with multipart S3 ETags MUST re-upload; immutable `.tar` still skips."""
+    fake_s3 = _FakeS3()
+    syncer = S3WorkspaceSyncer(bucket="bkt", prefix="fp", s3_client=fake_s3)
+
+    npy_file = tmp_path / "256RTMLiaeUDT_SAEHD_decoder.npy"
+    tar_file = tmp_path / "aligned_cache.tar"
+    npy_file.write_bytes(b"A" * 1024)
+    tar_file.write_bytes(b"T" * 1024)
+
+    remote_idx = {
+        syncer.s3_key("run/dfl_workspace/model/256RTMLiaeUDT_SAEHD_decoder.npy"): (1024, "deadbeef-4"),
+        syncer.s3_key("run/dfl_workspace/aligned_cache.tar"): (1024, "cafebabe-2"),
+    }
+
+    # Fixed-size mutable .npy with multipart ETag MUST re-upload
+    did_up_npy, nb_npy = syncer.upload_file(
+        npy_file, "run/dfl_workspace/model/256RTMLiaeUDT_SAEHD_decoder.npy", remote_index=remote_idx
+    )
+    assert did_up_npy is True
+    assert nb_npy == 1024
+
+    # Static .tar with same size + multipart ETag still skips cleanly
+    did_up_tar, _ = syncer.upload_file(
+        tar_file, "run/dfl_workspace/aligned_cache.tar", remote_index=remote_idx
+    )
+    assert did_up_tar is False
+
+
+def test_save_preview_png_falls_back_to_dfl_history_last_jpg(tmp_path: Path) -> None:
+    model_dir = tmp_path / "model"
+    hist_dir = model_dir / "256RTMLiaeUDT_SAEHD_history" / "SAEHD"
+    hist_dir.mkdir(parents=True)
+    cv2.imwrite(str(hist_dir / "_last.jpg"), np.full((64, 128, 3), 140, dtype=np.uint8))
+
+    class _EmptyPreviewModel:
+        def get_preview_images(self) -> list[Any]:
+            return []
+
+    out = tmp_path / "step_001000.png"
+    ok = _save_preview_png(
+        _EmptyPreviewModel(),
+        out,
+        step=1000,
+        target_steps=50_000,
+        stage="A",
+        loss_val=2.16,
+        model_dir=model_dir,
+    )
+    assert ok is True
+    im = cv2.imread(str(out))
+    assert im is not None and im.shape == (64 + 28, 128, 3)

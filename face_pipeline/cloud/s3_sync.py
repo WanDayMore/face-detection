@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 # and NEVER be pulled over $0.126/GB AWS internet egress to the local Philippines PC.
 HEAVY_CLOUD_ONLY_SUFFIXES: frozenset[str] = frozenset({".npy", ".dat", ".h5"})
 HEAVY_CLOUD_ONLY_SEGMENTS: frozenset[str] = frozenset({"dfl_workspace"})
+# Fixed-size mutable weight/checkpoint files whose byte length stays constant across training steps
+# (so multipart S3 ETags containing '-' MUST NOT be skipped by size equality alone).
+MUTABLE_FIXED_SIZE_SUFFIXES: frozenset[str] = frozenset({".npy", ".dat", ".h5", ".dfm"})
 
 
 def _md5_file(path: Path) -> str:
@@ -101,8 +104,14 @@ class S3WorkspaceSyncer:
 
         if remote_index is not None and key in remote_index:
             rsize, retag = remote_index[key]
-            # Single-part S3 ETags equal hex MD5; multipart ETags contain '-'
-            if rsize == fsize and ("-" in retag or _md5_file(local_path) == retag):
+            # Single-part S3 ETags equal hex MD5; multipart ETags contain '-'.
+            # Never skip fixed-size mutable model weights (.npy/.dat/.h5/.dfm) on multipart size match alone!
+            is_multipart = "-" in retag
+            is_mutable_ckpt = local_path.suffix.lower() in MUTABLE_FIXED_SIZE_SUFFIXES
+            if rsize == fsize and (
+                (is_multipart and not is_mutable_ckpt)
+                or (not is_multipart and _md5_file(local_path) == retag)
+            ):
                 return False, 0
 
         self.client.upload_file(str(local_path), self.bucket, key)
