@@ -201,6 +201,15 @@ def build_aligned_gallery_png(
     return dest_path
 
 
+def _has_aligned_faces(dfl_ws: Path) -> bool:
+    """Return True only when BOTH `data_src/aligned` and `data_dst/aligned` contain extracted face images."""
+    src_d = dfl_ws / "data_src" / "aligned"
+    dst_d = dfl_ws / "data_dst" / "aligned"
+    has_src = src_d.is_dir() and (any(src_d.glob("*.jpg")) or any(src_d.glob("*.png")))
+    has_dst = dst_d.is_dir() and (any(dst_d.glob("*.jpg")) or any(dst_d.glob("*.png")))
+    return has_src and has_dst
+
+
 def _latest_model_dat_mtime(model_dir: Path) -> float:
     if not model_dir.is_dir():
         return 0.0
@@ -401,24 +410,32 @@ class DFLTrainerRunner:
             ensure_dfl_python_deps(py_bin, repo_dir)
             model_dir = dfl_ws / "model"
 
-            # 0a. Re-hydrate existing Drive checkpoints/aligned facesets into NVMe scratch on Extend / reconnect
+            # 0a. Re-hydrate existing workspace checkpoints/aligned facesets into NVMe scratch on Extend / resume
             if using_scratch:
                 if (drive_dfl_ws / "model").is_dir() and not any(model_dir.glob("*_data.dat")):
                     sync_dir_atomic(drive_dfl_ws / "model", model_dir)
                 for sub in ("data_src/aligned", "data_dst/aligned"):
                     if (drive_dfl_ws / sub).is_dir() and not (dfl_ws / sub).is_dir():
                         sync_dir_atomic(drive_dfl_ws / sub, dfl_ws / sub)
+                if (
+                    not _has_aligned_faces(dfl_ws)
+                    and (drive_dfl_ws / "aligned_cache.tar").is_file()
+                    and unpack_aligned_cache_tar(drive_dfl_ws / "aligned_cache.tar", dfl_ws)
+                ):
+                    logger.info("Unpacked local workspace aligned_cache.tar into %s", dfl_ws)
                 if (drive_dfl_ws / "export_manifest.json").is_file() and not (dfl_ws / "export_manifest.json").is_file():
                     copy_file_atomic(drive_dfl_ws / "export_manifest.json", dfl_ws / "export_manifest.json")
                 if drive_metrics_path.is_file() and not metrics_path.is_file():
                     copy_file_atomic(drive_metrics_path, metrics_path)
                 if drive_previews_dir.is_dir():
                     sync_dir_atomic(drive_previews_dir, previews_dir, suffixes={".png"})
+            elif not _has_aligned_faces(dfl_ws) and (dfl_ws / "aligned_cache.tar").is_file():
+                unpack_aligned_cache_tar(dfl_ws / "aligned_cache.tar", dfl_ws)
 
             # 0b. Re-hydrate aligned_cache.tar & SAEHD model checkpoints directly from same-region S3 ($0/GB)
             if s3_syncer is not None:
                 remote_ws = s3_syncer.list_remote_objects(f"{s3_run_prefix}/dfl_workspace")
-                if not (dfl_ws / "export_manifest.json").is_file():
+                if not _has_aligned_faces(dfl_ws):
                     tar_s3_key = s3_syncer.s3_key(f"{s3_run_prefix}/dfl_workspace/aligned_cache.tar")
                     if tar_s3_key in remote_ws:
                         rsize, retag = remote_ws[tar_s3_key]
@@ -496,7 +513,7 @@ class DFLTrainerRunner:
                 )
 
             # 2. Prepare DFL workspace (data_src/raw + data_dst/raw + DFL WF extract & XSeg) once per run
-            if not (dfl_ws / "export_manifest.json").is_file():
+            if not (dfl_ws / "export_manifest.json").is_file() or not _has_aligned_faces(dfl_ws):
                 staged_video: Path | None = None
                 if scratch_root is not None:
                     src_vid = self.ws.resolve_project_path(project_id, manifest.video.relative_path)

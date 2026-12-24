@@ -17,6 +17,7 @@ from face_pipeline.dfl.dfl_headless_driver import (
 from face_pipeline.dfl.exporter import build_dfl_subprocess_env
 from face_pipeline.dfl.presets import auto_scale_dfl_batch_size
 from face_pipeline.dfl.runner import (
+    _has_aligned_faces,
     _stage_window_for_step,
     build_aligned_gallery_png,
     pack_aligned_cache_tar,
@@ -199,3 +200,21 @@ def test_save_preview_png_falls_back_to_dfl_history_last_jpg(tmp_path: Path) -> 
     assert ok is True
     im = cv2.imread(str(out))
     assert im is not None and im.shape == (64 + 28, 128, 3)
+
+
+def test_has_aligned_faces_detects_manifest_only_unpacked_gap(tmp_path: Path) -> None:
+    """Having export_manifest.json + aligned_cache.tar without unpacked JPEGs must report False until unpacked."""
+    ws = tmp_path / "dfl_ws"
+    ws.mkdir(parents=True)
+    (ws / "export_manifest.json").write_text("{}", encoding="utf-8")
+    assert _has_aligned_faces(ws) is False
+
+    (ws / "data_src" / "aligned").mkdir(parents=True)
+    (ws / "data_dst" / "aligned").mkdir(parents=True)
+    assert _has_aligned_faces(ws) is False
+
+    (ws / "data_src" / "aligned" / "s0.jpg").write_bytes(b"jpg")
+    assert _has_aligned_faces(ws) is False
+
+    (ws / "data_dst" / "aligned" / "d0.jpg").write_bytes(b"jpg")
+    assert _has_aligned_faces(ws) is True
