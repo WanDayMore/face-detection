@@ -317,6 +317,15 @@ class AppState:
                 project_id=job.project_id,
                 source_dataset_id=job.source_dataset_id,
             )
+            return
+        # Even when auto_launch_ec2 is off, sync the pending job + inputs to S3 so any active worker sees it
+        syncer = self.get_s3_syncer()
+        syncer.prestage_project_for_aws(
+            self.ws, job.project_id, source_dataset_id=job.source_dataset_id
+        )
+        pending_f = self.ws.jobs_dir / "pending" / f"{job.job_id}.json"
+        if pending_f.is_file():
+            syncer.upload_file(pending_f, f"jobs/pending/{job.job_id}.json")
 
     def sync_s3_queue_and_runs_throttled(self, min_interval_sec: float = 4.0) -> None:
         """Pull updated AWS job states & lightweight DFL run progress from S3 into local workspace."""
@@ -367,18 +376,24 @@ class AppState:
                 for jid in done_ids:
                     (running_dir / f"{jid}.json").unlink(missing_ok=True)
 
-            # Pull lightweight run progress / Stage 1 outputs for active AND newly completed AWS jobs
+            # Pull lightweight run progress / Stage 1 & 2 outputs for active AND newly completed AWS jobs
             newly_done_ids = done_ids - prev_done_ids
             touched_projects: set[tuple[str, str | None]] = {
                 (j.project_id, j.training_run_id) for j in aws_jobs
             }
+            stage2_completed_projects: set[str] = set()
             if newly_done_ids:
                 for j in self.queue.list_jobs():
                     if j.job_id in newly_done_ids:
                         touched_projects.add((j.project_id, j.training_run_id))
+                        if j.job_type.value == "stage2_swap":
+                            stage2_completed_projects.add(j.project_id)
             for pid, rid in touched_projects:
                 syncer.pull_lightweight_results(
-                    self.ws, pid, training_run_id=rid, include_final_videos=False
+                    self.ws,
+                    pid,
+                    training_run_id=rid,
+                    include_final_videos=(pid in stage2_completed_projects),
                 )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Throttled S3 queue/run sync skipped: %s", exc)

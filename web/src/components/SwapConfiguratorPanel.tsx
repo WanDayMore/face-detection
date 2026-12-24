@@ -139,7 +139,7 @@ export function SwapConfiguratorPanel({
     try {
       await onQueueStage2Swap(target, check.enabled, stage2Cfg);
       setActionIsError(false);
-      setActionMsg(`Queued Stage 2 swap job on ${target === "aws" ? "AWS EC2 (GPU Spot)" : "Local (CPU · ₱0)"}.`);
+      setActionMsg(`Queued Stage 2 swap job on ${target === "aws" ? "AWS EC2 GPU" : "Local (CPU · ₱0)"}.`);
     } catch (err: unknown) {
       setActionIsError(true);
       setActionMsg(err instanceof Error ? err.message : String(err));
@@ -421,7 +421,7 @@ export function SwapConfiguratorPanel({
             className="flex-1 py-2 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            Swap on AWS EC2 {!awsOnline ? "(Auto-Boot)" : ""}
+            Swap on AWS EC2 GPU {awsOnline ? "(Active)" : "(AWS Drawer Mode)"}
           </button>
           <button
             type="button"

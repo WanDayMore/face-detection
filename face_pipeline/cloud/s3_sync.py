@@ -388,13 +388,20 @@ class S3WorkspaceSyncer:
                 )
             )
 
-        # Stage 2 merge previews & final swapped MP4 (skip intermediate swap chunks)
+        # Stage 2 merge previews (always lightweight PNGs) & final swapped MP4 (skip intermediate swap chunks)
         if include_final_videos:
             _merge(
                 self.sync_s3_to_dir(
                     f"{proj_prefix}/stage2",
                     ws.stage2_dir(project_id),
                     exclude_segments=frozenset({"chunks"}),
+                )
+            )
+        else:
+            _merge(
+                self.sync_s3_to_dir(
+                    f"{proj_prefix}/stage2/merge_previews",
+                    ws.merge_previews_dir(project_id),
                 )
             )
 

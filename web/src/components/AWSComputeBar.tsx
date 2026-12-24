@@ -33,7 +33,7 @@ export function AWSComputeBar({ session, onOpenDrawer }: AWSComputeBarProps) {
     <button
       type="button"
       onClick={onOpenDrawer}
-      title="Open AWS EC2 GPU Spot Compute & Tailscale Control Drawer"
+      title="Open AWS EC2 GPU Compute & Tailscale Control Drawer"
       className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition ${pillClasses}`}
     >
       <Cloud className="w-3.5 h-3.5 shrink-0" />

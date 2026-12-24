@@ -386,7 +386,7 @@ export function ProjectDashboard({
                           className="flex-1 py-1.5 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                         >
                           <Cloud className="w-3.5 h-3.5" />
-                          AWS EC2 (GPU Spot) {!awsOnline ? "(Auto-Boot)" : ""}
+                          AWS EC2 GPU {awsOnline ? "(Active)" : "(Uses AWS Drawer Mode)"}
                         </button>
                         <button
                           type="button"

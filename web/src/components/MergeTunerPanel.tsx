@@ -511,7 +511,7 @@ export function MergeTunerPanel({
             onChange={(e) => setTarget(e.target.value as JobTarget)}
             className="bg-studio-bg border border-studio-border rounded px-2 py-2 text-xs text-slate-100"
           >
-            <option value="aws">AWS EC2 (GPU Spot)</option>
+            <option value="aws">AWS EC2 GPU (Uses AWS Drawer Mode)</option>
             <option value="local">Local CPU</option>
           </select>
           <button

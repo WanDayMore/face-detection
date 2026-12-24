@@ -541,7 +541,9 @@ export function TrainingStudioPanel({
                 onChange={(e) => setTarget(e.target.value as JobTarget)}
                 className="w-full bg-studio-card border border-studio-border rounded px-2 py-1 text-xs text-slate-100"
               >
-                <option value="aws">AWS EC2 (GPU Spot) {awsOnline ? "(On)" : "(Auto-Boot)"}</option>
+                <option value="aws">
+                  AWS EC2 GPU {awsOnline ? "(Active Instance)" : "(Uses AWS Drawer Mode)"}
+                </option>
                 <option value="local">Local (CPU · ₱0)</option>
               </select>
             </label>

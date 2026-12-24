@@ -240,7 +240,7 @@ export function AWSComputeDrawer({
             <Cloud className="w-5 h-5 text-sky-400" />
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
-                AWS EC2 GPU Spot Compute &amp; Tailscale Tunnel
+                AWS EC2 GPU Compute &amp; Tailscale Tunnel
               </h2>
               <p className="text-[11px] text-slate-400">{pill.label}</p>
             </div>
