@@ -441,3 +441,41 @@ def test_v41_api_fallback_409_and_download_artifacts(tmp_path: Path) -> None:
     local_ws = ws.training_run_dir(proj.project_id, run_id) / "dfl_workspace"
     assert (local_ws / "data_src" / "aligned" / "src_00001.jpg").is_file()
     assert (local_ws / "model" / "new_SAEHD_data.dat").is_file()
+
+
+def test_stage1_manifest_reconciliation_heals_stale_queued_and_qa_tab(tmp_path: Path) -> None:
+    """When annotated_qa.mp4 & tracks_index.json exist on disk without active Stage 1 jobs, API heals status & QA tab."""
+    app = create_app(tmp_path / "ws_heal")
+    client = TestClient(app)
+    ws = app.state.pipeline.ws
+
+    proj = ws.create_project(
+        "qa_heal_demo",
+        VideoMetadata(
+            filename="clip.mp4",
+            relative_path="source/clip.mp4",
+            width=640,
+            height=360,
+            fps=30.0,
+            frame_count=90,
+            duration_sec=3.0,
+        ),
+    )
+    # Simulate stale project.json left at "queued" with annotated_qa_rel_path=None even though Stage 1 outputs arrived
+    proj.stage1_status = "queued"
+    proj.annotated_qa_rel_path = None
+    ws.save_project(proj)
+    (ws.stage1_dir(proj.project_id) / "annotated_qa.mp4").write_bytes(b"fake-mp4-bytes")
+    ws.tracks_index_path(proj.project_id).write_text("{}", encoding="utf-8")
+
+    r_list = client.get("/api/projects")
+    assert r_list.status_code == 200
+    items = r_list.json()["projects"]
+    assert len(items) == 1
+    assert items[0]["stage1_status"] == "completed"
+    assert items[0]["annotated_qa_rel_path"] == "stage1/annotated_qa.mp4"
+
+    # Also verify persisted back to disk
+    reloaded = ws.load_project(proj.project_id)
+    assert reloaded.stage1_status == "completed"
+    assert reloaded.annotated_qa_rel_path == "stage1/annotated_qa.mp4"

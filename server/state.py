@@ -337,6 +337,12 @@ class AppState:
         self._last_s3_poll_mono = now_mono
         try:
             syncer = self.get_s3_syncer()
+            prev_done_ids = {
+                p.stem
+                for folder in ("completed", "failed")
+                if (self.ws.jobs_dir / folder).is_dir()
+                for p in (self.ws.jobs_dir / folder).glob("*.json")
+            }
             for folder in ("running", "completed", "failed"):
                 syncer.sync_s3_to_dir(f"jobs/{folder}", self.ws.jobs_dir / folder)
 
@@ -361,8 +367,15 @@ class AppState:
                 for jid in done_ids:
                     (running_dir / f"{jid}.json").unlink(missing_ok=True)
 
-            # Pull lightweight run progress / Stage 1 outputs for touched projects
-            touched_projects = {(j.project_id, j.training_run_id) for j in aws_jobs}
+            # Pull lightweight run progress / Stage 1 outputs for active AND newly completed AWS jobs
+            newly_done_ids = done_ids - prev_done_ids
+            touched_projects: set[tuple[str, str | None]] = {
+                (j.project_id, j.training_run_id) for j in aws_jobs
+            }
+            if newly_done_ids:
+                for j in self.queue.list_jobs():
+                    if j.job_id in newly_done_ids:
+                        touched_projects.add((j.project_id, j.training_run_id))
             for pid, rid in touched_projects:
                 syncer.pull_lightweight_results(
                     self.ws, pid, training_run_id=rid, include_final_videos=False

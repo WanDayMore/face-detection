@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api/client";
 import { AWSComputeDrawer } from "./components/AWSComputeDrawer";
 import { JobMonitorDrawer } from "./components/JobMonitorDrawer";
@@ -21,6 +21,7 @@ export default function App() {
   const [jobsDrawerOpen, setJobsDrawerOpen] = useState(false);
   const [awsDrawerOpen, setAwsDrawerOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const terminalJobsRef = useRef<Set<string>>(new Set());
 
   const refreshAll = useCallback(async () => {
     try {
@@ -42,6 +43,21 @@ export default function App() {
     refreshAll();
     const unsub = api.subscribeJobEvents((ev) => {
       setJobs(ev.jobs);
+      let newlyFinished = false;
+      for (const j of ev.jobs) {
+        if (j.status === "completed" || j.status === "failed") {
+          if (!terminalJobsRef.current.has(j.job_id)) {
+            terminalJobsRef.current.add(j.job_id);
+            newlyFinished = true;
+          }
+        }
+      }
+      if (newlyFinished) {
+        api
+          .listProjects()
+          .then((projRes) => setProjects(projRes.projects))
+          .catch(() => {});
+      }
       setWorkspace((prev) =>
         prev
           ? {

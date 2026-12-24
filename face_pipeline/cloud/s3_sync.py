@@ -318,7 +318,57 @@ class S3WorkspaceSyncer:
             total.skipped += sub.skipped
             total.bytes_transferred += sub.bytes_transferred
 
-        # Stage 1 tracks, chunks, observations, thumbnails
+        # Project manifest (`project.json`): merge cloud-updated stage status & output rel paths
+        remote_manifest = self.list_remote_objects(f"{proj_prefix}/project.json")
+        manifest_key = self.s3_key(f"{proj_prefix}/project.json")
+        if manifest_key in remote_manifest:
+            rsize, retag = remote_manifest[manifest_key]
+            local_manifest = ws.project_manifest_path(project_id)
+            if not local_manifest.is_file():
+                did_dl, nb = self.download_file(
+                    f"{proj_prefix}/project.json",
+                    local_manifest,
+                    expected_size=rsize,
+                    expected_etag=retag,
+                )
+                if did_dl:
+                    total.downloaded += 1
+                    total.bytes_transferred += nb
+            else:
+                tmp_manifest = local_manifest.parent / f".project.s3pull.{uuid.uuid4().hex[:8]}.json"
+                try:
+                    did_dl, nb = self.download_file(
+                        f"{proj_prefix}/project.json",
+                        tmp_manifest,
+                        expected_size=rsize,
+                        expected_etag=retag,
+                    )
+                    if did_dl and tmp_manifest.is_file():
+                        from face_pipeline.storage.schemas import ProjectManifest
+                        from face_pipeline.storage.workspace import read_json_model
+
+                        cloud_m = read_json_model(tmp_manifest, ProjectManifest)
+                        local_m = read_json_model(local_manifest, ProjectManifest)
+                        if cloud_m.updated_at >= local_m.updated_at:
+                            ws.save_project(cloud_m)
+                        else:
+                            changed = False
+                            if not local_m.annotated_qa_rel_path and cloud_m.annotated_qa_rel_path:
+                                local_m.annotated_qa_rel_path = cloud_m.annotated_qa_rel_path
+                                changed = True
+                            if not local_m.swapped_output_rel_path and cloud_m.swapped_output_rel_path:
+                                local_m.swapped_output_rel_path = cloud_m.swapped_output_rel_path
+                                changed = True
+                            if changed:
+                                ws.save_project(local_m)
+                        total.downloaded += 1
+                        total.bytes_transferred += nb
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("S3 project.json merge skipped for %s: %s", project_id, exc)
+                finally:
+                    tmp_manifest.unlink(missing_ok=True)
+
+        # Stage 1 tracks, chunks, observations, thumbnails & annotated_qa.mp4
         _merge(
             self.sync_s3_to_dir(
                 f"{proj_prefix}/stage1",

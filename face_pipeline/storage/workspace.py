@@ -248,6 +248,52 @@ class WorkspaceManager:
             raise FileNotFoundError(f"Project not found: {project_id}")
         return read_json_model(path, ProjectManifest)
 
+    def reconcile_project_manifest(
+        self,
+        manifest: ProjectManifest,
+        *,
+        active_job_types: set[str] | None = None,
+        persist: bool = True,
+    ) -> ProjectManifest:
+        """Self-heal stale `stage1_status` / `annotated_qa_rel_path` / `swapped_output_rel_path` from on-disk artifacts."""
+        active = active_job_types or set()
+        pid = manifest.project_id
+        qa_path = self.stage1_dir(pid) / "annotated_qa.mp4"
+        idx_path = self.tracks_index_path(pid)
+        sw_path = self.stage2_dir(pid) / "swapped_output.mp4"
+        dirty = False
+
+        has_qa_file = qa_path.is_file() and qa_path.stat().st_size > 0
+        has_sw_file = sw_path.is_file() and sw_path.stat().st_size > 0
+
+        if not manifest.annotated_qa_rel_path and has_qa_file:
+            manifest.annotated_qa_rel_path = "stage1/annotated_qa.mp4"
+            dirty = True
+
+        if not manifest.swapped_output_rel_path and has_sw_file:
+            manifest.swapped_output_rel_path = "stage2/swapped_output.mp4"
+            dirty = True
+
+        if (
+            manifest.stage1_status in {"not_started", "queued", "running"}
+            and "stage1_track" not in active
+            and (idx_path.is_file() or has_qa_file)
+        ):
+            manifest.stage1_status = "completed"
+            dirty = True
+
+        if (
+            manifest.stage2_status in {"not_started", "queued", "running"}
+            and "stage2_swap" not in active
+            and has_sw_file
+        ):
+            manifest.stage2_status = "completed"
+            dirty = True
+
+        if dirty and persist:
+            self.save_project(manifest)
+        return manifest
+
     def save_project(self, manifest: ProjectManifest) -> None:
         manifest.updated_at = utc_now_iso()
         atomic_write_json(self.project_manifest_path(manifest.project_id), manifest)

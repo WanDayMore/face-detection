@@ -58,9 +58,24 @@ def _load_project_or_404(state: AppState, project_id: str) -> ProjectManifest:
         raise HTTPException(status_code=404, detail=f"Project not found: {project_id}") from exc
 
 
+def _active_job_types_by_project(state: AppState) -> dict[str, set[str]]:
+    by_proj: dict[str, set[str]] = {}
+    for j in state.queue.list_jobs():
+        if j.status.value in {"pending", "running"}:
+            by_proj.setdefault(j.project_id, set()).add(j.job_type.value)
+    return by_proj
+
+
 @router.get("")
 def list_projects(state: Annotated[AppState, Depends(get_state)]) -> dict:
-    projects = state.ws.list_projects()
+    state.sync_s3_queue_and_runs_throttled()
+    active_by_proj = _active_job_types_by_project(state)
+    projects = [
+        state.ws.reconcile_project_manifest(
+            p, active_job_types=active_by_proj.get(p.project_id, set())
+        )
+        for p in state.ws.list_projects()
+    ]
     return {"projects": [p.model_dump() for p in projects]}
 
 
@@ -123,7 +138,10 @@ def get_project(
     project_id: str,
     state: Annotated[AppState, Depends(get_state)],
 ) -> dict:
+    state.sync_s3_queue_and_runs_throttled()
     proj = _load_project_or_404(state, project_id)
+    active_types = _active_job_types_by_project(state).get(project_id, set())
+    proj = state.ws.reconcile_project_manifest(proj, active_job_types=active_types)
     idx = state.ws.load_tracks_index(project_id)
     refs = state.ws.list_reference_sets(project_id)
     edits = state.ws.load_edits(project_id)
