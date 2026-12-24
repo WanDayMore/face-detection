@@ -8,11 +8,14 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Request
 
-from face_pipeline.cloud.ec2_manager import EC2ComputeManager
+from face_pipeline.cloud.ec2_manager import (
+    CapacityFallbackRequiredError,
+    EC2ComputeManager,
+)
 from face_pipeline.cloud.preflight import run_aws_preflight
 from face_pipeline.cloud.s3_sync import S3WorkspaceSyncer
 from face_pipeline.cloud.tailscale_agent import TailscaleWorkerClient
@@ -139,9 +142,12 @@ class AppState:
         *,
         project_id: str | None = None,
         source_dataset_id: str | None = None,
+        instance_type_override: str | None = None,
+        market_type_override: Literal["spot", "on_demand"] | None = None,
+        allow_silent_fallback: bool | None = None,
         dry_run: bool = False,
     ) -> AWSSessionState:
-        """Pre-Stage-Before-Boot to S3 at ₱0, then launch an ephemeral GPU Spot instance."""
+        """Pre-Stage-Before-Boot to S3 at ₱0, then launch an ephemeral GPU instance."""
         with self._aws_lock:
             cfg = self.aws_config
             if not cfg.s3_bucket.strip():
@@ -173,10 +179,22 @@ class AppState:
                 launched = ec2_mgr.launch_session(
                     project_id=project_id,
                     tailscale_auth_key=ts_key,
+                    instance_type_override=instance_type_override,
+                    market_type_override=market_type_override,
+                    allow_silent_fallback=allow_silent_fallback,
                     dry_run=dry_run,
                 )
                 self.aws_session = launched
                 return launched
+            except CapacityFallbackRequiredError:
+                self.aws_session = self.aws_session.model_copy(
+                    update={
+                        "status": "stopped",
+                        "termination_reason": None,
+                        "updated_at": utc_now_iso(),
+                    }
+                )
+                raise
             except Exception as exc:
                 self.aws_session = self.aws_session.model_copy(
                     update={
@@ -186,6 +204,96 @@ class AppState:
                     }
                 )
                 raise
+
+    def download_training_run_artifacts(
+        self,
+        project_id: str,
+        run_id: str,
+        *,
+        include_aligned: bool = True,
+        include_checkpoint: bool = True,
+    ) -> dict[str, Any]:
+        """On-demand pull of S3 `aligned_cache.tar` (unpacked) and/or `dfl_workspace/model/` to local workspace."""
+        import tarfile
+
+        if not self.aws_config.s3_bucket.strip():
+            raise ValueError("AWS S3 bucket is not configured.")
+        syncer = self.get_s3_syncer()
+        run_dir = self.ws.training_run_dir(project_id, run_id)
+        dfl_ws = run_dir / "dfl_workspace"
+        dfl_ws.mkdir(parents=True, exist_ok=True)
+        s3_run_prefix = f"projects/{project_id}/training_runs/{run_id}"
+
+        downloaded_files = 0
+        bytes_transferred = 0
+        aligned_unpacked = False
+
+        # Always pull latest lightweight metadata, metrics, and previews
+        lw = syncer.pull_lightweight_results(
+            self.ws, project_id, training_run_id=run_id, include_final_videos=False
+        )
+        downloaded_files += lw.downloaded
+        bytes_transferred += lw.bytes_transferred
+
+        if include_aligned:
+            remote_ws = syncer.list_remote_objects(f"{s3_run_prefix}/dfl_workspace")
+            tar_full_key = syncer.s3_key(f"{s3_run_prefix}/dfl_workspace/aligned_cache.tar")
+            if tar_full_key in remote_ws:
+                rsize, retag = remote_ws[tar_full_key]
+                tar_local = dfl_ws / "aligned_cache.tar"
+                did_dl, nb = syncer.download_file(
+                    f"{s3_run_prefix}/dfl_workspace/aligned_cache.tar",
+                    tar_local,
+                    expected_size=rsize,
+                    expected_etag=retag,
+                )
+                if did_dl:
+                    downloaded_files += 1
+                    bytes_transferred += nb
+                if tar_local.is_file():
+                    base_resolved = dfl_ws.resolve()
+                    with tarfile.open(tar_local, "r") as tf:
+                        for member in tf.getmembers():
+                            dest = (dfl_ws / member.name).resolve()
+                            if not str(dest).startswith(str(base_resolved)):
+                                raise ValueError(f"Blocked unsafe tar member: {member.name}")
+                            tf.extract(member, dfl_ws)
+                    aligned_unpacked = True
+
+        if include_checkpoint:
+            ck = syncer.sync_s3_to_dir(
+                f"{s3_run_prefix}/dfl_workspace/model",
+                dfl_ws / "model",
+            )
+            downloaded_files += ck.downloaded
+            bytes_transferred += ck.bytes_transferred
+
+        src_aligned_count = (
+            sum(1 for _ in (dfl_ws / "data_src" / "aligned").glob("*.jpg"))
+            if (dfl_ws / "data_src" / "aligned").is_dir()
+            else 0
+        )
+        dst_aligned_count = (
+            sum(1 for _ in (dfl_ws / "data_dst" / "aligned").glob("*.jpg"))
+            if (dfl_ws / "data_dst" / "aligned").is_dir()
+            else 0
+        )
+        model_files = (
+            sorted(p.name for p in (dfl_ws / "model").iterdir() if p.is_file())
+            if (dfl_ws / "model").is_dir()
+            else []
+        )
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "local_dfl_workspace": str(dfl_ws),
+            "downloaded_files": downloaded_files,
+            "bytes_transferred": bytes_transferred,
+            "aligned_unpacked": aligned_unpacked,
+            "src_aligned_count": src_aligned_count,
+            "dst_aligned_count": dst_aligned_count,
+            "model_file_count": len(model_files),
+        }
 
     def dispatch_or_sync_aws_job(self, job: JobSpec) -> None:
         """Sync newly queued AWS job/inputs to S3 and auto-launch EC2 Spot if configured."""

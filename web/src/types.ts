@@ -563,6 +563,19 @@ export interface TrainingRunMeta {
 
 export interface TrainingRunDetailResponse extends TrainingRunMeta {
   metrics: TrainingMetricPoint[];
+  aligned_gallery_rel_path?: string | null;
+}
+
+export interface DownloadRunArtifactsResponse {
+  ok: boolean;
+  run_id: string;
+  local_dfl_workspace: string;
+  downloaded_files: number;
+  bytes_transferred: number;
+  aligned_unpacked: boolean;
+  src_aligned_count: number;
+  dst_aligned_count: number;
+  model_file_count: number;
 }
 
 export interface MergePreviewItem {
@@ -582,8 +595,10 @@ export interface AWSConfig {
   s3_prefix: string;
   golden_ami_id: string;
   ami_os_preference: "al2023" | "ubuntu22" | "al2023_proprietary";
+  preferred_instance_type: string;
   instance_cascade: string[];
   use_spot: boolean;
+  require_fallback_confirmation: boolean;
   allow_ondemand_fallback: boolean;
   max_session_budget_php: number;
   max_session_hours: number;
@@ -674,6 +689,30 @@ export interface AWSSessionState {
   termination_reason: string | null;
   started_at: string | null;
   updated_at: string;
+}
+
+export interface AWSFallbackOption {
+  instance_type: string;
+  market_type: "spot" | "on_demand";
+  gpu_name: string;
+  vcpus: number;
+  vram_gb: number;
+  hourly_usd: number;
+  hourly_php: number;
+  available_azs: string[];
+  recommended_az: string | null;
+  label: string;
+  note: string;
+}
+
+export interface AWSFallbackConfirmationPayload {
+  code: "FALLBACK_CONFIRMATION_REQUIRED";
+  detail: string;
+  requested_tier: string;
+  requested_market: "spot" | "on_demand";
+  region: string;
+  fallback_options: AWSFallbackOption[];
+  attempts?: string[];
 }
 
 export interface AWSConfigResponse {

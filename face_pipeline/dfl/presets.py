@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, Literal
 
 from face_pipeline.models.registry import DFL_PRETRAINED_SPECS
@@ -33,18 +34,27 @@ def auto_scale_dfl_batch_size(
     resolution: int,
     base_batch_size: int,
     vram_mb: int | None,
+    cpu_count: int | None = None,
 ) -> int:
-    """Scale DFL SAEHD batch size to saturate T4 (16GB), L4 (24GB), or A100 (40/80GB) VRAM cleanly."""
+    """Scale DFL SAEHD batch size to saturate GPU VRAM without starving low-vCPU hosts (e.g. 4-vCPU g6.xlarge)."""
     if vram_mb is None or vram_mb <= 0:
         return base_batch_size
     if vram_mb >= 36_000:  # A100 40GB / 80GB
         target = 32 if resolution <= 224 else (24 if resolution <= 256 else 16)
-    elif vram_mb >= 20_000:  # L4 24GB / RTX 3090 / 4090 (leave headroom for Stage B GAN discriminator)
+    elif vram_mb >= 20_000:  # L4 24GB / A10G 24GB / RTX 3090 / 4090 (leave headroom for Stage B GAN discriminator)
         target = 16 if resolution <= 224 else (12 if resolution <= 256 else 8)
     elif vram_mb >= 14_000:  # T4 16GB / V100 16GB
         target = 12 if resolution <= 224 else (8 if resolution <= 256 else 6)
     else:
         return base_batch_size
+
+    # On <= 4 vCPU instances (e.g. g6.xlarge = 2 physical cores), large batch sizes stall the GPU
+    # waiting on CPU random-warp augmentation. Cap at 8 so GPU utilization stays high.
+    eff_cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 8)
+    if eff_cpus <= 4:
+        cpu_cap = 10 if resolution <= 224 else (8 if resolution <= 256 else 6)
+        return max(2, min(cpu_cap, max(base_batch_size, target)))
+
     return max(2, min(64, max(base_batch_size, target)))
 
 

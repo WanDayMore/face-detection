@@ -38,6 +38,9 @@ class _MockS3:
     def upload_file(self, filename: str, bucket: str, key: str) -> None:
         self.objects[(bucket, key)] = Path(filename).read_bytes()
 
+    def download_file(self, bucket: str, key: str, filename: str) -> None:
+        Path(filename).write_bytes(self.objects[(bucket, key)])
+
 
 class _MockEC2:
     def __init__(self) -> None:
@@ -322,3 +325,119 @@ def test_full_aws_control_plane_api_integration_flow(tmp_path: Path) -> None:
     r_orph = client.post("/api/aws/cleanup-orphans")
     assert r_orph.status_code == 200
     assert r_orph.json()["terminated_instance_ids"] == ["i-0orphan99"]
+
+
+def test_v41_api_fallback_409_and_download_artifacts(tmp_path: Path) -> None:
+    s3_mock = _MockS3()
+
+    class _CapacityFailEC2(_MockEC2):
+        def run_instances(self, **kwargs: Any) -> dict[str, Any]:
+            market = kwargs.get("InstanceMarketOptions", {}).get("MarketType", "on_demand")
+            if kwargs["InstanceType"] == "g6.2xlarge" and market == "spot":
+                err = RuntimeError("InsufficientInstanceCapacity")
+                err.response = {"Error": {"Code": "InsufficientInstanceCapacity"}}  # type: ignore[attr-defined]
+                raise err
+            return super().run_instances(**kwargs)
+
+    ec2_mock = _CapacityFailEC2()
+    app = create_app(
+        tmp_path / "ws_v41",
+        ec2_manager_factory=lambda cfg: EC2ComputeManager(
+            cfg, ec2_client=ec2_mock, cw_client=_MockCW(), ssm_client=_MockSSM()
+        ),
+        s3_syncer_factory=lambda cfg: S3WorkspaceSyncer(
+            bucket=cfg.s3_bucket, prefix=cfg.s3_prefix, region=cfg.region, s3_client=s3_mock
+        ),
+    )
+    client = TestClient(app)
+
+    cfg = AWSConfig(
+        enabled=True,
+        region="ap-northeast-2",
+        s3_bucket="fp-seoul-v41",
+        golden_ami_id="ami-0seoul41",
+        preferred_instance_type="g6.2xlarge",
+        use_spot=True,
+        require_fallback_confirmation=True,
+    )
+    assert client.put("/api/aws/config", json=cfg.model_dump()).status_code == 200
+
+    # 1. Spot capacity failure returns HTTP 409 FALLBACK_CONFIRMATION_REQUIRED
+    r_409 = client.post("/api/aws/launch", json={})
+    assert r_409.status_code == 409
+    body = r_409.json()
+    assert body["code"] == "FALLBACK_CONFIRMATION_REQUIRED"
+    assert body["requested_tier"] == "g6.2xlarge"
+    assert any(o["instance_type"] == "g5.2xlarge" for o in body["fallback_options"])
+    assert any(o["market_type"] == "on_demand" for o in body["fallback_options"])
+
+    # Session stays cleanly "stopped" (not "error")
+    assert client.get("/api/aws/status").json()["status"] == "stopped"
+
+    # 2. User confirms Dedicated g6.2xlarge On-Demand -> launches cleanly!
+    r_ok = client.post(
+        "/api/aws/launch",
+        json={
+            "instance_type_override": "g6.2xlarge",
+            "market_type_override": "on_demand",
+            "confirmed_fallback": True,
+        },
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["market_type"] == "on_demand"
+    assert r_ok.json()["instance_type"] == "g6.2xlarge"
+
+    # 3. On-demand download-artifacts pulls aligned_cache.tar & model files from S3
+    from face_pipeline.dfl.runner import pack_aligned_cache_tar
+    from face_pipeline.storage.schemas import TrainingRunMeta
+
+    ws = app.state.pipeline.ws
+    proj = ws.create_project(
+        "dl_demo",
+        VideoMetadata(
+            filename="clip.mp4",
+            relative_path="source/clip.mp4",
+            width=640,
+            height=360,
+            fps=30.0,
+            frame_count=90,
+            duration_sec=3.0,
+        ),
+    )
+    run_id = "run_dl01"
+    ws.save_training_run(
+        TrainingRunMeta(
+            run_id=run_id,
+            project_id=proj.project_id,
+            track_id=1,
+            source_dataset_id="src_1",
+            status="running",
+            current_step=2000,
+            target_steps=50_000,
+        )
+    )
+    # Seed S3 with aligned_cache.tar and model weights
+    staging_ws = tmp_path / "staging_ws"
+    (staging_ws / "data_src" / "aligned").mkdir(parents=True)
+    (staging_ws / "data_dst" / "aligned").mkdir(parents=True)
+    (staging_ws / "export_manifest.json").write_text('{"ok": true}', encoding="utf-8")
+    (staging_ws / "data_src" / "aligned" / "src_00001.jpg").write_bytes(b"jpg-src")
+    (staging_ws / "data_dst" / "aligned" / "dst_00001.jpg").write_bytes(b"jpg-dst")
+    tar_path = pack_aligned_cache_tar(staging_ws, tmp_path / "aligned_cache.tar")
+    prefix = f"face-pipeline/projects/{proj.project_id}/training_runs/{run_id}"
+    s3_mock.objects[("fp-seoul-v41", f"{prefix}/dfl_workspace/aligned_cache.tar")] = tar_path.read_bytes()
+    s3_mock.objects[("fp-seoul-v41", f"{prefix}/dfl_workspace/model/new_SAEHD_data.dat")] = b"dat-bytes"
+
+    r_dl = client.post(
+        f"/api/projects/{proj.project_id}/training/runs/{run_id}/download-artifacts",
+        json={"include_aligned": True, "include_checkpoint": True},
+    )
+    assert r_dl.status_code == 200
+    dl = r_dl.json()
+    assert dl["aligned_unpacked"] is True
+    assert dl["src_aligned_count"] == 1
+    assert dl["dst_aligned_count"] == 1
+    assert dl["model_file_count"] == 1
+    local_ws = ws.training_run_dir(proj.project_id, run_id) / "dfl_workspace"
+    assert (local_ws / "data_src" / "aligned" / "src_00001.jpg").is_file()
+    assert (local_ws / "model" / "new_SAEHD_data.dat").is_file()

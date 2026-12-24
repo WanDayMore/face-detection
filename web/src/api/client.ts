@@ -1,9 +1,11 @@
 import type {
   AWSConfig,
   AWSConfigResponse,
+  AWSFallbackConfirmationPayload,
   AWSPreflightReport,
   AWSSessionState,
   DFLPretrainedItem,
+  DownloadRunArtifactsResponse,
   FacesetExportConfig,
   FrameWindowResponse,
   JobSpec,
@@ -30,6 +32,16 @@ import type {
   WorkerHeartbeat,
   WorkspaceInfo,
 } from "../types";
+
+export class FallbackConfirmationError extends Error {
+  readonly payload: AWSFallbackConfirmationPayload;
+
+  constructor(payload: AWSFallbackConfirmationPayload) {
+    super(payload.detail);
+    this.name = "FallbackConfirmationError";
+    this.payload = payload;
+  }
+}
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -274,6 +286,23 @@ export const api = {
       `/api/projects/${encodeURIComponent(projectId)}/training/runs/${encodeURIComponent(runId)}`,
     ),
 
+  downloadTrainingRunArtifacts: (
+    projectId: string,
+    runId: string,
+    payload: { include_aligned?: boolean; include_checkpoint?: boolean } = {
+      include_aligned: true,
+      include_checkpoint: true,
+    },
+  ) =>
+    requestJson<DownloadRunArtifactsResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/training/runs/${encodeURIComponent(runId)}/download-artifacts`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
+
   createTrainingRun: (
     projectId: string,
     payload: {
@@ -372,12 +401,38 @@ export const api = {
 
   runAwsPreflight: () => requestJson<AWSPreflightReport>("/api/aws/preflight"),
 
-  launchAwsSession: (payload?: { project_id?: string | null; source_dataset_id?: string | null; dry_run?: boolean }) =>
-    requestJson<AWSSessionState>("/api/aws/launch", {
+  launchAwsSession: async (payload?: {
+    project_id?: string | null;
+    source_dataset_id?: string | null;
+    instance_type_override?: string | null;
+    market_type_override?: "spot" | "on_demand" | null;
+    confirmed_fallback?: boolean;
+    dry_run?: boolean;
+  }): Promise<AWSSessionState> => {
+    const res = await fetch("/api/aws/launch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload ?? {}),
-    }),
+    });
+    if (res.status === 409) {
+      const body = (await res.json()) as Partial<AWSFallbackConfirmationPayload> & { detail?: string };
+      if (body.code === "FALLBACK_CONFIRMATION_REQUIRED" && Array.isArray(body.fallback_options)) {
+        throw new FallbackConfirmationError(body as AWSFallbackConfirmationPayload);
+      }
+      throw new Error(body.detail ?? "409 Conflict");
+    }
+    if (!res.ok) {
+      let detail = `${res.status} ${res.statusText}`;
+      try {
+        const body = (await res.json()) as { detail?: string };
+        if (body.detail) detail = body.detail;
+      } catch {
+        // Fallback to status text
+      }
+      throw new Error(detail);
+    }
+    return (await res.json()) as AWSSessionState;
+  },
 
   getAwsStatus: () => requestJson<AWSSessionState>("/api/aws/status"),
 

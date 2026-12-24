@@ -223,6 +223,18 @@ class JobQueue:
         atomic_write_json(self._job_path(job.job_id, JobStatus.RUNNING), job)
         return job
 
+    def requeue_job(self, job: JobSpec, message: str = "Paused for resume from checkpoint") -> JobSpec:
+        """Atomically move a running job back to `pending` so the next worker resumes from its S3 checkpoint."""
+        src = self._job_path(job.job_id, JobStatus.RUNNING)
+        dst = self._job_path(job.job_id, JobStatus.PENDING)
+        job.status = JobStatus.PENDING
+        job.worker_id = None
+        job.message = message
+        job.updated_at = utc_now_iso()
+        atomic_write_json(dst, job)
+        self._safe_unlink(src)
+        return job
+
     def complete_job(self, job: JobSpec, message: str = "Completed") -> JobSpec:
         src = self._job_path(job.job_id, JobStatus.RUNNING)
         dst = self._job_path(job.job_id, JobStatus.COMPLETED)

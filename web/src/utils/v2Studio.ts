@@ -1,5 +1,6 @@
 import type {
   SourceDiversityReport,
+  TrainingConfig,
   TrainingMetricPoint,
   TrainingPresetName,
   TrimWindow,
@@ -14,6 +15,7 @@ export interface TrainingPresetCardInfo {
   resolution: 224 | 256 | 320;
   archi: "liae-ud" | "liae-udt";
   defaultSteps: number;
+  stageBreakdown: string;
   estimatedTime: string;
   vramHint: string;
   summary: string;
@@ -25,8 +27,9 @@ export const TRAINING_PRESETS: TrainingPresetCardInfo[] = [
     label: "DFL WF 224 Fast",
     resolution: 224,
     archi: "liae-ud",
-    defaultSteps: 15000,
-    estimatedTime: "~25–45 min (T4/L4)",
+    defaultSteps: 35000,
+    stageBreakdown: "12.25k A · 15.75k B · 7k C",
+    estimatedTime: "~1.2–1.8 hrs (g6.2xl)",
     vramHint: "T4 / L4 (12GB+)",
     summary: "Fast Pretrained Whole-Face SAEHD fine-tuning for rapid lip/eye/expression checks.",
   },
@@ -35,9 +38,10 @@ export const TRAINING_PRESETS: TrainingPresetCardInfo[] = [
     label: "DFL WF 256 RTM",
     resolution: 256,
     archi: "liae-udt",
-    defaultSteps: 25000,
-    estimatedTime: "~1–2 hrs (L4)",
-    vramHint: "L4 / A100 (16GB+)",
+    defaultSteps: 50000,
+    stageBreakdown: "17.5k A · 22.5k B · 10k C",
+    estimatedTime: "~2.2–3.2 hrs (g6.2xl)",
+    vramHint: "L4 / A10G (16GB+)",
     summary: "Recommended cinema balance: Pretrained LIAE-UDT Whole-Face with sharp teeth, gaze & chin shape.",
   },
   {
@@ -45,12 +49,84 @@ export const TRAINING_PRESETS: TrainingPresetCardInfo[] = [
     label: "DFL WF 320 Cinema",
     resolution: 320,
     archi: "liae-udt",
-    defaultSteps: 35000,
-    estimatedTime: "~2.5–4 hrs (L4/A100)",
-    vramHint: "A100 / L4 (24GB+)",
+    defaultSteps: 80000,
+    stageBreakdown: "28k A · 36k B · 16k C",
+    estimatedTime: "~4.5–6.5 hrs (L4/A100)",
+    vramHint: "L4 / A10G / A100 (24GB+)",
     summary: "Maximum close-up realism at 320px Whole-Face with extended GAN & micro-expression polish.",
   },
 ];
+
+export interface StageProgressSummary {
+  stage: "A" | "B" | "C";
+  stageDone: number;
+  stageTotal: number;
+  stagePct: number;
+  stageATotal: number;
+  stageBTotal: number;
+  stageCTotal: number;
+  overallPct: number;
+}
+
+export function computeStageProgress(
+  currentStep: number,
+  targetSteps: number,
+  config?: Pick<TrainingConfig, "stage_a_frac" | "stage_b_frac" | "force_stage"> | null,
+  currentStage?: "A" | "B" | "C",
+): StageProgressSummary {
+  const safeTotal = Math.max(1, targetSteps);
+  const clampedStep = Math.max(0, Math.min(safeTotal, currentStep));
+  const aFrac = config?.stage_a_frac ?? 0.35;
+  const bFrac = config?.stage_b_frac ?? 0.45;
+  const forceStage = config?.force_stage ?? "auto";
+
+  if (forceStage === "A" || forceStage === "B" || forceStage === "C") {
+    const pct = Math.min(100, Math.round((clampedStep / safeTotal) * 100));
+    return {
+      stage: forceStage,
+      stageDone: clampedStep,
+      stageTotal: safeTotal,
+      stagePct: pct,
+      stageATotal: forceStage === "A" ? safeTotal : 0,
+      stageBTotal: forceStage === "B" ? safeTotal : 0,
+      stageCTotal: forceStage === "C" ? safeTotal : 0,
+      overallPct: pct,
+    };
+  }
+
+  const stageAEnd = Math.max(1, Math.round(safeTotal * aFrac));
+  const stageBEnd = Math.max(stageAEnd, Math.min(safeTotal, Math.round(safeTotal * (aFrac + bFrac))));
+  const stageATotal = stageAEnd;
+  const stageBTotal = Math.max(1, stageBEnd - stageAEnd);
+  const stageCTotal = Math.max(1, safeTotal - stageBEnd);
+
+  const stage: "A" | "B" | "C" =
+    currentStage ?? (clampedStep < stageAEnd ? "A" : clampedStep < stageBEnd ? "B" : "C");
+
+  let stageDone = clampedStep;
+  let stageTotal = stageATotal;
+  if (stage === "B") {
+    stageDone = Math.max(0, Math.min(stageBTotal, clampedStep - stageAEnd));
+    stageTotal = stageBTotal;
+  } else if (stage === "C") {
+    stageDone = Math.max(0, Math.min(stageCTotal, clampedStep - stageBEnd));
+    stageTotal = stageCTotal;
+  } else {
+    stageDone = Math.max(0, Math.min(stageATotal, clampedStep));
+    stageTotal = stageATotal;
+  }
+
+  return {
+    stage,
+    stageDone,
+    stageTotal,
+    stagePct: Math.min(100, Math.round((stageDone / Math.max(1, stageTotal)) * 100)),
+    stageATotal,
+    stageBTotal,
+    stageCTotal,
+    overallPct: Math.min(100, Math.round((clampedStep / safeTotal) * 100)),
+  };
+}
 
 export const DEFAULT_VFX_CONFIG: VFXBlendConfig = {
   blend_mode: "laplacian",

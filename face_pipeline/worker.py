@@ -74,6 +74,8 @@ def execute_pipeline_job(
     custom_detector: Any | None = None,
     custom_swapper: Any | None = None,
     custom_dfl_trainer: DFLTrainerRunner | None = None,
+    s3_syncer: S3WorkspaceSyncer | None = None,
+    on_dfl_trainer_created: Callable[[DFLTrainerRunner], None] | None = None,
 ) -> JobSpec:
     """Shared execution dispatcher for both Colab/CLI `PipelineWorker` and local FastAPI `AppState`."""
     if job.job_type == JobType.STAGE1_TRACK:
@@ -147,7 +149,9 @@ def execute_pipeline_job(
         if not job.source_dataset_id:
             raise ValueError("TRAIN_DFL_MODEL requires source_dataset_id.")
         run_id = job.training_run_id or f"run_{job.job_id}"
-        trainer = custom_dfl_trainer or DFLTrainerRunner(ws, device=device)
+        trainer = custom_dfl_trainer or DFLTrainerRunner(ws, device=device, s3_syncer=s3_syncer)
+        if on_dfl_trainer_created is not None:
+            on_dfl_trainer_created(trainer)
         meta = trainer.train(
             project_id=job.project_id,
             run_id=run_id,
@@ -157,6 +161,14 @@ def execute_pipeline_job(
             trim_window=job.trim_window,
             progress_cb=on_progress,
         )
+        if meta.status == "paused":
+            return queue.requeue_job(
+                job,
+                message=(
+                    f"Paused at step {meta.current_step:,} (Stage {meta.current_stage}) — "
+                    "SAEHD checkpoint saved to S3; ready to resume on next GPU"
+                ),
+            )
         return queue.complete_job(
             job,
             message=(
@@ -361,6 +373,29 @@ class AWSBatchWorker(PipelineWorker):
         self.auto_terminate_on_drain = auto_terminate_on_drain
         self._synced_projects: set[str] = set()
         self._models_synced = False
+        self._active_dfl_trainer: DFLTrainerRunner | None = None
+        self._active_project_id: str | None = None
+        self._active_job: JobSpec | None = None
+
+    def flush_checkpoint_for_shutdown(self, reason: str = "spot_interruption") -> None:
+        """Gracefully stop active DFL driver (`model.save()`) and flush checkpoints & queue state to S3."""
+        trainer = self._active_dfl_trainer
+        if trainer is not None:
+            console.print(
+                f"[yellow][AWS {self.session_id}] Watchdog ({reason}): saving DFL SAEHD checkpoint before halt...[/yellow]"
+            )
+            trainer.request_graceful_stop(timeout_sec=45.0)
+        job = self._active_job
+        if job is not None and reason in {"spot_interruption", "budget_exceeded", "max_hours_exceeded"}:
+            running_f = self.ws.jobs_dir / "running" / f"{job.job_id}.json"
+            if running_f.is_file():
+                self.queue.requeue_job(
+                    job,
+                    message=f"Paused ({reason}) — checkpoint saved to S3; ready to resume on next GPU",
+                )
+        self.push_state_to_s3(self._active_project_id)
+        if job is not None and reason in {"spot_interruption", "budget_exceeded", "max_hours_exceeded"}:
+            self.s3_syncer.delete_key(f"jobs/running/{job.job_id}.json")
 
     def sync_queue_from_s3(self) -> None:
         """Pull pending/running job JSONs from S3 into local NVMe scratchpad (skipping already-finished jobs)."""
@@ -499,7 +534,13 @@ class AWSBatchWorker(PipelineWorker):
                         )
 
         try:
+            self._active_project_id = job.project_id
+            self._active_job = job
             self.sync_project_inputs_from_s3(job.project_id)
+
+            def _bind_trainer(tr: DFLTrainerRunner) -> None:
+                self._active_dfl_trainer = tr
+
             result = execute_pipeline_job(
                 self.ws,
                 self.queue,
@@ -509,8 +550,15 @@ class AWSBatchWorker(PipelineWorker):
                 custom_detector=self._custom_detector,
                 custom_swapper=self._custom_swapper,
                 custom_dfl_trainer=self._custom_dfl_trainer,
+                s3_syncer=self.s3_syncer,
+                on_dfl_trainer_created=_bind_trainer,
             )
-            self.push_state_to_s3(job.project_id, finished_job_id=job.job_id)
+            if result.status.value == "pending":
+                # Paused for Spot/budget resume: keep pending in S3 and delete stale running key
+                self.push_state_to_s3(job.project_id)
+                self.s3_syncer.delete_key(f"jobs/running/{job.job_id}.json")
+            else:
+                self.push_state_to_s3(job.project_id, finished_job_id=job.job_id)
             return result
         except Exception:  # noqa: BLE001 — Top-level AWS worker isolation boundary
             err = traceback.format_exc()
@@ -519,6 +567,9 @@ class AWSBatchWorker(PipelineWorker):
             self.push_state_to_s3(job.project_id, finished_job_id=job.job_id)
             return failed
         finally:
+            self._active_dfl_trainer = None
+            self._active_project_id = None
+            self._active_job = None
             self._beat(status="idle", current_job_id=None)
             if self.watchdog is not None:
                 self.watchdog.mark_idle()

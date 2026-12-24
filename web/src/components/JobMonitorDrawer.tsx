@@ -99,10 +99,18 @@ export function JobMonitorDrawer({ open, jobs, onClose, onCancelJob }: JobMonito
                     <div className="flex items-center gap-2 font-mono">
                       {job.total_chunks > 0 && (
                         <span>
-                          Chunk {job.current_chunk}/{job.total_chunks}
+                          {job.job_type === "train_dfl_model"
+                            ? `Step ${job.current_chunk.toLocaleString()}/${job.total_chunks.toLocaleString()}`
+                            : `Chunk ${job.current_chunk}/${job.total_chunks}`}
                         </span>
                       )}
-                      {job.fps > 0 && <span>{job.fps.toFixed(1)} fps</span>}
+                      {job.fps > 0 && (
+                        <span>
+                          {job.job_type === "train_dfl_model"
+                            ? `${job.fps.toFixed(2)} it/s`
+                            : `${job.fps.toFixed(1)} fps`}
+                        </span>
+                      )}
                       {eta !== null && (
                         <span className="inline-flex items-center gap-0.5 text-sky-300">
                           <Clock className="w-3 h-3" />

@@ -7,11 +7,15 @@ import json
 import logging
 import os
 import subprocess
+import tarfile
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
+
+import cv2
+import numpy as np
 
 from face_pipeline.cloud.s3_sync import AsyncS3CheckpointSyncer, S3WorkspaceSyncer
 from face_pipeline.config import detect_gpu_vram_mb
@@ -82,6 +86,128 @@ def compute_stage_segments(
     return segments
 
 
+def _stage_window_for_step(
+    step_now: int,
+    target_steps: int,
+    cfg: TrainingConfig,
+) -> tuple[str, int, int]:
+    """Return `(stage_name, stage_start_step, stage_end_step)` across the full `[0, target_steps]` schedule."""
+    safe_total = max(1, int(target_steps))
+    if cfg.force_stage in ("A", "B", "C"):
+        return cfg.force_stage, 0, safe_total
+    a_end = max(1, round(safe_total * cfg.stage_a_frac))
+    b_end = max(a_end, min(safe_total, round(safe_total * (cfg.stage_a_frac + cfg.stage_b_frac))))
+    stage = dfl_stage_for_step(max(0, step_now - 1), safe_total, cfg)
+    if stage == "A":
+        return "A", 0, a_end
+    if stage == "B":
+        return "B", a_end, max(a_end + 1, b_end)
+    return "C", b_end, max(b_end + 1, safe_total)
+
+
+def pack_aligned_cache_tar(dfl_ws: Path, tar_path: Path) -> Path:
+    """Pack `export_manifest.json`, `data_src/aligned/`, and `data_dst/aligned/` into an uncompressed tar archive."""
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tar_path.with_suffix(".tar.tmp")
+    try:
+        with tarfile.open(tmp, "w") as tf:
+            manifest_f = dfl_ws / "export_manifest.json"
+            if manifest_f.is_file():
+                tf.add(manifest_f, arcname="export_manifest.json")
+            for rel_sub in ("data_src/aligned", "data_dst/aligned"):
+                sub_dir = dfl_ws / rel_sub
+                if sub_dir.is_dir():
+                    for child in sorted(sub_dir.iterdir()):
+                        if child.is_file():
+                            tf.add(child, arcname=f"{rel_sub}/{child.name}")
+        os.replace(tmp, tar_path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return tar_path
+
+
+def unpack_aligned_cache_tar(tar_path: Path, dfl_ws: Path) -> bool:
+    """Safely extract `aligned_cache.tar` into `dfl_ws` (zip-slip guarded)."""
+    if not tar_path.is_file():
+        return False
+    dfl_ws.mkdir(parents=True, exist_ok=True)
+    base_resolved = dfl_ws.resolve()
+    with tarfile.open(tar_path, "r") as tf:
+        for member in tf.getmembers():
+            dest = (dfl_ws / member.name).resolve()
+            if not str(dest).startswith(str(base_resolved)):
+                raise ValueError(f"Blocked unsafe aligned_cache.tar member: {member.name}")
+            tf.extract(member, dfl_ws)
+    return (dfl_ws / "export_manifest.json").is_file()
+
+
+def build_aligned_gallery_png(
+    src_aligned_dir: Path,
+    dst_aligned_dir: Path,
+    dest_path: Path,
+    *,
+    cols: int = 8,
+    tile_px: int = 128,
+) -> Path | None:
+    """Render a lightweight 2-row contact sheet of cropped/rotated `data_src` & `data_dst` aligned faces."""
+    src_imgs = sorted(
+        p for p in src_aligned_dir.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}
+    ) if src_aligned_dir.is_dir() else []
+    dst_imgs = sorted(
+        p for p in dst_aligned_dir.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}
+    ) if dst_aligned_dir.is_dir() else []
+    if not src_imgs and not dst_imgs:
+        return None
+
+    def _pick(paths: list[Path]) -> list[Path]:
+        if len(paths) <= cols:
+            return paths
+        idxs = np.linspace(0, len(paths) - 1, cols)
+        return [paths[round(i)] for i in idxs]
+
+    def _render_row(paths: list[Path], title: str) -> np.ndarray:
+        row_w = cols * tile_px
+        bar = np.full((24, row_w, 3), (18, 24, 38), dtype=np.uint8)
+        cv2.putText(
+            bar,
+            title,
+            (8, 17),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (225, 236, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        strip = np.full((tile_px, row_w, 3), (12, 16, 26), dtype=np.uint8)
+        for i, p in enumerate(_pick(paths)):
+            im = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if im is None:
+                continue
+            thumb = cv2.resize(im, (tile_px, tile_px), interpolation=cv2.INTER_AREA)
+            strip[:, i * tile_px : (i + 1) * tile_px] = thumb
+        return np.vstack([bar, strip])
+
+    row_src = _render_row(src_imgs, f"data_src/aligned ({len(src_imgs)} faces — cropped & rotated)")
+    row_dst = _render_row(dst_imgs, f"data_dst/aligned ({len(dst_imgs)} faces — cropped & rotated)")
+    canvas = np.vstack([row_src, row_dst])
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    ok, buf = cv2.imencode(".png", canvas)
+    if not ok:
+        return None
+    tmp = dest_path.with_suffix(".png.tmp")
+    tmp.write_bytes(buf.tobytes())
+    os.replace(tmp, dest_path)
+    return dest_path
+
+
+def _latest_model_dat_mtime(model_dir: Path) -> float:
+    if not model_dir.is_dir():
+        return 0.0
+    mtimes = [p.stat().st_mtime for p in model_dir.glob("*_data.dat") if p.is_file()]
+    return max(mtimes) if mtimes else 0.0
+
+
 def _read_latest_metrics(metrics_path: Path) -> list[dict[str, Any]]:
     if not metrics_path.is_file():
         return []
@@ -119,15 +245,43 @@ class DFLTrainerRunner:
         self._driver_script = driver_script or (Path(__file__).resolve().parent / "dfl_headless_driver.py")
         self._extract_command_runner = extract_command_runner
         self._s3_syncer = s3_syncer
+        self._stop_requested = threading.Event()
+        self._active_proc: subprocess.Popen[str] | None = None
+        self._proc_lock = threading.Lock()
+
+    def request_graceful_stop(self, timeout_sec: float = 45.0) -> bool:
+        """Signal the active DFL headless driver (`SIGTERM`) to save its SAEHD checkpoint and exit cleanly."""
+        self._stop_requested.set()
+        with self._proc_lock:
+            proc = self._active_proc
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            proc.terminate()
+            proc.wait(timeout=max(5.0, float(timeout_sec)))
+            return True
+        except subprocess.TimeoutExpired:
+            logger.warning("DFL driver did not exit within %.1fs after SIGTERM; forcing kill.", timeout_sec)
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            return False
+        except OSError:
+            return False
+
+    def _resolve_s3_syncer(self) -> S3WorkspaceSyncer | None:
+        if self._s3_syncer is not None:
+            return self._s3_syncer
+        bucket = os.environ.get("FACE_PIPELINE_S3_BUCKET", "").strip()
+        if bucket:
+            prefix = os.environ.get("FACE_PIPELINE_S3_PREFIX", "face-pipeline").strip()
+            region = os.environ.get("FACE_PIPELINE_AWS_REGION", "ap-northeast-2").strip()
+            return S3WorkspaceSyncer(bucket=bucket, prefix=prefix, region=region)
+        return None
 
     def _resolve_s3_mirror(self) -> AsyncS3CheckpointSyncer | None:
-        syncer = self._s3_syncer
-        if syncer is None:
-            bucket = os.environ.get("FACE_PIPELINE_S3_BUCKET", "").strip()
-            if bucket:
-                prefix = os.environ.get("FACE_PIPELINE_S3_PREFIX", "face-pipeline").strip()
-                region = os.environ.get("FACE_PIPELINE_AWS_REGION", "ap-northeast-2").strip()
-                syncer = S3WorkspaceSyncer(bucket=bucket, prefix=prefix, region=region)
+        syncer = self._resolve_s3_syncer()
         return AsyncS3CheckpointSyncer(syncer) if syncer is not None else None
 
     def _resolve_runtime(self) -> tuple[Path, Path]:
@@ -204,20 +358,27 @@ class DFLTrainerRunner:
                 trim_window=trim_window,
             )
 
-        # Auto-scale DFL batch size to saturate detected Colab GPU VRAM when using preset default
+        # Auto-scale DFL batch size using both VRAM and vCPU count (prevents 4-vCPU g6.xlarge starvation)
         if self.device != "cpu":
             spec = DFL_PRETRAINED_SPECS.get(cfg.preset)
             if spec is not None and cfg.batch_size == spec.default_batch_size:
-                scaled_bs = auto_scale_dfl_batch_size(cfg.resolution, cfg.batch_size, detect_gpu_vram_mb())
+                scaled_bs = auto_scale_dfl_batch_size(
+                    cfg.resolution,
+                    cfg.batch_size,
+                    detect_gpu_vram_mb(),
+                    cpu_count=os.cpu_count(),
+                )
                 if scaled_bs != cfg.batch_size:
                     logger.info(
-                        "Auto-scaled DFL batch_size %d -> %d for GPU VRAM (%dpx)",
+                        "Auto-scaled DFL batch_size %d -> %d for GPU VRAM & %s vCPUs (%dpx)",
                         cfg.batch_size,
                         scaled_bs,
+                        os.cpu_count(),
                         cfg.resolution,
                     )
                     cfg = cfg.model_copy(update={"batch_size": scaled_bs})
 
+        self._stop_requested.clear()
         start_step = int(meta.current_step)
         if cfg.extend_steps > 0:
             target_steps = start_step + int(cfg.extend_steps)
@@ -232,12 +393,15 @@ class DFLTrainerRunner:
             meta.trim_window = trim_window
         self.ws.save_training_run(meta)
 
+        s3_syncer = self._resolve_s3_syncer()
+        s3_run_prefix = f"projects/{project_id}/training_runs/{run_id}"
+
         try:
             py_bin, repo_dir = self._resolve_runtime()
             ensure_dfl_python_deps(py_bin, repo_dir)
             model_dir = dfl_ws / "model"
 
-            # 0. Re-hydrate existing Drive checkpoints/aligned facesets into NVMe scratch on Extend / reconnect
+            # 0a. Re-hydrate existing Drive checkpoints/aligned facesets into NVMe scratch on Extend / reconnect
             if using_scratch:
                 if (drive_dfl_ws / "model").is_dir() and not any(model_dir.glob("*_data.dat")):
                     sync_dir_atomic(drive_dfl_ws / "model", model_dir)
@@ -250,6 +414,67 @@ class DFLTrainerRunner:
                     copy_file_atomic(drive_metrics_path, metrics_path)
                 if drive_previews_dir.is_dir():
                     sync_dir_atomic(drive_previews_dir, previews_dir, suffixes={".png"})
+
+            # 0b. Re-hydrate aligned_cache.tar & SAEHD model checkpoints directly from same-region S3 ($0/GB)
+            if s3_syncer is not None:
+                remote_ws = s3_syncer.list_remote_objects(f"{s3_run_prefix}/dfl_workspace")
+                if not (dfl_ws / "export_manifest.json").is_file():
+                    tar_s3_key = s3_syncer.s3_key(f"{s3_run_prefix}/dfl_workspace/aligned_cache.tar")
+                    if tar_s3_key in remote_ws:
+                        rsize, retag = remote_ws[tar_s3_key]
+                        tar_local = dfl_ws / "aligned_cache.tar"
+                        if progress_cb:
+                            progress_cb(
+                                0.04,
+                                start_step,
+                                target_steps,
+                                start_step,
+                                target_steps,
+                                0.0,
+                                "Restoring cached DFL aligned facesets from S3 ($0/GB)...",
+                            )
+                        s3_syncer.download_file(
+                            f"{s3_run_prefix}/dfl_workspace/aligned_cache.tar",
+                            tar_local,
+                            expected_size=rsize,
+                            expected_etag=retag,
+                        )
+                        if unpack_aligned_cache_tar(tar_local, dfl_ws):
+                            logger.info("Restored aligned_cache.tar from S3 into %s (skipping re-extraction)", dfl_ws)
+                model_prefix_full = s3_syncer.s3_key(f"{s3_run_prefix}/dfl_workspace/model/")
+                if not any(model_dir.glob("*_data.dat")) and any(
+                    k.startswith(model_prefix_full) for k in remote_ws
+                ):
+                    if progress_cb:
+                        progress_cb(
+                            0.06,
+                            start_step,
+                            target_steps,
+                            start_step,
+                            target_steps,
+                            0.0,
+                            "Restoring SAEHD checkpoint weights from S3 ($0/GB)...",
+                        )
+                    s3_syncer.sync_s3_to_dir(f"{s3_run_prefix}/dfl_workspace/model", model_dir)
+                # Also sync existing metrics/previews from S3 if missing locally so progress is contiguous
+                if not metrics_path.is_file():
+                    remote_run = s3_syncer.list_remote_objects(s3_run_prefix)
+                    m_full = s3_syncer.s3_key(f"{s3_run_prefix}/metrics.jsonl")
+                    if m_full in remote_run:
+                        s3_syncer.download_file(f"{s3_run_prefix}/metrics.jsonl", metrics_path)
+                    s3_syncer.sync_s3_to_dir(f"{s3_run_prefix}/previews", previews_dir)
+
+                # If S3 had checkpoint weights & checkpoint_saved.json / metrics, advance start_step accurately
+                ckpt_marker = model_dir / "checkpoint_saved.json"
+                if ckpt_marker.is_file():
+                    try:
+                        ck_data = json.loads(ckpt_marker.read_text(encoding="utf-8"))
+                        ck_step = int(ck_data.get("step", 0))
+                        if ck_step > start_step and ck_step < target_steps:
+                            start_step = ck_step
+                            meta.current_step = start_step
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        pass
 
             # 1. Provision pretrained Whole-Face base model unless training from scratch or resuming existing weights
             pretrained_dir: Path | None = None
@@ -295,11 +520,30 @@ class DFLTrainerRunner:
                     progress_cb=progress_cb,
                     command_runner=self._extract_command_runner,
                 )
+                # Build visual contact sheet of cropped/rotated aligned faces for Studio UI inspection
+                gallery_path = build_aligned_gallery_png(
+                    dfl_ws / "data_src" / "aligned",
+                    dfl_ws / "data_dst" / "aligned",
+                    previews_dir / "aligned_gallery.png",
+                )
                 if using_scratch:
-                    # Persist aligned facesets + manifest to Drive once so future Extend runs skip extraction
+                    # Persist aligned facesets + manifest + gallery to workspace once so future runs skip extraction
                     copy_file_atomic(dfl_ws / "export_manifest.json", drive_dfl_ws / "export_manifest.json")
                     sync_dir_atomic(dfl_ws / "data_src" / "aligned", drive_dfl_ws / "data_src" / "aligned")
                     sync_dir_atomic(dfl_ws / "data_dst" / "aligned", drive_dfl_ws / "data_dst" / "aligned")
+                    if gallery_path is not None and gallery_path.is_file():
+                        copy_file_atomic(gallery_path, drive_previews_dir / "aligned_gallery.png")
+
+                # Archive & upload aligned_cache.tar + aligned_gallery.png to S3 immediately ($0/GB same-region resume!)
+                if s3_syncer is not None:
+                    tar_path = pack_aligned_cache_tar(dfl_ws, dfl_ws / "aligned_cache.tar")
+                    s3_syncer.upload_file(tar_path, f"{s3_run_prefix}/dfl_workspace/aligned_cache.tar")
+                    s3_syncer.upload_file(
+                        dfl_ws / "export_manifest.json",
+                        f"{s3_run_prefix}/dfl_workspace/export_manifest.json",
+                    )
+                    if gallery_path is not None and gallery_path.is_file():
+                        s3_syncer.upload_file(gallery_path, f"{s3_run_prefix}/previews/aligned_gallery.png")
 
             # 3. Write driver_config.json and run isolated headless DFL SAEHD training
             stage_segments = compute_stage_segments(start_step, target_steps, cfg)
@@ -341,6 +585,8 @@ class DFLTrainerRunner:
                 encoding="utf-8",
                 errors="replace",
             )
+            with self._proc_lock:
+                self._active_proc = proc
 
             def _drain_driver_stdout() -> None:
                 if proc.stdout is None:
@@ -362,9 +608,10 @@ class DFLTrainerRunner:
             )
             drain_thread.start()
 
-            s3_mirror = self._resolve_s3_mirror()
-            s3_run_prefix = f"projects/{project_id}/training_runs/{run_id}"
+            s3_mirror = AsyncS3CheckpointSyncer(s3_syncer) if s3_syncer is not None else None
             last_step_seen = start_step
+            last_ckpt_step_synced = start_step
+            last_dat_mtime = _latest_model_dat_mtime(model_dir)
             last_heartbeat_ts = time.perf_counter()
             try:
                 while proc.poll() is None:
@@ -385,51 +632,78 @@ class DFLTrainerRunner:
                                 sync_dir_atomic(previews_dir, drive_previews_dir, suffixes={".png"})
                                 if metrics_path.is_file():
                                     copy_file_atomic(metrics_path, drive_metrics_path)
+                            cur_dat_mtime = _latest_model_dat_mtime(model_dir)
+                            should_sync_ckpt = (
+                                (step_now - last_ckpt_step_synced) >= max(1, cfg.checkpoint_interval)
+                                or (cur_dat_mtime > last_dat_mtime + 0.1)
+                            )
+                            if should_sync_ckpt:
+                                last_ckpt_step_synced = step_now
+                                last_dat_mtime = cur_dat_mtime
+                                if using_scratch and model_dir.is_dir():
+                                    sync_dir_atomic(model_dir, drive_dfl_ws / "model")
+                            self._sync_artifacts_to_meta(
+                                meta, run_id, drive_previews_dir, drive_dfl_ws / "model", drive_dfm_path
+                            )
+                            self.ws.save_training_run(meta)
                             if s3_mirror is not None:
                                 s3_mirror.enqueue_dir(previews_dir, f"{s3_run_prefix}/previews")
                                 if metrics_path.is_file():
                                     s3_mirror.enqueue_file(
                                         metrics_path, f"{s3_run_prefix}/metrics.jsonl"
                                     )
-                            self._sync_artifacts_to_meta(
-                                meta, run_id, drive_previews_dir, drive_dfl_ws / "model", drive_dfm_path
-                            )
-                            self.ws.save_training_run(meta)
+                                s3_mirror.enqueue_file(
+                                    run_dir / "run.json", f"{s3_run_prefix}/run.json"
+                                )
+                                if should_sync_ckpt and model_dir.is_dir():
+                                    s3_mirror.enqueue_dir(model_dir, f"{s3_run_prefix}/dfl_workspace/model")
                             if progress_cb:
                                 elapsed = max(1e-3, time.perf_counter() - t_start)
-                                sps = (step_now - start_step) / elapsed
+                                sps = float(latest.get("steps_per_sec") or ((step_now - start_step) / elapsed))
+                                st_name, st_start, st_end = _stage_window_for_step(step_now, target_steps, cfg)
+                                st_total = max(1, st_end - st_start)
+                                st_done = max(0, min(st_total, step_now - st_start))
+                                st_pct = min(0.99, st_done / st_total)
                                 progress_cb(
-                                    min(0.99, step_now / max(1, target_steps)),
-                                    step_now,
-                                    target_steps,
-                                    step_now,
-                                    target_steps,
+                                    st_pct,
+                                    st_done,
+                                    st_total,
+                                    st_done,
+                                    st_total,
                                     sps,
-                                    f"DFL SAEHD Stage {meta.current_stage} · Step {step_now}/{target_steps} · Loss {loss_now:.4f}",
+                                    (
+                                        f"DFL SAEHD Stage {st_name} · {st_done:,}/{st_total:,} "
+                                        f"(Total {step_now:,}/{target_steps:,}) · Loss {loss_now:.4f}"
+                                    ),
                                 )
                     elif progress_cb and (time.perf_counter() - last_heartbeat_ts) >= 20.0:
                         last_heartbeat_ts = time.perf_counter()
+                        st_name, st_start, st_end = _stage_window_for_step(
+                            max(1, last_step_seen), target_steps, cfg
+                        )
+                        st_total = max(1, st_end - st_start)
+                        st_done = max(0, min(st_total, last_step_seen - st_start))
                         progress_cb(
-                            min(0.99, max(0.01, last_step_seen / max(1, target_steps))),
-                            last_step_seen,
-                            target_steps,
-                            last_step_seen,
-                            target_steps,
+                            min(0.99, max(0.01, st_done / st_total)),
+                            st_done,
+                            st_total,
+                            st_done,
+                            st_total,
                             0.0,
-                            f"DFL SAEHD Stage {meta.current_stage} · Initializing GPU graph & samples…",
+                            f"DFL SAEHD Stage {st_name} · Initializing GPU graph & samples…",
                         )
                     time.sleep(poll_interval_sec)
 
                 drain_thread.join(timeout=10.0)
                 if using_scratch and driver_log_path.is_file():
                     copy_file_atomic(driver_log_path, drive_dfl_ws / "driver.log")
-                if proc.returncode != 0:
+                if proc.returncode != 0 and not self._stop_requested.is_set():
                     tail = "\n".join(tail_lines)
                     raise RuntimeError(
                         f"DFL headless trainer exited with code {proc.returncode}:\n{tail}"
                     )
 
-                # Final authoritative sync from local NVMe scratch back to Drive workspace
+                # Final authoritative sync from local NVMe scratch back to workspace & S3
                 if using_scratch:
                     sync_dir_atomic(model_dir, drive_dfl_ws / "model")
                     sync_dir_atomic(previews_dir, drive_previews_dir, suffixes={".png"})
@@ -445,8 +719,12 @@ class DFLTrainerRunner:
                         s3_mirror.enqueue_file(metrics_path, f"{s3_run_prefix}/metrics.jsonl")
                     if dfm_path.is_file():
                         s3_mirror.enqueue_file(dfm_path, f"{s3_run_prefix}/model.dfm")
+                    if driver_log_path.is_file():
+                        s3_mirror.enqueue_file(driver_log_path, f"{s3_run_prefix}/dfl_workspace/driver.log")
                     s3_mirror.flush()
             finally:
+                with self._proc_lock:
+                    self._active_proc = None
                 if s3_mirror is not None:
                     s3_mirror.close()
 
@@ -454,21 +732,26 @@ class DFLTrainerRunner:
             recs = _read_latest_metrics(drive_metrics_path)
             if recs:
                 latest = recs[-1]
-                meta.current_step = max(meta.current_step, int(latest.get("step", target_steps)))
+                meta.current_step = max(meta.current_step, int(latest.get("step", last_step_seen)))
                 stage_now = str(latest.get("stage", meta.current_stage))
                 if stage_now in ("A", "B", "C"):
                     meta.current_stage = stage_now  # type: ignore[assignment]
                 meta.latest_loss = round(
                     float(latest.get("total_loss", latest.get("loss_total", 0.0))), 5
                 )
-            else:
+            elif not self._stop_requested.is_set():
                 meta.current_step = target_steps
 
             self._sync_artifacts_to_meta(
                 meta, run_id, drive_previews_dir, drive_dfl_ws / "model", drive_dfm_path
             )
-            meta.status = "completed"
+            if self._stop_requested.is_set() and meta.current_step < target_steps:
+                meta.status = "paused"
+            else:
+                meta.status = "completed"
             self.ws.save_training_run(meta)
+            if s3_syncer is not None:
+                s3_syncer.upload_file(run_dir / "run.json", f"{s3_run_prefix}/run.json")
             return meta
         except Exception:
             meta.status = "failed"

@@ -3,6 +3,7 @@ import type { SourceDiversityReport } from "../types";
 import {
   buildLossSparklinePoints,
   clampTrimWindow,
+  computeStageProgress,
   DEFAULT_VFX_CONFIG,
   describeReadiness,
   formatDurationMMSS,
@@ -87,5 +88,27 @@ describe("v2Studio utilities", () => {
     expect(DEFAULT_VFX_CONFIG.jaw_inpaint_dilate_px).toBe(10);
     expect(DEFAULT_VFX_CONFIG.temporal_deflicker_strength).toBe(0.35);
     expect(DEFAULT_VFX_CONFIG.temporal_color_stabilize).toBe(0.45);
+  });
+
+  it("computes stage-scoped progress denominators (17.5k A / 22.5k B / 10k C on 50k Mid)", () => {
+    const cfg = { stage_a_frac: 0.35, stage_b_frac: 0.45, force_stage: "auto" as const };
+    const stA = computeStageProgress(3650, 50000, cfg, "A");
+    expect(stA.stage).toBe("A");
+    expect(stA.stageDone).toBe(3650);
+    expect(stA.stageTotal).toBe(17500);
+    expect(stA.stagePct).toBe(21);
+    expect(stA.overallPct).toBe(7);
+
+    const stB = computeStageProgress(20000, 50000, cfg, "B");
+    expect(stB.stageDone).toBe(2500);
+    expect(stB.stageTotal).toBe(22500);
+
+    const stC = computeStageProgress(45000, 50000, cfg, "C");
+    expect(stC.stageDone).toBe(5000);
+    expect(stC.stageTotal).toBe(10000);
+    expect(stC.stagePct).toBe(50);
+
+    // Preset cards match backend DFL_PRETRAINED_SPECS totals
+    expect(TRAINING_PRESETS.map((p) => p.defaultSteps)).toEqual([35000, 50000, 80000]);
   });
 });

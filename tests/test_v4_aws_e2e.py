@@ -19,7 +19,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
-from face_pipeline.cloud.ec2_manager import EC2ComputeManager
+from face_pipeline.cloud.ec2_manager import (
+    CapacityFallbackRequiredError,
+    EC2ComputeManager,
+)
 from face_pipeline.cloud.preflight import run_aws_preflight
 from face_pipeline.cloud.s3_sync import S3WorkspaceSyncer
 from face_pipeline.cloud.spot_watchdog import IMDSv2Client, SpotAndBudgetWatchdog
@@ -234,13 +237,27 @@ def test_full_v4_aws_end_to_end_lifecycle(tmp_path: Path, monkeypatch: Any) -> N
     syncer.sync_dir_to_s3(local_ws.jobs_dir, "jobs")
     assert stage_stats.uploaded >= 2
 
-    # 3. AZ-Aware Spot Cascade Launch (g6.2xlarge InsufficientInstanceCapacity -> g6.xlarge Spot)
+    # 3. Confirmation-gated Spot Launch (g6.2xlarge InsufficientInstanceCapacity -> user confirms g6.xlarge Spot)
     mgr = EC2ComputeManager(cfg, ec2_client=ec2_mock, cw_client=cw_mock, ssm_client=ssm_mock)
+    try:
+        mgr.launch_session(
+            project_id=proj.project_id,
+            session_id="sess_e2e",
+            tailscale_auth_key="tskey-auth-e2e-ephemeral",
+            tier_quotes=report.tier_quotes,
+        )
+        raise AssertionError("Expected CapacityFallbackRequiredError before fallback")
+    except CapacityFallbackRequiredError as exc:
+        assert exc.requested_tier == "g6.2xlarge"
+        assert any(opt["instance_type"] == "g6.xlarge" for opt in exc.fallback_options)
+
     session = mgr.launch_session(
         project_id=proj.project_id,
         session_id="sess_e2e",
         tailscale_auth_key="tskey-auth-e2e-ephemeral",
         tier_quotes=report.tier_quotes,
+        instance_type_override="g6.xlarge",
+        market_type_override="spot",
     )
     assert session.instance_id == "i-0e2eg6xl001"
     assert session.instance_type == "g6.xlarge"

@@ -13,6 +13,7 @@ import os
 import pickle
 import queue
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -27,6 +28,34 @@ import numpy as np
 # Module-level stage options read by top-level picklable `InteractBase` method overrides
 _ACTIVE_STAGE_OPTIONS: dict[str, Any] = {}
 _ORIG_SUBPROC_GEN_NEXT: Any = None
+_STOP_REQUESTED = threading.Event()
+_ACTIVE_CHILD_PROC: subprocess.Popen[Any] | None = None
+
+
+def _handle_graceful_stop_signal(signum: int, _frame: Any) -> None:
+    """Handle SIGTERM/SIGINT cleanly so Spot 2-min notices flush `model.save()` + `.dfm` before exit."""
+    _STOP_REQUESTED.set()
+    child = _ACTIVE_CHILD_PROC
+    if child is not None and child.poll() is None:
+        try:
+            child.terminate()
+        except OSError:
+            pass
+    print(f"[dfl_headless_driver] Received signal {signum}; flushing checkpoint & exiting cleanly...", flush=True)
+
+
+def _enable_tf32_tensor_cores() -> bool:
+    """Enable NVIDIA Ampere/Ada TF32 Tensor Cores (L4 / A10G / A100) for ~1.6-2x faster Conv2D/MatMul."""
+    try:
+        import tensorflow as tf  # type: ignore[import-not-found]
+
+        enable_fn = getattr(tf.config.experimental, "enable_tensor_float_32_execution", None)
+        if callable(enable_fn):
+            enable_fn(True)
+            return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"[dfl_headless_driver] TF32 enable skipped: {exc}", flush=True)
+    return False
 
 # Structural keys whose values define `.npy` weight tensor shapes in an already-saved `*_SAEHD_data.dat`
 _STRUCTURAL_SAEHD_KEYS: frozenset[str] = frozenset(
@@ -295,21 +324,38 @@ def _install_generator_liveness_guard() -> None:
             return
 
 
+def _extract_preview_ndarray(previews: Any) -> np.ndarray | None:
+    """Extract the first valid HxWxC image array from DFL `get_preview_images()` tuples.
+
+    Upstream DFL `SAEHD.get_preview_images()` returns `[(name_str, img_ndarray), ...]`,
+    whereas some mocks/wrappers return `[(img_ndarray, name_str)]` or `[img_ndarray]`.
+    """
+    if not previews:
+        return None
+    for item in previews:
+        candidates = item if isinstance(item, (tuple, list)) else (item,)
+        for el in candidates:
+            if isinstance(el, np.ndarray) and el.ndim >= 2 and el.size > 0:
+                return el
+    return None
+
+
 def _save_preview_png(model: Any, dest_path: Path, step: int, target_steps: int, stage: str, loss_val: float) -> bool:
     """Extract DFL's live preview grid and write a titled PNG atomically."""
     try:
         previews = model.get_preview_images()
-        if not previews:
-            return False
-        first = previews[0]
-        img = first[0] if isinstance(first, tuple) else first
+        img = _extract_preview_ndarray(previews)
         if img is None:
             return False
         arr = np.asarray(img)
         if arr.dtype != np.uint8:
-            arr = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+            max_val = float(np.nanmax(arr)) if arr.size else 1.0
+            scale = 255.0 if max_val <= 1.5 else 1.0
+            arr = np.clip(arr * scale, 0, 255).astype(np.uint8)
         if arr.ndim == 2:
             arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+        elif arr.ndim == 3 and arr.shape[2] == 4:
+            arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
         header = np.full((28, arr.shape[1], 3), (18, 24, 38), dtype=np.uint8)
         cv2.putText(
             header,
@@ -326,7 +372,7 @@ def _save_preview_png(model: Any, dest_path: Path, step: int, target_steps: int,
         if ok:
             _atomic_write_bytes(dest_path, buf.tobytes())
             return True
-    except (RuntimeError, ValueError, OSError, AttributeError) as exc:
+    except (RuntimeError, ValueError, TypeError, OSError, AttributeError) as exc:
         print(f"[dfl_headless_driver] Preview capture skipped at step {step}: {exc}", flush=True)
     return False
 
@@ -403,7 +449,19 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
     os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
     os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
     os.environ.setdefault("TF_GPU_THREAD_MODE", "gpu_private")
+    os.environ["OPENCV_NUM_THREADS"] = "1"
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    try:
+        cv2.setNumThreads(1)
+        cv2.ocl.setUseOpenCL(False)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[dfl_headless_driver] OpenCV thread pin skipped: {exc}", flush=True)
     _apply_numpy_compat_shims()
+    _STOP_REQUESTED.clear()
+    signal.signal(signal.SIGTERM, _handle_graceful_stop_signal)
+    signal.signal(signal.SIGINT, _handle_graceful_stop_signal)
 
     dfl_repo = Path(cfg["dfl_repo"]).resolve()
     if str(dfl_repo) not in sys.path:
@@ -427,6 +485,9 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
         multiprocessing.set_start_method("spawn", force=True)
     except RuntimeError:
         pass
+
+    if cfg.get("use_gpu", True) and _enable_tf32_tensor_cores():
+        print("[dfl_headless_driver] Enabled NVIDIA TF32 Tensor Cores for Conv2D/MatMul.", flush=True)
 
     import models as dfl_models  # type: ignore[import-not-found]
     from core.leras import nn as dfl_nn  # type: ignore[import-not-found]
@@ -471,13 +532,16 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
 
         steps_in_seg = max(0, seg_end_step - int(seg.get("start_step", 0)))
         done_in_seg = 0
+        last_step_num = int(seg.get("start_step", 0))
+        last_loss_val = 0.0
         t0 = time.perf_counter()
 
         try:
-            while done_in_seg < steps_in_seg:
+            while done_in_seg < steps_in_seg and not _STOP_REQUESTED.is_set():
                 step_num = int(seg["start_step"]) + done_in_seg + 1
                 res = model.train_one_iter()
                 done_in_seg += 1
+                last_step_num = step_num
 
                 src_loss = 0.0
                 dst_loss = 0.0
@@ -489,6 +553,7 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
                     src_loss = float(res[1][0])
                     dst_loss = float(res[1][1])
                 total_loss = src_loss + dst_loss
+                last_loss_val = total_loss
 
                 is_final = step_num == target_steps
                 if (
@@ -497,6 +562,7 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
                     or step_num % metric_interval == 0
                     or step_num % preview_interval == 0
                     or is_final
+                    or _STOP_REQUESTED.is_set()
                 ):
                     elapsed = max(1e-3, time.perf_counter() - t0)
                     sps = done_in_seg / elapsed
@@ -506,6 +572,7 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
                         "total_loss": round(total_loss, 5),
                         "src_loss": round(src_loss, 5),
                         "dst_loss": round(dst_loss, 5),
+                        "steps_per_sec": round(sps, 3),
                         "elapsed_sec": round(elapsed, 2),
                     }
                     with open(metrics_path, "a", encoding="utf-8") as mfh:
@@ -518,7 +585,7 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
                         flush=True,
                     )
 
-                if step_num % preview_interval == 0 or is_final:
+                if step_num % preview_interval == 0 or is_final or done_in_seg == 1:
                     prev_name = f"step_{step_num:06d}.png"
                     if _save_preview_png(
                         model,
@@ -535,7 +602,26 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
                     drive_sync.sync_dir(model_dir, "dfl_workspace/model")
         finally:
             model.save()
+            if done_in_seg > 0:
+                _save_preview_png(
+                    model,
+                    previews_dir / f"step_{last_step_num:06d}.png",
+                    step=last_step_num,
+                    target_steps=target_steps,
+                    stage=stage_name,
+                    loss_val=last_loss_val,
+                )
             _export_dfm_atomic(model, model_dir, dfm_output_path)
+            marker_payload = {
+                "step": last_step_num,
+                "stage": stage_name,
+                "stopped_gracefully": _STOP_REQUESTED.is_set(),
+                "saved_at": time.time(),
+            }
+            _atomic_write_bytes(
+                model_dir / "checkpoint_saved.json",
+                json.dumps(marker_payload, indent=2).encode("utf-8"),
+            )
             drive_sync.sync_dir(model_dir, "dfl_workspace/model")
             drive_sync.sync_file(dfm_output_path, "model.dfm")
             if hasattr(model, "finalize"):
@@ -545,6 +631,11 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
 
 
 def run_driver(cfg: dict[str, Any]) -> None:
+    global _ACTIVE_CHILD_PROC
+    _STOP_REQUESTED.clear()
+    signal.signal(signal.SIGTERM, _handle_graceful_stop_signal)
+    signal.signal(signal.SIGINT, _handle_graceful_stop_signal)
+
     stage_segments: list[dict[str, Any]] = cfg["stage_segments"]
     if not stage_segments:
         return
@@ -557,14 +648,24 @@ def run_driver(cfg: dict[str, Any]) -> None:
     model_dir = Path(cfg["model_dir"])
     model_dir.mkdir(parents=True, exist_ok=True)
     for idx, seg in enumerate(stage_segments):
+        if _STOP_REQUESTED.is_set():
+            break
         seg_cfg = dict(cfg)
         seg_cfg["stage_segments"] = [seg]
         seg_cfg_path = model_dir.parent / f"driver_segment_{idx}_{seg['stage']}.json"
         _atomic_write_bytes(seg_cfg_path, json.dumps(seg_cfg, indent=2).encode("utf-8"))
-        subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "--config", str(seg_cfg_path)],
-            check=True,
+        child = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--config", str(seg_cfg_path)]
         )
+        _ACTIVE_CHILD_PROC = child
+        try:
+            rc = child.wait()
+        finally:
+            _ACTIVE_CHILD_PROC = None
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, child.args)
+        if _STOP_REQUESTED.is_set():
+            break
 
 
 def main() -> None:

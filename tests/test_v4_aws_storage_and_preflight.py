@@ -64,7 +64,9 @@ def test_aws_config_defaults_php_cost_math_and_quota_tier_selection():
     cfg = AWSConfig()
     assert cfg.region == "ap-northeast-2"
     assert cfg.fallback_regions == ["ap-northeast-1", "ap-southeast-1"]
-    assert cfg.instance_cascade == ["g6.2xlarge", "g6.xlarge", "g4dn.2xlarge", "g5.2xlarge"]
+    assert cfg.instance_cascade == ["g6.2xlarge", "g5.2xlarge", "g6.xlarge", "g4dn.2xlarge"]
+    assert cfg.preferred_instance_type == "g6.2xlarge"
+    assert cfg.require_fallback_confirmation is True
     assert cfg.use_spot is True
     assert cfg.allow_ondemand_fallback is False
     assert cfg.idle_terminate_sec == 120
@@ -84,9 +86,9 @@ def test_aws_config_defaults_php_cost_math_and_quota_tier_selection():
     # Quota=4 filters out 8-vCPU tiers and auto-selects 4-vCPU g6.xlarge
     tiers_4 = select_eligible_tiers(cfg.instance_cascade, vcpu_quota=4, min_vram_gb=16)
     assert [t.instance_type for t in tiers_4] == ["g6.xlarge"]
-    # Quota=8 + min_vram_gb=24 filters out 16GB T4 g4dn.2xlarge
+    # Quota=8 + min_vram_gb=24 filters out 16GB T4 g4dn.2xlarge (8-vCPU tiers prioritized ahead of 4-vCPU g6.xlarge)
     tiers_24 = select_eligible_tiers(cfg.instance_cascade, vcpu_quota=8, min_vram_gb=24)
-    assert [t.instance_type for t in tiers_24] == ["g6.2xlarge", "g6.xlarge", "g5.2xlarge"]
+    assert [t.instance_type for t in tiers_24] == ["g6.2xlarge", "g5.2xlarge", "g6.xlarge"]
 
 
 def test_aws_preflight_quotas_ssm_fallback_and_cheapest_az_selection(monkeypatch):
@@ -189,8 +191,10 @@ def test_aws_preflight_quotas_ssm_fallback_and_cheapest_az_selection(monkeypatch
     )
     assert rep_4.ok is True
     assert rep_4.recommended_tier == "g6.xlarge"
-    assert rep_4.tier_quotes[0].eligible_for_quota is False
-    assert rep_4.tier_quotes[1].eligible_for_quota is True
+    by_type = {q.instance_type: q for q in rep_4.tier_quotes}
+    assert by_type["g6.2xlarge"].eligible_for_quota is False
+    assert by_type["g5.2xlarge"].eligible_for_quota is False
+    assert by_type["g6.xlarge"].eligible_for_quota is True
 
     # 4. 0-vCPU new account fails cleanly with actionable AWS CLI quota request command
     rep_0 = run_aws_preflight(

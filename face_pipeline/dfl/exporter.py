@@ -102,8 +102,16 @@ except Exception:
 
 # 2b. OpenCV 4.8+ strictly rejects numpy scalar types (e.g. np.int64) in `center` / `dsize` / `pt` tuples
 # used throughout legacy DeepFaceLab (`core/imagelib/warp.py:146`, `SampleProcessor.py`, `LandmarksProcessor.py`).
+# Also pin OpenCV to 1 thread per multiprocessing worker so SubprocessGenerator workers never oversubscribe CPU cores.
 try:
     import cv2 as _cv2
+
+    if os.environ.get("OPENCV_NUM_THREADS") == "1":
+        try:
+            _cv2.setNumThreads(1)
+            _cv2.ocl.setUseOpenCL(False)
+        except Exception:
+            pass
 
     if not getattr(_cv2, "_fp_opencv48_patched", False):
         _orig_get_rot = _cv2.getRotationMatrix2D
@@ -233,6 +241,12 @@ def build_dfl_subprocess_env(dfl_repo: Path | None = None) -> dict[str, str]:
     env.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
     env.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
     env.setdefault("TF_GPU_THREAD_MODE", "gpu_private")
+    # Prevent OpenCV / BLAS / OpenMP nested thread oversubscription inside DFL's SubprocessGenerator workers
+    env["OPENCV_NUM_THREADS"] = "1"
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["NUMEXPR_NUM_THREADS"] = "1"
     env["FACE_PIPELINE_DFL_HEADLESS"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
     return env

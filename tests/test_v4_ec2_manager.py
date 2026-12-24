@@ -12,6 +12,7 @@ from face_pipeline.cloud.ec2_manager import (
     CLOUDWATCH_ALARM_PREFIX,
     EPHEMERAL_TAG_KEY,
     EPHEMERAL_TAG_VALUE,
+    CapacityFallbackRequiredError,
     EC2ComputeManager,
 )
 from face_pipeline.config import AWSConfig
@@ -164,6 +165,7 @@ def test_spot_cascade_fallback_imds_v2_ebs_delete_and_ondemand_guard() -> None:
         iam_instance_profile="face-pipeline-gpu-worker-profile",
         instance_cascade=["g6.2xlarge", "g6.xlarge", "g4dn.2xlarge"],
         use_spot=True,
+        require_fallback_confirmation=False,
         allow_ondemand_fallback=False,
     )
     ec2 = _FakeEC2(fail_types={"g6.2xlarge:spot": "InsufficientInstanceCapacity"})
@@ -339,3 +341,53 @@ def test_full_ec2_session_lifecycle_cost_and_cleanup() -> None:
     assert term_info["instance_id"] == state.instance_id
     assert ec2.terminated_ids == [state.instance_id]
     assert cw.deleted_alarms == [f"{CLOUDWATCH_ALARM_PREFIX}{state.instance_id}"]
+
+
+def test_v41_fallback_confirmation_gate_and_direct_dedicated_ondemand() -> None:
+    cfg = AWSConfig(
+        region="ap-northeast-2",
+        s3_bucket="fp-seoul-v41",
+        golden_ami_id="ami-0golden41",
+        preferred_instance_type="g6.2xlarge",
+        use_spot=True,
+        require_fallback_confirmation=True,
+    )
+    ec2 = _FakeEC2(fail_types={"g6.2xlarge:spot": "InsufficientInstanceCapacity"})
+    mgr = EC2ComputeManager(cfg, ec2_client=ec2, cw_client=_FakeCloudWatch(), ssm_client=_FakeSSM())
+
+    # 1. Default require_fallback_confirmation=True raises structured error (NEVER silently drops to g6.xlarge!)
+    with pytest.raises(CapacityFallbackRequiredError) as exc_info:
+        mgr.launch_session(tier_quotes=_sample_quotes())
+
+    err = exc_info.value
+    assert err.requested_tier == "g6.2xlarge"
+    assert err.requested_market == "spot"
+    assert all(c["InstanceType"] == "g6.2xlarge" for c in ec2.run_calls)
+    opt_pairs = [(o["instance_type"], o["market_type"]) for o in err.fallback_options]
+    assert ("g5.2xlarge", "spot") in opt_pairs
+    assert ("g6.2xlarge", "on_demand") in opt_pairs
+    assert ("g6.xlarge", "spot") in opt_pairs
+
+    # 2. User confirms Dedicated g6.2xlarge On-Demand override -> launches On-Demand directly!
+    ec2_od = _FakeEC2(fail_types={"g6.2xlarge:spot": "InsufficientInstanceCapacity"})
+    mgr_od = EC2ComputeManager(cfg, ec2_client=ec2_od, cw_client=_FakeCloudWatch(), ssm_client=_FakeSSM())
+    od_state = mgr_od.launch_session(
+        tier_quotes=_sample_quotes(),
+        instance_type_override="g6.2xlarge",
+        market_type_override="on_demand",
+    )
+    assert od_state.instance_type == "g6.2xlarge"
+    assert od_state.market_type == "on_demand"
+    assert len(ec2_od.run_calls) == 1
+    assert "InstanceMarketOptions" not in ec2_od.run_calls[0]
+
+    # 3. Dedicated On-Demand Compute Mode (use_spot=False) launches On-Demand directly without trying Spot
+    cfg_dedicated = cfg.model_copy(update={"use_spot": False})
+    ec2_direct = _FakeEC2(fail_types={"g6.2xlarge:spot": "InsufficientInstanceCapacity"})
+    mgr_direct = EC2ComputeManager(
+        cfg_dedicated, ec2_client=ec2_direct, cw_client=_FakeCloudWatch(), ssm_client=_FakeSSM()
+    )
+    direct_state = mgr_direct.launch_session(tier_quotes=_sample_quotes())
+    assert direct_state.instance_type == "g6.2xlarge"
+    assert direct_state.market_type == "on_demand"
+    assert len(ec2_direct.run_calls) == 1

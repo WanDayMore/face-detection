@@ -12,8 +12,14 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api } from "../api/client";
-import type { AWSConfig, AWSPreflightReport, AWSSessionState } from "../types";
+import { api, FallbackConfirmationError } from "../api/client";
+import type {
+  AWSConfig,
+  AWSFallbackConfirmationPayload,
+  AWSFallbackOption,
+  AWSPreflightReport,
+  AWSSessionState,
+} from "../types";
 import {
   computeBudgetLevel,
   formatAwsStatusPill,
@@ -36,6 +42,13 @@ const REGION_OPTIONS = [
   { value: "ap-southeast-1", label: "ap-southeast-1 — Singapore (Fallback B · 35–45ms)" },
 ];
 
+const TIER_OPTIONS = [
+  { value: "g6.2xlarge", label: "g6.2xlarge — NVIDIA L4 24GB · 8 vCPU (Recommended)" },
+  { value: "g5.2xlarge", label: "g5.2xlarge — NVIDIA A10G 24GB · 8 vCPU (Fast Alt)" },
+  { value: "g6.xlarge", label: "g6.xlarge — NVIDIA L4 24GB · 4 vCPU (Budget / Slower)" },
+  { value: "g4dn.2xlarge", label: "g4dn.2xlarge — NVIDIA T4 16GB · 8 vCPU" },
+];
+
 export function AWSComputeDrawer({
   open,
   session,
@@ -48,6 +61,7 @@ export function AWSComputeDrawer({
   const [logs, setLogs] = useState<string[]>([]);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [fallbackModal, setFallbackModal] = useState<AWSFallbackConfirmationPayload | null>(null);
 
   const loadConfigAndStatus = useCallback(async () => {
     try {
@@ -131,22 +145,57 @@ export function AWSComputeDrawer({
     }
   };
 
-  const handleLaunch = async () => {
-    setBusyAction("launch");
-    setBanner(null);
+  const persistConfigPatch = async (patch: Partial<AWSConfig>) => {
+    if (!config) return;
+    const next = { ...config, ...patch };
+    setConfig(next);
     try {
-      if (config) await api.updateAwsConfig(config);
-      const launched = await api.launchAwsSession({ project_id: activeProjectId });
-      onSessionUpdated(launched);
-      setBanner({
-        kind: "ok",
-        text: `Launched ${launched.instance_type} (${launched.instance_id}) in ${launched.availability_zone ?? launched.region}.`,
-      });
+      const res = await api.updateAwsConfig(next);
+      setConfig(res.config);
     } catch (err: unknown) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const handleLaunch = async (override?: {
+    instance_type_override?: string;
+    market_type_override?: "spot" | "on_demand";
+    confirmed_fallback?: boolean;
+  }) => {
+    setBusyAction("launch");
+    setBanner(null);
+    setFallbackModal(null);
+    try {
+      if (config) await api.updateAwsConfig(config);
+      const launched = await api.launchAwsSession({
+        project_id: activeProjectId,
+        instance_type_override: override?.instance_type_override ?? null,
+        market_type_override: override?.market_type_override ?? null,
+        confirmed_fallback: override?.confirmed_fallback ?? false,
+      });
+      onSessionUpdated(launched);
+      const marketLabel = launched.market_type === "on_demand" ? "Dedicated On-Demand" : "Spot";
+      setBanner({
+        kind: "ok",
+        text: `Launched ${launched.instance_type} ${marketLabel} (${launched.instance_id}) in ${launched.availability_zone ?? launched.region} (${formatPhp(launched.hourly_php)}/hr).`,
+      });
+    } catch (err: unknown) {
+      if (err instanceof FallbackConfirmationError) {
+        setFallbackModal(err.payload);
+      } else {
+        setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      }
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const handleConfirmFallbackOption = async (opt: AWSFallbackOption) => {
+    await handleLaunch({
+      instance_type_override: opt.instance_type,
+      market_type_override: opt.market_type,
+      confirmed_fallback: true,
+    });
   };
 
   const handleKillSwitch = async () => {
@@ -282,11 +331,13 @@ export function AWSComputeDrawer({
               <button
                 type="button"
                 disabled={busyAction !== null || Boolean(isRunning)}
-                onClick={handleLaunch}
+                onClick={() => handleLaunch()}
                 className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white"
               >
                 <Play className="w-3.5 h-3.5" />
-                Pre-Stage &amp; Launch Spot
+                {config?.use_spot === false
+                  ? `Pre-Stage & Launch Dedicated ${config?.preferred_instance_type ?? "g6.2xlarge"}`
+                  : `Pre-Stage & Launch ${config?.preferred_instance_type ?? "g6.2xlarge"} Spot`}
               </button>
               <button
                 type="button"
@@ -384,6 +435,52 @@ export function AWSComputeDrawer({
                 </div>
               </div>
 
+              {/* Compute Mode & Preferred GPU Tier */}
+              <div className="rounded-lg bg-slate-950/70 border border-studio-border p-3 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-slate-300">Compute Mode</span>
+                  <div className="inline-flex rounded-lg bg-slate-900 p-0.5 border border-studio-border">
+                    <button
+                      type="button"
+                      onClick={() => persistConfigPatch({ use_spot: true })}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition ${
+                        config.use_spot
+                          ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      Spot (Cheapest)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => persistConfigPatch({ use_spot: false })}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition ${
+                        !config.use_spot
+                          ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      Dedicated On-Demand
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Preferred GPU Tier</label>
+                  <select
+                    value={config.preferred_instance_type ?? "g6.2xlarge"}
+                    onChange={(e) => persistConfigPatch({ preferred_instance_type: e.target.value })}
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-studio-border text-slate-100"
+                  >
+                    {TIER_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
               <div className="flex flex-wrap gap-4 text-xs text-slate-300 pt-1">
                 <label className="inline-flex items-center gap-1.5">
                   <input
@@ -396,12 +493,12 @@ export function AWSComputeDrawer({
                 <label className="inline-flex items-center gap-1.5">
                   <input
                     type="checkbox"
-                    checked={config.allow_ondemand_fallback}
+                    checked={config.require_fallback_confirmation ?? true}
                     onChange={(e) =>
-                      setConfig({ ...config, allow_ondemand_fallback: e.target.checked })
+                      persistConfigPatch({ require_fallback_confirmation: e.target.checked })
                     }
                   />
-                  Allow On-Demand Fallback (~2.5x cost)
+                  Ask Confirmation Before GPU Fallback
                 </label>
               </div>
 
@@ -508,6 +605,61 @@ export function AWSComputeDrawer({
           </div>
         </div>
       </div>
+      {/* Interactive GPU Capacity Fallback Confirmation Modal */}
+      {fallbackModal && (
+        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/75 p-4">
+          <div className="w-full max-w-lg rounded-xl bg-studio-panel border border-amber-500/40 shadow-2xl p-5 space-y-4">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="text-sm font-semibold text-slate-100">
+                  {fallbackModal.requested_tier}{" "}
+                  {fallbackModal.requested_market === "on_demand" ? "On-Demand" : "Spot"} Unavailable
+                  in {fallbackModal.region}
+                </h3>
+                <p className="text-xs text-slate-300">
+                  No silent GPU downgrade was performed. Choose how you want to proceed, or cancel to
+                  stay at ₱0/hr:
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {fallbackModal.fallback_options.map((opt) => (
+                <button
+                  key={`${opt.instance_type}-${opt.market_type}`}
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => handleConfirmFallbackOption(opt)}
+                  className="w-full text-left p-3 rounded-lg bg-slate-900 hover:bg-slate-800 border border-studio-border hover:border-sky-400/60 transition disabled:opacity-50"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-100">{opt.label}</span>
+                    <span
+                      className={`text-xs font-mono font-semibold ${
+                        opt.market_type === "on_demand" ? "text-amber-300" : "text-emerald-300"
+                      }`}
+                    >
+                      ~{formatPhp(opt.hourly_php)}/hr ({formatUsd(opt.hourly_usd)})
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1">{opt.note}</p>
+                </button>
+              ))}
+            </div>
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setFallbackModal(null)}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-studio-border"
+              >
+                Cancel (Stay Stopped · ₱0/hr)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

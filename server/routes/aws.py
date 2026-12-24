@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from typing import Annotated
+from typing import Annotated, Any, Literal
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from face_pipeline.cloud.aws_config import APAC_REGIONS, GPU_INSTANCE_SPECS
+from face_pipeline.cloud.ec2_manager import CapacityFallbackRequiredError
 from face_pipeline.config import AWSConfig
 from server.state import AppState, get_state
 
@@ -21,6 +22,9 @@ router = APIRouter(prefix="/api/aws", tags=["aws"])
 class AWSLaunchRequest(BaseModel):
     project_id: str | None = None
     source_dataset_id: str | None = None
+    instance_type_override: str | None = None
+    market_type_override: Literal["spot", "on_demand"] | None = None
+    confirmed_fallback: bool = False
     dry_run: bool = False
 
 
@@ -57,14 +61,30 @@ def aws_preflight(state: Annotated[AppState, Depends(get_state)]) -> dict:
 def launch_aws_session(
     body: AWSLaunchRequest,
     state: Annotated[AppState, Depends(get_state)],
-) -> dict:
+) -> Any:
     try:
         session = state.prestage_and_launch_aws(
             project_id=body.project_id,
             source_dataset_id=body.source_dataset_id,
+            instance_type_override=body.instance_type_override,
+            market_type_override=body.market_type_override,
+            allow_silent_fallback=(False if body.confirmed_fallback else None),
             dry_run=body.dry_run,
         )
         return session.model_dump()
+    except CapacityFallbackRequiredError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "code": "FALLBACK_CONFIRMATION_REQUIRED",
+                "detail": str(exc),
+                "requested_tier": exc.requested_tier,
+                "requested_market": exc.requested_market,
+                "region": exc.region,
+                "fallback_options": exc.fallback_options,
+                "attempts": exc.attempts_summary,
+            },
+        )
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:

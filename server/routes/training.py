@@ -74,6 +74,11 @@ class ExtendTrainingRunRequest(BaseModel):
     auto_run_local: bool = True
 
 
+class DownloadArtifactsRequest(BaseModel):
+    include_aligned: bool = True
+    include_checkpoint: bool = True
+
+
 class RenderMergePreviewRequest(BaseModel):
     assignments: list[TrackSwapAssignment] = Field(default_factory=list)
     stage2_config: Stage2Config | None = None
@@ -313,8 +318,44 @@ def get_training_run(
         meta = state.ws.load_training_run(project_id, run_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"Training run not found: {run_id}") from exc
-    metrics = _read_metrics_jsonl(state.ws.training_run_dir(project_id, run_id))
-    return {**meta.model_dump(), "metrics": metrics}
+    run_dir = state.ws.training_run_dir(project_id, run_id)
+    metrics = _read_metrics_jsonl(run_dir)
+    gallery_rel = (
+        f"training_runs/{run_id}/previews/aligned_gallery.png"
+        if (run_dir / "previews" / "aligned_gallery.png").is_file()
+        else None
+    )
+    return {
+        **meta.model_dump(),
+        "metrics": metrics,
+        "aligned_gallery_rel_path": gallery_rel,
+    }
+
+
+@router.post("/training/runs/{run_id}/download-artifacts")
+def download_training_run_artifacts(
+    project_id: str,
+    run_id: str,
+    body: DownloadArtifactsRequest,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    """On-demand download of aligned facesets (`aligned_cache.tar`) and SAEHD checkpoints from S3 to local disk."""
+    _load_project_or_404(state, project_id)
+    try:
+        state.ws.load_training_run(project_id, run_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=f"Training run not found: {run_id}") from exc
+    try:
+        return state.download_training_run_artifacts(
+            project_id,
+            run_id,
+            include_aligned=body.include_aligned,
+            include_checkpoint=body.include_checkpoint,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to download S3 artifacts: {exc}") from exc
 
 
 @router.post("/training/runs", status_code=201)
@@ -427,7 +468,7 @@ def extend_training_run(
         raise HTTPException(status_code=404, detail=f"Training run not found: {run_id}") from exc
 
     dfl_model_dir = state.ws.training_run_dir(project_id, run_id) / "dfl_workspace" / "model"
-    if not meta.checkpoint_rel_path and not dfl_model_dir.is_dir():
+    if not meta.checkpoint_rel_path and not dfl_model_dir.is_dir() and meta.current_step <= 0:
         raise HTTPException(
             status_code=400,
             detail=f"Training run '{run_id}' has no saved DFL checkpoint yet; wait for initial training to save a checkpoint.",

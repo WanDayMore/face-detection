@@ -6,7 +6,7 @@ import logging
 import shlex
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from face_pipeline.config import AWSConfig
 from face_pipeline.storage.schemas import AWSSessionState, SpotTierQuote, utc_now_iso
@@ -35,6 +35,27 @@ CAPACITY_FALLBACK_ERROR_CODES: frozenset[str] = frozenset(
         "InstanceLimitExceeded",
     }
 )
+
+
+class CapacityFallbackRequiredError(RuntimeError):
+    """Raised when the requested GPU tier lacks capacity and explicit user confirmation is required."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        requested_tier: str,
+        requested_market: Literal["spot", "on_demand"],
+        region: str,
+        fallback_options: list[dict[str, Any]],
+        attempts_summary: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.requested_tier = requested_tier
+        self.requested_market = requested_market
+        self.region = region
+        self.fallback_options = fallback_options
+        self.attempts_summary = attempts_summary or []
 
 
 def _extract_aws_error_code(exc: Exception) -> str:
@@ -154,11 +175,12 @@ def build_worker_user_data(
         f"export FACE_PIPELINE_MAX_BUDGET_PHP={max_budget_php:.2f}",
         f"export FACE_PIPELINE_MAX_SESSION_HOURS={max_session_hours:.2f}",
         f"export FACE_PIPELINE_IDLE_TERMINATE_SEC={int(idle_terminate_sec)}",
+        "export FACE_PIPELINE_CHECKPOINT_GRACE_SEC=75",
         f"export FACE_PIPELINE_ALARM_NAME={alarm_env}",
         "export FACE_PIPELINE_DFL_PYTHON=/opt/face-pipeline/micromamba/envs/dfl/bin/python",
         "export FACE_PIPELINE_DFL_REPO=/opt/face-pipeline/DeepFaceLab",
         "",
-        "# 4. Launch batch-chaining AWS worker (drains all queued AWS jobs then exits cleanly)",
+        "# 4. Launch batch-chaining AWS worker (forward SIGTERM cleanly for Spot graceful checkpointing)",
         "if [ -x /opt/face-pipeline/venv/bin/face-pipeline ]; then",
         "  FP_BIN=/opt/face-pipeline/venv/bin/face-pipeline",
         "elif [ -x /opt/face-pipeline/.venv/bin/face-pipeline ]; then",
@@ -166,6 +188,8 @@ def build_worker_user_data(
         "else",
         "  FP_BIN=face-pipeline",
         "fi",
+        "WORKER_PID=''",
+        'trap \'if [ -n "$WORKER_PID" ]; then kill -TERM "$WORKER_PID" 2>/dev/null || true; wait "$WORKER_PID" 2>/dev/null || true; fi\' TERM INT',
         (
             '"$FP_BIN" worker '
             "--workspace /mnt/nvme_scratch/workspace "
@@ -178,7 +202,10 @@ def build_worker_user_data(
             f"--region {shlex.quote(region)} "
             f"--session-id {shlex.quote(session_id)}"
             + (f" {extra}" if extra else "")
+            + " &"
         ),
+        "WORKER_PID=$!",
+        'wait "$WORKER_PID"',
         "",
     ]
     return "\n".join(lines)
@@ -278,20 +305,134 @@ class EC2ComputeManager:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to delete CloudWatch alarm %s: %s", alarm_name, exc)
 
+    def _ordered_tiers(self, primary_tier: str | None = None) -> list[str]:
+        tiers: list[str] = []
+        if primary_tier and primary_tier in GPU_INSTANCE_SPECS:
+            tiers.append(primary_tier)
+        for t in self.config.instance_cascade:
+            if t in GPU_INSTANCE_SPECS and t not in tiers:
+                tiers.append(t)
+        return tiers
+
+    def _build_fallback_options(
+        self,
+        tier_quotes: list[SpotTierQuote],
+        *,
+        requested_tier: str,
+        requested_market: Literal["spot", "on_demand"],
+    ) -> list[dict[str, Any]]:
+        """Build ranked user-confirmable GPU fallback choices (prioritizing 8-vCPU tiers & Dedicated On-Demand)."""
+        quote_by_type = {q.instance_type: q for q in tier_quotes}
+        candidates: list[tuple[str, Literal["spot", "on_demand"], str]] = []
+
+        # 1. Recommended 8-vCPU Spot alternatives (e.g. g5.2xlarge A10G 24GB in same region/bucket/AMI)
+        for itype in ("g5.2xlarge", "g6.2xlarge"):
+            if (itype, "spot") != (requested_tier, requested_market) and itype in GPU_INSTANCE_SPECS:
+                note = (
+                    "24 GB VRAM · 8 vCPU · Same Seoul S3 & Golden AMI (fast Spot alternative)"
+                    if itype == "g5.2xlarge"
+                    else "24 GB VRAM · 8 vCPU · Primary L4 Spot tier"
+                )
+                candidates.append((itype, "spot", note))
+
+        # 2. Dedicated On-Demand for the requested tier (zero Spot interruptions!)
+        if requested_tier in GPU_INSTANCE_SPECS and requested_market != "on_demand":
+            candidates.append(
+                (
+                    requested_tier,
+                    "on_demand",
+                    "Dedicated On-Demand — zero Spot interruptions, full 8-vCPU speed",
+                )
+            )
+        elif "g6.2xlarge" in GPU_INSTANCE_SPECS and ("g6.2xlarge", "on_demand") != (
+            requested_tier,
+            requested_market,
+        ):
+            candidates.append(
+                (
+                    "g6.2xlarge",
+                    "on_demand",
+                    "Dedicated On-Demand L4 24GB · 8 vCPU — zero Spot interruptions",
+                )
+            )
+
+        # 3. Remaining cascade Spot tiers (4-vCPU g6.xlarge, 16GB g4dn.2xlarge)
+        for itype in self._ordered_tiers(requested_tier):
+            if (itype, "spot") == (requested_tier, requested_market):
+                continue
+            if any(c[0] == itype and c[1] == "spot" for c in candidates):
+                continue
+            if itype == "g6.xlarge":
+                note = "4 vCPU (2 cores) — ~2x slower CPU augmentation than 8-vCPU tiers"
+            elif itype == "g4dn.2xlarge":
+                note = "T4 16 GB VRAM · 8 vCPU — cheaper but older Turing GPU"
+            else:
+                note = "Alternative Spot GPU tier"
+            candidates.append((itype, "spot", note))
+
+        options: list[dict[str, Any]] = []
+        for itype, market, note in candidates:
+            spec = GPU_INSTANCE_SPECS[itype]
+            q = quote_by_type.get(itype)
+            hourly_usd = (
+                float(q.spot_usd_hr)
+                if (market == "spot" and q is not None and q.spot_usd_hr is not None)
+                else float(spec.fallback_spot_usd_hr if market == "spot" else spec.ondemand_usd_hr)
+            )
+            hourly_php = usd_to_php(hourly_usd, self.config.php_per_usd)
+            options.append(
+                {
+                    "instance_type": itype,
+                    "market_type": market,
+                    "gpu_name": spec.gpu_name,
+                    "vcpus": spec.vcpus,
+                    "vram_gb": spec.vram_gb,
+                    "hourly_usd": round(hourly_usd, 4),
+                    "hourly_php": hourly_php,
+                    "available_azs": list(q.available_azs) if q else [],
+                    "recommended_az": q.cheapest_az if q else None,
+                    "label": (
+                        f"Dedicated {itype} On-Demand ({spec.gpu_name} {spec.vram_gb}GB · {spec.vcpus} vCPU)"
+                        if market == "on_demand"
+                        else f"{itype} Spot ({spec.gpu_name} {spec.vram_gb}GB · {spec.vcpus} vCPU)"
+                    ),
+                    "note": note,
+                }
+            )
+        return options
+
     def _build_launch_attempts(
         self,
         tier_quotes: list[SpotTierQuote],
         *,
         spot_vcpu_quota: int | None = None,
         ondemand_vcpu_quota: int | None = None,
+        primary_tier: str | None = None,
+        market_type_override: Literal["spot", "on_demand"] | None = None,
+        strict_single_tier: bool = False,
     ) -> list[tuple[str, str | None, str, float]]:
-        """Build ordered `(instance_type, az, market_type, hourly_usd)` attempts respecting cascade & opt-in guard."""
+        """Build ordered `(instance_type, az, market_type, hourly_usd)` attempts respecting mode & confirmation gate."""
         quote_by_type = {q.instance_type: q for q in tier_quotes}
         attempts: list[tuple[str, str | None, str, float]] = []
 
-        # 1. Spot attempts (ordered by instance_cascade, cheapest AZ first per tier)
-        if self.config.use_spot:
-            for itype in self.config.instance_cascade:
+        ordered_tiers = self._ordered_tiers(primary_tier)
+        if strict_single_tier and primary_tier and primary_tier in GPU_INSTANCE_SPECS:
+            ordered_tiers = [primary_tier]
+
+        use_spot = (
+            (market_type_override == "spot")
+            if market_type_override is not None
+            else bool(self.config.use_spot)
+        )
+        try_ondemand = (
+            (market_type_override == "on_demand")
+            if market_type_override is not None
+            else ((not use_spot) or (self.config.allow_ondemand_fallback and not strict_single_tier))
+        )
+
+        # 1. Spot attempts (cheapest AZ first per tier)
+        if use_spot:
+            for itype in ordered_tiers:
                 spec = GPU_INSTANCE_SPECS.get(itype)
                 if spec is None:
                     continue
@@ -315,9 +456,9 @@ class EC2ComputeManager:
                 for az in az_candidates:
                     attempts.append((itype, az, "spot", float(hourly_usd)))
 
-        # 2. On-Demand attempts (STRICTLY opt-in via allow_ondemand_fallback=True or use_spot=False)
-        if (not self.config.use_spot) or self.config.allow_ondemand_fallback:
-            for itype in self.config.instance_cascade:
+        # 2. On-Demand attempts (direct when Dedicated On-Demand selected, or opt-in silent fallback)
+        if try_ondemand:
+            for itype in ordered_tiers:
                 spec = GPU_INSTANCE_SPECS.get(itype)
                 if spec is None:
                     continue
@@ -343,13 +484,16 @@ class EC2ComputeManager:
         tier_quotes: list[SpotTierQuote] | None = None,
         spot_vcpu_quota: int | None = None,
         ondemand_vcpu_quota: int | None = None,
+        instance_type_override: str | None = None,
+        market_type_override: Literal["spot", "on_demand"] | None = None,
+        allow_silent_fallback: bool | None = None,
         root_ebs_gb: int = 80,
         root_device_name: str = "/dev/xvda",
         verify_sg: bool = True,
         attach_alarm: bool = True,
         dry_run: bool = False,
     ) -> AWSSessionState:
-        """Launch an ephemeral GPU instance via modern `ec2:RunInstances` with AZ-aware Spot cascade."""
+        """Launch an ephemeral GPU instance via modern `ec2:RunInstances` with confirmation-gated fallback."""
         if not self.config.s3_bucket:
             raise ValueError("AWSConfig.s3_bucket must be configured before launching an EC2 session.")
         resolved_sg_id = self.config.security_group_id.strip()
@@ -372,12 +516,41 @@ class EC2ComputeManager:
                 )
             ami_id = resolved_ami
 
+        requested_tier = (
+            (instance_type_override or "").strip()
+            or (self.config.preferred_instance_type or "").strip()
+            or (self.config.instance_cascade[0] if self.config.instance_cascade else "g6.2xlarge")
+        )
+        if requested_tier not in GPU_INSTANCE_SPECS:
+            raise ValueError(
+                f"Unknown GPU instance tier '{requested_tier}'. Supported: {sorted(GPU_INSTANCE_SPECS)}"
+            )
+        requested_market: Literal["spot", "on_demand"] = (
+            market_type_override
+            if market_type_override is not None
+            else ("spot" if self.config.use_spot else "on_demand")
+        )
+        strict_single_tier = (
+            (instance_type_override is not None)
+            or (market_type_override is not None)
+            or (
+                self.config.require_fallback_confirmation
+                if allow_silent_fallback is None
+                else (not allow_silent_fallback)
+            )
+        )
+
+        quote_tiers = list(
+            dict.fromkeys(
+                [requested_tier, *self.config.instance_cascade, "g5.2xlarge", "g6.2xlarge", "g6.xlarge"]
+            )
+        )
         quotes = (
             tier_quotes
             if tier_quotes is not None
             else query_az_spot_quotes(
                 self.ec2,
-                self.config.instance_cascade,
+                [t for t in quote_tiers if t in GPU_INSTANCE_SPECS],
                 php_per_usd=self.config.php_per_usd,
                 spot_vcpu_quota=spot_vcpu_quota,
             )
@@ -386,10 +559,13 @@ class EC2ComputeManager:
             quotes,
             spot_vcpu_quota=spot_vcpu_quota,
             ondemand_vcpu_quota=ondemand_vcpu_quota,
+            primary_tier=requested_tier,
+            market_type_override=market_type_override,
+            strict_single_tier=strict_single_tier,
         )
         if not attempts:
             raise RuntimeError(
-                f"No eligible GPU instance tiers available for cascade {self.config.instance_cascade} "
+                f"No eligible GPU instance tiers available for {requested_tier} ({requested_market}) "
                 f"in {self.config.region}."
             )
 
@@ -527,6 +703,25 @@ class EC2ComputeManager:
                     continue
                 raise
 
+        if strict_single_tier:
+            fallback_options = self._build_fallback_options(
+                quotes,
+                requested_tier=requested_tier,
+                requested_market=requested_market,
+            )
+            raise CapacityFallbackRequiredError(
+                (
+                    f"{requested_tier} ({requested_market}) currently has no available capacity in "
+                    f"{self.config.region}. Confirm an alternative GPU tier or Dedicated On-Demand "
+                    f"to proceed. Attempts: {'; '.join(last_errors)}"
+                ),
+                requested_tier=requested_tier,
+                requested_market=requested_market,
+                region=self.config.region,
+                fallback_options=fallback_options,
+                attempts_summary=last_errors,
+            )
+
         ondemand_hint = (
             ""
             if self.config.allow_ondemand_fallback
@@ -570,9 +765,21 @@ class EC2ComputeManager:
         alarm_name: str | None = None,
         reason: str = "completed",
     ) -> dict[str, Any]:
-        """Delete the instance's CloudWatch dead-man's-switch alarm and terminate the EC2 instance."""
+        """Delete the instance's CloudWatch alarm, cancel any Spot request (freeing vCPU quota immediately), and terminate EC2."""
         resolved_alarm = alarm_name or f"{CLOUDWATCH_ALARM_PREFIX}{instance_id}"
         self.delete_idle_alarm(resolved_alarm)
+        try:
+            desc = self.ec2.describe_instances(InstanceIds=[instance_id])
+            sir_ids = [
+                str(inst["SpotInstanceRequestId"])
+                for res in desc.get("Reservations", [])
+                for inst in res.get("Instances", [])
+                if inst.get("SpotInstanceRequestId")
+            ]
+            if sir_ids and hasattr(self.ec2, "cancel_spot_instance_requests"):
+                self.ec2.cancel_spot_instance_requests(SpotInstanceRequestIds=sir_ids)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Spot request cancel skipped for %s: %s", instance_id, exc)
         resp = self.ec2.terminate_instances(InstanceIds=[instance_id])
         logger.info("Terminated ephemeral EC2 instance %s (reason=%s)", instance_id, reason)
         return {

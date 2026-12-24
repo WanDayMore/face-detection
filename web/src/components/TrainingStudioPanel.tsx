@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   Cpu,
+  Download,
   Play,
   RefreshCw,
   RotateCw,
@@ -24,6 +25,7 @@ import type {
 import {
   buildLossSparklinePoints,
   clampTrimWindow,
+  computeStageProgress,
   formatDurationMMSS,
   MAX_V2_DURATION_SEC,
   TRAINING_PRESETS,
@@ -111,6 +113,8 @@ export function TrainingStudioPanel({
   const [extendSteps, setExtendSteps] = useState(10000);
   const [extendStage, setExtendStage] = useState<"auto" | "A" | "B" | "C">("C");
   const [extending, setExtending] = useState(false);
+  const [downloadingArtifacts, setDownloadingArtifacts] = useState(false);
+  const [downloadNote, setDownloadNote] = useState<string | null>(null);
 
   useEffect(() => {
     if (activeTracks.length > 0 && !activeTracks.some((t) => t.track_id === trackId)) {
@@ -218,10 +222,56 @@ export function TrainingStudioPanel({
     }
   };
 
+  const handleDownloadArtifacts = async () => {
+    if (!runDetail) return;
+    setDownloadingArtifacts(true);
+    setDownloadNote(null);
+    setError(null);
+    try {
+      const res = await api.downloadTrainingRunArtifacts(project.project_id, runDetail.run_id, {
+        include_aligned: true,
+        include_checkpoint: true,
+      });
+      setDownloadNote(
+        `Synced to local workspace: ${res.src_aligned_count} src + ${res.dst_aligned_count} dst aligned faces, ${res.model_file_count} model file(s).`,
+      );
+      await onRefreshRuns();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDownloadingArtifacts(false);
+    }
+  };
+
   const spark = useMemo(
     () => buildLossSparklinePoints(runDetail?.metrics ?? [], 300, 78),
     [runDetail?.metrics],
   );
+  const stageProg = useMemo(
+    () =>
+      runDetail
+        ? computeStageProgress(
+            runDetail.current_step,
+            runDetail.target_steps,
+            runDetail.config,
+            runDetail.current_stage,
+          )
+        : null,
+    [runDetail],
+  );
+  const latestSps = useMemo(() => {
+    const pts = runDetail?.metrics ?? [];
+    for (let i = pts.length - 1; i >= 0; i--) {
+      if (typeof pts[i].steps_per_sec === "number" && (pts[i].steps_per_sec ?? 0) > 0) {
+        return pts[i].steps_per_sec ?? null;
+      }
+    }
+    return null;
+  }, [runDetail?.metrics]);
+  const stageEtaSec =
+    stageProg && latestSps && latestSps > 0 && stageProg.stageTotal > stageProg.stageDone
+      ? Math.round((stageProg.stageTotal - stageProg.stageDone) / latestSps)
+      : null;
   const previewList = runDetail?.preview_rel_paths ?? [];
   const activePreviewRel = previewList[previewIdx] ?? runDetail?.latest_preview_rel_path ?? null;
   const canExtend = Boolean(
@@ -360,8 +410,9 @@ export function TrainingStudioPanel({
               >
                 <div className="text-xs font-semibold">{card.label}</div>
                 <div className="text-[10px] text-slate-400 mt-0.5">
-                  {card.archi.toUpperCase()} · {card.defaultSteps.toLocaleString()}
+                  {card.archi.toUpperCase()} · {card.defaultSteps.toLocaleString()} total
                 </div>
+                <div className="text-[9px] text-slate-500 mt-0.5">{card.stageBreakdown}</div>
                 <div className="text-[10px] text-emerald-300/90 mt-0.5">{card.estimatedTime}</div>
               </button>
             );
@@ -535,7 +586,17 @@ export function TrainingStudioPanel({
             <div className="bg-studio-bg border border-studio-border rounded-lg p-2.5 space-y-2.5">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="font-mono text-slate-200">
-                  Step {runDetail.current_step.toLocaleString()} / {runDetail.target_steps.toLocaleString()}
+                  {stageProg ? (
+                    <>
+                      Stage {stageProg.stage}: {stageProg.stageDone.toLocaleString()} /{" "}
+                      {stageProg.stageTotal.toLocaleString()}
+                    </>
+                  ) : (
+                    <>
+                      Step {runDetail.current_step.toLocaleString()} /{" "}
+                      {runDetail.target_steps.toLocaleString()}
+                    </>
+                  )}
                 </span>
                 <div className="flex items-center gap-1.5">
                   {runDetail.dfm_rel_path && (
@@ -550,6 +611,60 @@ export function TrainingStudioPanel({
                     {runDetail.status}
                   </span>
                 </div>
+              </div>
+
+              {/* Active Stage Progress Bar + Overall A/B/C Total */}
+              {stageProg && (
+                <div className="space-y-1">
+                  <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full bg-sky-400 transition-all duration-300"
+                      style={{ width: `${Math.max(2, stageProg.stagePct)}%` }}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-400 font-mono">
+                    <span>
+                      Stage {stageProg.stage} ({stageProg.stagePct}%)
+                      {latestSps ? ` · ${latestSps.toFixed(2)} it/s` : ""}
+                      {stageEtaSec !== null ? ` · Stage ETA ${formatDurationMMSS(stageEtaSec)}` : ""}
+                    </span>
+                    <span>
+                      Total {runDetail.current_step.toLocaleString()} /{" "}
+                      {runDetail.target_steps.toLocaleString()} ({stageProg.overallPct}%)
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {/* Aligned Faceset Contact Sheet (cropped & rotated data_src + data_dst) */}
+              {runDetail.aligned_gallery_rel_path && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] text-slate-400">
+                    <span>Aligned Faceset Gallery (data_src &amp; data_dst)</span>
+                    <span className="text-emerald-300">Cached in S3</span>
+                  </div>
+                  <img
+                    src={`${api.assetUrl(project.project_id, runDetail.aligned_gallery_rel_path)}?t=${runDetail.updated_at}`}
+                    alt="Aligned faceset contact sheet"
+                    className="w-full rounded border border-studio-border bg-black"
+                  />
+                </div>
+              )}
+
+              {/* On-Demand S3 Artifact Pull (Aligned JPEGs + SAEHD Checkpoints) */}
+              <div className="space-y-1">
+                <button
+                  type="button"
+                  disabled={downloadingArtifacts}
+                  onClick={handleDownloadArtifacts}
+                  className="w-full py-1.5 px-2.5 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-studio-border text-slate-200 text-[11px] font-medium inline-flex items-center justify-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5 text-sky-400" />
+                  {downloadingArtifacts
+                    ? "Downloading Aligned Faces & Checkpoints from S3..."
+                    : "Download Aligned & Checkpoint to Local"}
+                </button>
+                {downloadNote && <p className="text-[10px] text-emerald-300">{downloadNote}</p>}
               </div>
 
               {/* SVG Loss Curve */}

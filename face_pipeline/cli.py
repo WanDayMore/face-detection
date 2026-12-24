@@ -183,7 +183,16 @@ def run_worker(
             tailscale_agent=agent,
             auto_terminate_on_drain=auto_terminate,
         )
-        watchdog.on_checkpoint = lambda _r: aws_worker.push_state_to_s3()
+        watchdog.on_checkpoint = lambda r: aws_worker.flush_checkpoint_for_shutdown(r)
+        import signal
+
+        def _on_term_signal(_signum: int, _frame: object) -> None:
+            watchdog.trigger_shutdown("spot_interruption", "SIGTERM received by worker")
+
+        try:
+            signal.signal(signal.SIGTERM, _on_term_signal)
+        except (ValueError, OSError):
+            pass
         watchdog.start()
         try:
             ran_jobs = aws_worker.run_batch(once=once)

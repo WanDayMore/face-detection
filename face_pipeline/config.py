@@ -127,14 +127,22 @@ class AWSConfig(BaseModel):
         description="Pre-baked Golden AMI ID (leave blank to resolve latest active OSS Nvidia Driver DLAMI via SSM).",
     )
     ami_os_preference: Literal["al2023", "ubuntu22", "al2023_proprietary"] = Field(default="al2023")
+    preferred_instance_type: str = Field(
+        default="g6.2xlarge",
+        description="Primary GPU instance tier requested first (default: g6.2xlarge L4 24GB 8-vCPU).",
+    )
     instance_cascade: list[str] = Field(
-        default_factory=lambda: ["g6.2xlarge", "g6.xlarge", "g4dn.2xlarge", "g5.2xlarge"],
-        description="Ordered Spot GPU fallback cascade (all share G/VT vCPU quota & local NVMe).",
+        default_factory=lambda: ["g6.2xlarge", "g5.2xlarge", "g6.xlarge", "g4dn.2xlarge"],
+        description="Ordered GPU fallback cascade (8-vCPU tiers prioritized ahead of 4-vCPU g6.xlarge).",
     )
     use_spot: bool = Field(default=True, description="Prefer EC2 Spot (~52% savings vs On-Demand).")
+    require_fallback_confirmation: bool = Field(
+        default=True,
+        description="Prompt user confirmation (HTTP 409) before falling back to another GPU tier or On-Demand.",
+    )
     allow_ondemand_fallback: bool = Field(
         default=False,
-        description="Opt-in On-Demand fallback if all Spot tiers lack capacity.",
+        description="Opt-in silent On-Demand fallback when require_fallback_confirmation is False.",
     )
     max_session_budget_php: float = Field(
         default=200.0,
