@@ -65,6 +65,7 @@ class AppState:
         self._worker_lock = threading.Lock()
         self._aws_lock = threading.Lock()
         self._last_s3_poll_mono: float = 0.0
+        self._initial_s3_sync_done: bool = False
         self._local_worker_thread: threading.Thread | None = None
         self.ws: WorkspaceManager = WorkspaceManager(workspace_root or resolve_default_workspace())
         self.queue: JobQueue = JobQueue(self.ws)
@@ -340,10 +341,12 @@ class AppState:
             for j in self.queue.list_jobs()
             if j.target == JobTarget.AWS and j.status.value in {"pending", "running"}
         ]
-        if not has_active_session and not aws_jobs:
+        is_initial_sync = not self._initial_s3_sync_done
+        if not has_active_session and not aws_jobs and not is_initial_sync:
             return
 
         self._last_s3_poll_mono = now_mono
+        self._initial_s3_sync_done = True
         try:
             syncer = self.get_s3_syncer()
             prev_done_ids = {

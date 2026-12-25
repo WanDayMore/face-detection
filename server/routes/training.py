@@ -297,13 +297,35 @@ def append_source_dataset_media(
 # --- Neural Training Runs & Extend / Retrain Batches ---
 
 
+def _reconcile_training_run_meta(state: AppState, project_id: str, meta: TrainingRunMeta) -> TrainingRunMeta:
+    """Self-heal `dfm_rel_path` / preview paths if `model.dfm` or preview PNGs exist locally on disk."""
+    run_dir = state.ws.training_run_dir(project_id, meta.run_id)
+    dirty = False
+    dfm_file = run_dir / "model.dfm"
+    if not meta.dfm_rel_path and dfm_file.is_file() and dfm_file.stat().st_size > 0:
+        meta.dfm_rel_path = f"training_runs/{meta.run_id}/model.dfm"
+        dirty = True
+    previews_dir = run_dir / "previews"
+    if previews_dir.is_dir():
+        pngs = sorted(previews_dir.glob("step_*.png"))
+        rels = [f"training_runs/{meta.run_id}/previews/{p.name}" for p in pngs]
+        if rels and rels != meta.preview_rel_paths:
+            meta.preview_rel_paths = rels
+            meta.latest_preview_rel_path = rels[-1]
+            dirty = True
+    if dirty:
+        state.ws.save_training_run(meta)
+    return meta
+
+
 @router.get("/training/runs")
 def list_training_runs(
     project_id: str,
     state: Annotated[AppState, Depends(get_state)],
 ) -> dict:
     _load_project_or_404(state, project_id)
-    runs = state.ws.list_training_runs(project_id)
+    state.sync_s3_queue_and_runs_throttled()
+    runs = [_reconcile_training_run_meta(state, project_id, r) for r in state.ws.list_training_runs(project_id)]
     return {"runs": [r.model_dump() for r in runs]}
 
 
@@ -314,8 +336,9 @@ def get_training_run(
     state: Annotated[AppState, Depends(get_state)],
 ) -> dict:
     _load_project_or_404(state, project_id)
+    state.sync_s3_queue_and_runs_throttled()
     try:
-        meta = state.ws.load_training_run(project_id, run_id)
+        meta = _reconcile_training_run_meta(state, project_id, state.ws.load_training_run(project_id, run_id))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"Training run not found: {run_id}") from exc
     run_dir = state.ws.training_run_dir(project_id, run_id)
