@@ -96,7 +96,7 @@ def build_worker_user_data(
                 "sudo tailscale up "
                 f"--authkey={shlex.quote(clean_ts_key)} "
                 f"--hostname={shlex.quote(hostname)} "
-                "--ephemeral --accept-routes=false "
+                "--accept-routes=false "
                 '|| echo "[fp-userdata] WARN: tailscale up failed; continuing in S3-backed mode"'
             ),
         ]

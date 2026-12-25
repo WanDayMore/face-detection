@@ -24,6 +24,8 @@ class ModelSpec:
     license_note: str
     sha256: str | None = None
     optional: bool = False
+    companion_filename: str | None = None
+    companion_urls: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -206,11 +208,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         description="SAM 2.1 Hiera-Small Vision Encoder ONNX for crisp foreground occluder matting",
         urls=(
             "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/vision_encoder_fp16.onnx",
-            "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/vision_encoder.onnx",
         ),
-        size_mb_approx=86,
+        size_mb_approx=82,
         license_note="Apache 2.0 (Meta SAM 2.1 / onnx-community)",
         optional=True,
+        companion_filename="vision_encoder_fp16.onnx_data",
+        companion_urls=(
+            "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/vision_encoder_fp16.onnx_data",
+        ),
     ),
     "sam2_hiera_small_decoder": ModelSpec(
         key="sam2_hiera_small_decoder",
@@ -219,11 +224,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         description="SAM 2.1 Hiera-Small Prompt Encoder & Mask Decoder ONNX for foreground holdout masks",
         urls=(
             "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/prompt_encoder_mask_decoder_fp16.onnx",
-            "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/prompt_encoder_mask_decoder.onnx",
         ),
-        size_mb_approx=17,
+        size_mb_approx=11,
         license_note="Apache 2.0 (Meta SAM 2.1 / onnx-community)",
         optional=True,
+        companion_filename="prompt_encoder_mask_decoder_fp16.onnx_data",
+        companion_urls=(
+            "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/prompt_encoder_mask_decoder_fp16.onnx_data",
+        ),
     ),
 }
 
@@ -480,7 +488,13 @@ class ModelRegistry:
         ]
         for spec in MODEL_SPECS.values():
             p = self.model_path(spec.key)
-            installed = p.is_file() and p.stat().st_size > 1024 * 100
+            comp_p = (self.models_dir / spec.companion_filename) if spec.companion_filename else None
+            main_ok = p.is_file() and p.stat().st_size > 1024 * 100
+            comp_ok = comp_p is None or (comp_p.is_file() and comp_p.stat().st_size > 1024 * 100)
+            installed = main_ok and comp_ok
+            size_bytes = 0
+            if installed:
+                size_bytes = p.stat().st_size + (comp_p.stat().st_size if comp_p is not None else 0)
             items.append(
                 {
                     "key": spec.key,
@@ -492,38 +506,26 @@ class ModelRegistry:
                     "optional": spec.optional,
                     "installed": installed,
                     "path": str(p),
-                    "size_bytes": p.stat().st_size if installed else 0,
+                    "size_bytes": size_bytes,
                 }
             )
         return items
 
-    def ensure_model(
+    def _download_with_mirrors(
         self,
         key: str,
-        auto_download: bool = True,
+        filename: str,
+        dest: Path,
+        urls: tuple[str, ...],
+        *,
+        sha256: str | None = None,
         progress_cb: Callable[[int, int], None] | None = None,
     ) -> Path:
-        """Return path to cached ONNX/MediaPipe file, optionally downloading from mirror URLs."""
-        spec = MODEL_SPECS[key]
-        dest = self.model_path(key)
-        if (
-            dest.is_file()
-            and dest.stat().st_size > 1024 * 100
-            and (spec.sha256 is None or compute_sha256(dest) == spec.sha256)
-        ):
-            return dest
-
-        if not auto_download:
-            raise FileNotFoundError(
-                f"Model '{key}' not found at {dest}. Download it via `face-pipeline models download {key}` "
-                f"or place {spec.filename} into {self.models_dir}."
-            )
-
         last_error: Exception | None = None
-        for url in spec.urls:
-            tmp = dest.with_suffix(".onnx.downloading")
+        for url in urls:
+            tmp = dest.with_suffix(dest.suffix + ".downloading")
             try:
-                with requests.get(url, stream=True, timeout=60, allow_redirects=True) as resp:
+                with requests.get(url, stream=True, timeout=120, allow_redirects=True) as resp:
                     resp.raise_for_status()
                     total = int(resp.headers.get("content-length", 0))
                     downloaded = 0
@@ -536,8 +538,8 @@ class ModelRegistry:
                                     progress_cb(downloaded, total)
                 if tmp.stat().st_size < 1024 * 100:
                     raise RuntimeError(f"Downloaded file too small ({tmp.stat().st_size} bytes)")
-                if spec.sha256 and compute_sha256(tmp) != spec.sha256:
-                    raise RuntimeError(f"SHA-256 mismatch for {spec.filename}")
+                if sha256 and compute_sha256(tmp) != sha256:
+                    raise RuntimeError(f"SHA-256 mismatch for {filename}")
                 shutil.move(str(tmp), str(dest))
                 return dest
             except (requests.RequestException, OSError, RuntimeError) as exc:
@@ -547,6 +549,48 @@ class ModelRegistry:
                 continue
 
         raise RuntimeError(
-            f"Failed to download model '{key}' ({spec.filename}) from all mirrors: {last_error}. "
-            f"You can manually place {spec.filename} in {self.models_dir}."
+            f"Failed to download model '{key}' ({filename}) from all mirrors: {last_error}. "
+            f"You can manually place {filename} in {self.models_dir}."
         )
+
+    def ensure_model(
+        self,
+        key: str,
+        auto_download: bool = True,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> Path:
+        """Return path to cached ONNX/MediaPipe file (plus external `.onnx_data` companion if needed)."""
+        spec = MODEL_SPECS[key]
+        dest = self.model_path(key)
+        comp_dest = (self.models_dir / spec.companion_filename) if spec.companion_filename else None
+
+        main_ready = (
+            dest.is_file()
+            and dest.stat().st_size > 1024 * 100
+            and (spec.sha256 is None or compute_sha256(dest) == spec.sha256)
+        )
+        comp_ready = comp_dest is None or (comp_dest.is_file() and comp_dest.stat().st_size > 1024 * 100)
+
+        if main_ready and comp_ready:
+            return dest
+
+        if not auto_download:
+            missing_name = spec.filename if not main_ready else (spec.companion_filename or spec.filename)
+            raise FileNotFoundError(
+                f"Model '{key}' ({missing_name}) not found in {self.models_dir}. "
+                f"Download it via `face-pipeline models download {key}`."
+            )
+
+        if not main_ready:
+            self._download_with_mirrors(
+                key, spec.filename, dest, spec.urls, sha256=spec.sha256, progress_cb=progress_cb
+            )
+        if comp_dest is not None and not comp_ready and spec.companion_urls:
+            self._download_with_mirrors(
+                key,
+                spec.companion_filename or comp_dest.name,
+                comp_dest,
+                spec.companion_urls,
+                progress_cb=progress_cb,
+            )
+        return dest

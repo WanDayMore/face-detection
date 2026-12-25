@@ -297,7 +297,7 @@ def test_launch_session_dry_run_userdata_smoke() -> None:
 
     user_data = ec2.run_calls[0]["UserData"]
     assert "mount-nvme-scratch.sh /mnt/nvme_scratch" in user_data
-    assert "tailscale up --authkey=tskey-auth-smoke --hostname=fp-gpu-sess_smoke --ephemeral" in user_data
+    assert "tailscale up --authkey=tskey-auth-smoke --hostname=fp-gpu-sess_smoke --accept-routes=false" in user_data
     assert "--workspace /mnt/nvme_scratch/workspace --backend aws --target aws --device cuda" in user_data
     assert "trap cleanup_and_halt EXIT" in user_data
     assert "FACE_PIPELINE_MAX_BUDGET_PHP=150.00" in user_data
