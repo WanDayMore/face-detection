@@ -625,3 +625,28 @@
 - [x] Run full Python regression suite (`pytest -v tests/` + `ruff check face_pipeline server tests`) — 100% pass, 0 errors
 - [x] Run full Frontend suite (`vitest run` + `tsc --noEmit` + `vite build`) — 0 errors
 - [x] Update `README.md` (AWS setup & Golden AMI build guide replacing Colab instructions) and `walkthrough.md`
+
+---
+
+# V4.2 Milestones: Foreground Occluder Holdout Layer & Steep-Angle Tracking Hardening
+
+## Phase 25: Stage 1 Steep-Angle & Top-View Face Tracking Hardening (`face_pipeline/stage1/`, `stage2/dfm_swapper.py`)
+- [x] Added steep-angle rescue config (`enable_steep_angle_rescue`, `steep_angle_rescue_angles`, `steep_angle_rescue_thresh`, `max_gap_bridge_frames`) and schema fields (`FrameDetection.interpolated`, `rescue_angle_deg`, `"steep_angle_bridge"` / `"occluder_overlap"` warning markers)
+- [x] Implemented `InsightFaceDetector.detect_in_roi_with_rotations()` (zoomed multi-angle ROI rescue), upgraded pitch-aware `compute_frontality_score()`, wired Pass 2.5 rescue into `ReIDFaceTracker.update()`, created `face_pipeline/stage1/steep_angle_bridge.py` (bidirectional LK optical-flow gap bridger blocked on scene cuts), and added `DFMSwapperPlugin` steep-angle affine continuity damping
+- [x] **Tests** (`tests/test_v4_2_steep_angle_tracking.py`): 4/4 passing
+
+## Phase 26: Stage 1 Foreground Occluder Detection, Tracking & SAM 2.1 ONNX Matting (`face_pipeline/stage1/`, `models/registry.py`)
+- [x] Registered `sam2_hiera_small_encoder` & `sam2_hiera_small_decoder` ONNX specs in `ModelRegistry` (15 total models)
+- [x] Implemented `face_pipeline/stage1/sam2_matting.py` (`SAM2MatteSegmenter` with LRU image-embedding cache, dynamic ONNX tensor binding, LK prompt propagation, and deterministic GrabCut/hull fallback)
+- [x] Implemented `face_pipeline/stage1/occluder_tracker.py` (`ForegroundOccluderTracker` fusing 21-pt Hands + SegFormer accessories/hair/arms + `dfl_xseg.onnx` unknown-prop holes, persistent `occluder_id` tracking, cropped PNG matte storage, and `occluder_edits.json` resolution)
+- [x] Wired into `Stage1Runner`, `draw_frame_annotations`, `TracksIndex`, `ProjectObservationsReport`, and `S3WorkspaceSyncer`
+
+## Phase 27: Stage 2 3-Layer VFX Holdout Compositing (`face_pipeline/stage2/`)
+- [x] Extended `VFXBlendConfig` (`foreground_holdout_enabled`, `pre_swap_occluder_inpaint`, `pre_swap_inpaint_dilate_px`, `foreground_edge_feather_px`)
+- [x] Created `face_pipeline/stage2/holdout_loader.py` (`OccluderHoldoutResolver`, Layer 3 `apply_foreground_holdout()`, and Stage 1 `render_greenscreen_test_frame()`)
+- [x] Upgraded `VFXCompositor` & `Stage2Runner` with Layer 1 pre-swap LaMa crop inpainting, Layer 2 unrestricted face blend + occluder-excluded LCT/SOT/relighting/grain/jaw-inpaint, Layer 3 post-deflicker crisp foreground paste-back, and occluded-frame prioritization in 6-frame Merge Previews
+
+## Phase 28: Occluder API Routes & Studio UI Controls (`server/routes/occluders.py`, `web/src/`)
+- [x] Added `server/routes/occluders.py` (`GET /occluders`, `PATCH /occluders/{id}`, `POST /occluders/segment`, `GET /occluders/cutout-test`) and wired `occluder_edits` into `tracks.py` & `s3_sync.py`
+- [x] Built `web/src/components/OccludersPanel.tsx`, upgraded `MultiTrackTimeline.tsx` (Foreground Occluders lane + new marker filters), `VideoCanvasPlayer.tsx` (`Occluders` layer toggle + interactive **+ Pick Occluder** SAM 2 click-to-add & propagate tool + `[BRIDGED]` face badges), `MergeTunerPanel.tsx` (V4.2 holdout controls), and `ReviewStudio.tsx`
+- [x] **Verification**: `tests/test_v4_2_occluders_and_holdout.py` + full Python `pytest` + `ruff check .` (0 errors) + frontend `tsc --noEmit` + Vitest (`23/23`) + `vite build` + secret audit (0 leaks)

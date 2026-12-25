@@ -97,6 +97,72 @@ class AttireObservation(BaseModel):
     covered_regions: list[str] = Field(default_factory=list)
 
 
+class FaceOcclusionAnnotation(BaseModel):
+    """Per-frame foreground object overlapping a tracked face, backed by a crisp alpha matte."""
+
+    occluder_id: str
+    kind: str = "object"
+    label: str = "Foreground Object"
+    bbox: list[float] = Field(description="[x1, y1, x2, y2] in full-frame pixel coordinates")
+    matte_bbox: list[int] = Field(
+        default_factory=list,
+        description="[x1, y1, x2, y2] integer crop bounds of the stored alpha matte PNG",
+    )
+    matte_rel_path: str = ""
+    target_track_ids: list[int] = Field(default_factory=list)
+    overlap_ratio: float = 0.0
+    score: float = 1.0
+    holdout_enabled: bool = True
+    source: Literal["auto", "manual"] = "auto"
+
+
+class OccluderTrackSummary(BaseModel):
+    """Aggregated foreground occluder spanning one or more frames across tracked faces."""
+
+    occluder_id: str
+    kind: str = "object"
+    label: str = "Foreground Object"
+    source: Literal["auto", "manual"] = "auto"
+    holdout_enabled: bool = True
+    target_track_ids: list[int] = Field(default_factory=list)
+    frame_count: int = 0
+    best_frame: int = 0
+    max_overlap_ratio: float = 0.0
+    sample_matte_rel_path: str | None = None
+    spans: list[TrackSpan] = Field(default_factory=list)
+
+
+class OccluderManualFrame(BaseModel):
+    """Single frame matte entry for a user-created or refined manual SAM 2 occluder."""
+
+    frame_idx: int
+    bbox: list[float]
+    matte_bbox: list[int]
+    matte_rel_path: str
+    target_track_ids: list[int] = Field(default_factory=list)
+    overlap_ratio: float = 1.0
+    score: float = 1.0
+
+
+class OccluderEditEntry(BaseModel):
+    """Non-destructive user override or manual SAM 2 foreground occluder definition."""
+
+    occluder_id: str
+    kind: str = "object"
+    label: str | None = None
+    holdout_enabled: bool | None = None
+    deleted: bool = False
+    source: Literal["auto", "manual"] = "auto"
+    manual_frames: list[OccluderManualFrame] = Field(default_factory=list)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class OccluderEditFile(BaseModel):
+    version: int = 1
+    overrides: dict[str, OccluderEditEntry] = Field(default_factory=dict)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
 class FrameDetection(BaseModel):
     track_id: int
     bbox: list[float] = Field(description="[x1, y1, x2, y2] in pixel coordinates")
@@ -109,6 +175,8 @@ class FrameDetection(BaseModel):
     demographics: FaceDemographics | None = None
     reid_sim: float | None = None
     has_embedding: bool = False
+    interpolated: bool = False
+    rescue_angle_deg: float | None = None
 
 
 class FrameRecord(BaseModel):
@@ -120,6 +188,7 @@ class FrameRecord(BaseModel):
     clothes: list[ClothingAnnotation] = Field(default_factory=list)
     attire: list[AttireObservation] = Field(default_factory=list)
     scene_tags: list[str] = Field(default_factory=list)
+    face_occlusions: list[FaceOcclusionAnnotation] = Field(default_factory=list)
 
 
 class TrackSpan(BaseModel):
@@ -202,6 +271,7 @@ class ProjectObservationsReport(BaseModel):
     scene_wardrobe: list[ClothingSummaryStat] = Field(default_factory=list)
     scene_body_parts: list[BodyPartSummaryStat] = Field(default_factory=list)
     tag_index: list[TagOccurrenceSpan] = Field(default_factory=list)
+    occluders: list[OccluderTrackSummary] = Field(default_factory=list)
     updated_at: str = Field(default_factory=utc_now_iso)
 
 
@@ -230,7 +300,14 @@ class TrackSummary(BaseModel):
 class WarningMarker(BaseModel):
     frame_idx: int
     pts_sec: float
-    kind: Literal["low_confidence", "scene_cut_handoff", "overlap", "track_birth"]
+    kind: Literal[
+        "low_confidence",
+        "scene_cut_handoff",
+        "overlap",
+        "track_birth",
+        "steep_angle_bridge",
+        "occluder_overlap",
+    ]
     track_ids: list[int] = Field(default_factory=list)
     score: float | None = None
     message: str
@@ -245,6 +322,7 @@ class TracksIndex(BaseModel):
     chunk_files: list[str] = Field(default_factory=list)
     tracks: list[TrackSummary] = Field(default_factory=list)
     warnings: list[WarningMarker] = Field(default_factory=list)
+    occluders: list[OccluderTrackSummary] = Field(default_factory=list)
     updated_at: str = Field(default_factory=utc_now_iso)
 
 
@@ -410,6 +488,11 @@ class VFXBlendConfig(BaseModel):
     jaw_inpaint_dilate_px: int = Field(default=10, ge=0, le=32)
     temporal_deflicker_strength: float = Field(default=0.35, ge=0.0, le=0.85)
     temporal_color_stabilize: float = Field(default=0.45, ge=0.0, le=0.90)
+    # V4.2 3-Layer Foreground Holdout Compositing
+    foreground_holdout_enabled: bool = Field(default=True)
+    pre_swap_occluder_inpaint: bool = Field(default=True)
+    pre_swap_inpaint_dilate_px: int = Field(default=4, ge=0, le=16)
+    foreground_edge_feather_px: int = Field(default=1, ge=0, le=5)
 
 
 TrainingPresetName = Literal["dfl_wf_224_fast", "dfl_wf_256_rtm", "dfl_wf_320_cinema"]

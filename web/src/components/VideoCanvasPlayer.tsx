@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns2,
+  Crosshair,
   Eye,
   EyeOff,
   Pause,
@@ -43,6 +44,7 @@ interface VideoCanvasPlayerProps {
   selectedTrackId: number | null;
   onFrameChange: (frameIdx: number) => void;
   onSelectTrack?: (trackId: number) => void;
+  onOccludersMutated?: () => Promise<void>;
 }
 
 export function VideoCanvasPlayer({
@@ -54,6 +56,7 @@ export function VideoCanvasPlayer({
   selectedTrackId,
   onFrameChange,
   onSelectTrack,
+  onOccludersMutated,
 }: VideoCanvasPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const compareVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -69,7 +72,18 @@ export function VideoCanvasPlayer({
   const [showBodyParts, setShowBodyParts] = useState(true);
   const [showClothes, setShowClothes] = useState(false);
   const [showAttireHud, setShowAttireHud] = useState(true);
+  const [showOccluders, setShowOccluders] = useState(true);
   const [showIgnored, setShowIgnored] = useState(false);
+
+  // V4.2 Interactive SAM 2.1 Click-to-Add Occluder Picker
+  const [pickMode, setPickMode] = useState(false);
+  const [pickPosPts, setPickPosPts] = useState<[number, number][]>([]);
+  const [pickNegPts, setPickNegPts] = useState<[number, number][]>([]);
+  const [pickLabel, setPickLabel] = useState("Foreground Object");
+  const [pickPropFrames, setPickPropFrames] = useState(12);
+  const [pickPreviewBox, setPickPreviewBox] = useState<number[] | null>(null);
+  const [pickBusy, setPickBusy] = useState(false);
+  const [pickStatus, setPickStatus] = useState<string | null>(null);
 
   const fps = project.video.fps || 30;
   const totalFrames = Math.max(1, project.video.frame_count);
@@ -124,17 +138,17 @@ export function VideoCanvasPlayer({
 
       if (
         viewMode !== "live_overlay" ||
-        (!showBoxes && !showBodyParts && !showClothes && !showAttireHud)
+        (!showBoxes && !showBodyParts && !showClothes && !showAttireHud && !showOccluders && !pickMode)
       ) {
         return;
       }
 
       const rec = frameCache.get(frameIdx);
-      if (!rec) return;
-
       const videoW = videoRef.current?.videoWidth || project.video.width;
       const videoH = videoRef.current?.videoHeight || project.video.height;
       const rect = computeContainedVideoRect(cw, ch, videoW, videoH);
+
+      if (rec) {
 
       if (rec.is_scene_cut) {
         ctx.fillStyle = "rgba(245, 158, 11, 0.9)";
@@ -220,14 +234,20 @@ export function VideoCanvasPlayer({
 
           ctx.save();
           if (isIgnored) ctx.setLineDash([5, 4]);
-          ctx.strokeStyle = color;
+          else if (face.interpolated) ctx.setLineDash([6, 3]);
+          ctx.strokeStyle = face.interpolated && !isIgnored ? "#fb923c" : color;
           ctx.lineWidth = isSelected ? 3 : 2;
           ctx.strokeRect(box.x, box.y, box.width, box.height);
           ctx.restore();
 
           // Label + confidence pill
           const label = trackLabels[String(face.track_id)] ?? `Face ${face.track_id}`;
-          const caption = `${label} · ${(face.det_score * 100).toFixed(0)}%${isIgnored ? " [ignored]" : ""}`;
+          const bridgeTag = face.interpolated
+            ? " [BRIDGED]"
+            : face.rescue_angle_deg
+              ? ` [${face.rescue_angle_deg > 0 ? "+" : ""}${Math.round(face.rescue_angle_deg)}°]`
+              : "";
+          const caption = `${label} · ${(face.det_score * 100).toFixed(0)}%${bridgeTag}${isIgnored ? " [ignored]" : ""}`;
           ctx.font = "600 12px Inter, sans-serif";
           const textW = ctx.measureText(caption).width;
           const pillH = 20;
@@ -292,6 +312,31 @@ export function VideoCanvasPlayer({
         }
       }
 
+      // 3.5 Foreground Occluders Holdout Overlay (V4.2)
+      if (showOccluders && rec.face_occlusions && rec.face_occlusions.length > 0) {
+        for (const occ of rec.face_occlusions) {
+          const obox = projectBox(occ.bbox, videoW, videoH, rect);
+          const stroke = occ.holdout_enabled ? "#e879f9" : "#94a3b8";
+          ctx.save();
+          ctx.fillStyle = occ.holdout_enabled ? "rgba(232, 121, 249, 0.22)" : "rgba(148, 163, 184, 0.12)";
+          ctx.fillRect(obox.x, obox.y, obox.width, obox.height);
+          if (!occ.holdout_enabled) ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = 2;
+          ctx.strokeRect(obox.x, obox.y, obox.width, obox.height);
+          ctx.restore();
+
+          const occText = `${occ.label} [${occ.holdout_enabled ? "HOLDOUT" : "OFF"}]`;
+          ctx.font = "600 10px Inter, sans-serif";
+          const oW = ctx.measureText(occText).width;
+          const oY = Math.max(rect.y + 14, obox.y - 4);
+          ctx.fillStyle = "rgba(24, 14, 36, 0.88)";
+          ctx.fillRect(obox.x, oY - 12, oW + 8, 15);
+          ctx.fillStyle = stroke;
+          ctx.fillText(occText, obox.x + 4, oY - 1);
+        }
+      }
+
       // 4. Read-Only Observational HUD Banner (Top-Right)
       if (
         showAttireHud &&
@@ -340,10 +385,55 @@ export function VideoCanvasPlayer({
           ctx.fillText(hudText, hx + 7, hy + 14.5);
         }
       }
+      } // end if (rec)
+
+      // 5. Interactive SAM 2.1 Click-to-Add Prompt Markers
+      if (pickMode) {
+        if (pickPreviewBox && pickPreviewBox.length === 4) {
+          const pb = projectBox(
+            pickPreviewBox as [number, number, number, number],
+            videoW,
+            videoH,
+            rect,
+          );
+          ctx.save();
+          ctx.fillStyle = "rgba(232, 121, 249, 0.28)";
+          ctx.fillRect(pb.x, pb.y, pb.width, pb.height);
+          ctx.strokeStyle = "#f0abfc";
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 3]);
+          ctx.strokeRect(pb.x, pb.y, pb.width, pb.height);
+          ctx.restore();
+        }
+        for (const [px, py] of pickPosPts) {
+          const [sx, sy] = projectPoint(px, py, videoW, videoH, rect);
+          ctx.fillStyle = "#22c55e";
+          ctx.beginPath();
+          ctx.arc(sx, sy, 5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+        for (const [nx, ny] of pickNegPts) {
+          const [sx, sy] = projectPoint(nx, ny, videoW, videoH, rect);
+          ctx.fillStyle = "#f43f5e";
+          ctx.beginPath();
+          ctx.arc(sx, sy, 5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+      }
     },
     [
       frameCache,
       ignoredTracks,
+      pickMode,
+      pickNegPts,
+      pickPosPts,
+      pickPreviewBox,
       project.video.height,
       project.video.width,
       selectedTrackId,
@@ -354,6 +444,7 @@ export function VideoCanvasPlayer({
       showDemographics,
       showIgnored,
       showLandmarks,
+      showOccluders,
       trackLabels,
       viewMode,
     ],
@@ -415,9 +506,70 @@ export function VideoCanvasPlayer({
     onFrameChange(next);
   };
 
-  // Click directly on a face box on the canvas to select that Track ID
+  const mapCanvasEventToVideoXY = (
+    e: React.MouseEvent<HTMLCanvasElement>,
+  ): [number, number] | null => {
+    const stage = stageRef.current;
+    if (!stage) return null;
+    const bounds = stage.getBoundingClientRect();
+    const cx = e.clientX - bounds.left;
+    const cy = e.clientY - bounds.top;
+    const videoW = videoRef.current?.videoWidth || project.video.width;
+    const videoH = videoRef.current?.videoHeight || project.video.height;
+    const rect = computeContainedVideoRect(bounds.width, bounds.height, videoW, videoH);
+    if (cx < rect.x || cx > rect.x + rect.width || cy < rect.y || cy > rect.y + rect.height) {
+      return null;
+    }
+    const vx = ((cx - rect.x) / Math.max(1, rect.width)) * videoW;
+    const vy = ((cy - rect.y) / Math.max(1, rect.height)) * videoH;
+    return [Math.round(vx * 10) / 10, Math.round(vy * 10) / 10];
+  };
+
+  const runSegment = async (save: boolean) => {
+    if (pickPosPts.length === 0) return;
+    setPickBusy(true);
+    setPickStatus(null);
+    try {
+      const res = await api.segmentOccluder(project.project_id, {
+        frame_idx: currentFrame,
+        label: pickLabel.trim() || "Foreground Object",
+        kind: "object",
+        positive_points: pickPosPts,
+        negative_points: pickNegPts,
+        propagate_backward: save ? pickPropFrames : 0,
+        propagate_forward: save ? pickPropFrames : 0,
+        save,
+      });
+      setPickPreviewBox(res.matte_bbox);
+      if (save) {
+        setPickStatus(`Saved "${pickLabel}" across ${res.frames_segmented} frame(s).`);
+        setPickPosPts([]);
+        setPickNegPts([]);
+        setPickPreviewBox(null);
+        setPickMode(false);
+        if (onOccludersMutated) await onOccludersMutated();
+      } else {
+        setPickStatus(`Preview matte ready (score ${(res.score * 100).toFixed(0)}%). Click Save to commit.`);
+      }
+    } catch (err: unknown) {
+      setPickStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPickBusy(false);
+    }
+  };
+
+  // Click directly on a face box (or pick SAM 2 foreground point in Pick Occluder mode)
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (viewMode !== "live_overlay" || !onSelectTrack) return;
+    if (viewMode !== "live_overlay") return;
+    if (pickMode) {
+      const pt = mapCanvasEventToVideoXY(e);
+      if (pt) {
+        setPickPosPts((prev) => [...prev, pt]);
+        setPickStatus(null);
+      }
+      return;
+    }
+    if (!onSelectTrack) return;
     const stage = stageRef.current;
     const rec = frameCache.get(currentFrame);
     if (!stage || !rec) return;
@@ -435,6 +587,16 @@ export function VideoCanvasPlayer({
         onSelectTrack(face.track_id);
         return;
       }
+    }
+  };
+
+  const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (viewMode !== "live_overlay" || !pickMode) return;
+    e.preventDefault();
+    const pt = mapCanvasEventToVideoXY(e);
+    if (pt) {
+      setPickNegPts((prev) => [...prev, pt]);
+      setPickStatus(null);
     }
   };
 
@@ -511,6 +673,7 @@ export function VideoCanvasPlayer({
                 [showBodyParts, setShowBodyParts, "Body Parts"],
                 [showClothes, setShowClothes, "Clothes"],
                 [showAttireHud, setShowAttireHud, "Attire HUD"],
+                [showOccluders, setShowOccluders, "Occluders"],
               ] as const
             ).map(([active, setter, label]) => (
               <button
@@ -519,7 +682,9 @@ export function VideoCanvasPlayer({
                 onClick={() => setter((v) => !v)}
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border transition ${
                   active
-                    ? "bg-sky-500/15 border-sky-500/40 text-sky-300"
+                    ? label === "Occluders"
+                      ? "bg-fuchsia-500/20 border-fuchsia-400/50 text-fuchsia-200"
+                      : "bg-sky-500/15 border-sky-500/40 text-sky-300"
                     : "bg-studio-bg border-studio-border text-slate-400 hover:text-slate-200"
                 }`}
               >
@@ -527,6 +692,24 @@ export function VideoCanvasPlayer({
                 {label}
               </button>
             ))}
+            <button
+              type="button"
+              onClick={() => {
+                setPickMode((v) => !v);
+                setPickPosPts([]);
+                setPickNegPts([]);
+                setPickPreviewBox(null);
+                setPickStatus(null);
+              }}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-medium transition ${
+                pickMode
+                  ? "bg-fuchsia-500 text-slate-950 border-fuchsia-400"
+                  : "bg-studio-bg border-fuchsia-500/40 text-fuchsia-200 hover:bg-fuchsia-500/15"
+              }`}
+            >
+              <Crosshair className="w-2.5 h-2.5" />
+              {pickMode ? "Picking Occluder..." : "+ Pick Occluder"}
+            </button>
             <label className="inline-flex items-center gap-1 text-slate-400 select-none ml-1">
               <input
                 type="checkbox"
@@ -538,6 +721,62 @@ export function VideoCanvasPlayer({
           </div>
         )}
       </div>
+
+      {viewMode === "live_overlay" && pickMode && (
+        <div className="px-3 py-2 border-b border-fuchsia-500/30 bg-fuchsia-950/25 flex flex-wrap items-center gap-2 text-[11px]">
+          <span className="text-fuchsia-200 font-medium">
+            Left-click = Foreground (+{pickPosPts.length}) · Right-click = Background (-{pickNegPts.length})
+          </span>
+          <input
+            type="text"
+            value={pickLabel}
+            onChange={(e) => setPickLabel(e.target.value)}
+            placeholder="Label (e.g. Phone, Hand)"
+            className="bg-studio-bg border border-studio-border rounded px-2 py-0.5 text-slate-100 w-36"
+          />
+          <label className="inline-flex items-center gap-1 text-slate-300">
+            <span>Propagate ±</span>
+            <input
+              type="number"
+              min={0}
+              max={60}
+              value={pickPropFrames}
+              onChange={(e) => setPickPropFrames(Math.max(0, Math.min(60, Number(e.target.value) || 0)))}
+              className="bg-studio-bg border border-studio-border rounded px-1.5 py-0.5 text-slate-100 w-12 font-mono"
+            />
+            <span>f</span>
+          </label>
+          <button
+            type="button"
+            disabled={pickBusy || pickPosPts.length === 0}
+            onClick={() => runSegment(false)}
+            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-studio-border text-slate-100"
+          >
+            Preview Matte
+          </button>
+          <button
+            type="button"
+            disabled={pickBusy || pickPosPts.length === 0}
+            onClick={() => runSegment(true)}
+            className="px-2.5 py-0.5 rounded bg-fuchsia-500 hover:bg-fuchsia-400 disabled:opacity-40 text-slate-950 font-semibold"
+          >
+            {pickBusy ? "Segmenting..." : "Save Holdout"}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setPickPosPts([]);
+              setPickNegPts([]);
+              setPickPreviewBox(null);
+              setPickStatus(null);
+            }}
+            className="px-2 py-0.5 rounded bg-studio-bg border border-studio-border text-slate-300 hover:text-white"
+          >
+            Clear
+          </button>
+          {pickStatus && <span className="text-fuchsia-200 ml-auto">{pickStatus}</span>}
+        </div>
+      )}
 
       {/* Video Stage */}
       {viewMode === "side_by_side" && hasSwapped ? (
@@ -587,6 +826,7 @@ export function VideoCanvasPlayer({
           <canvas
             ref={canvasRef}
             onClick={handleCanvasClick}
+            onContextMenu={handleCanvasContextMenu}
             className="absolute inset-0 w-full h-full cursor-crosshair"
           />
         </div>

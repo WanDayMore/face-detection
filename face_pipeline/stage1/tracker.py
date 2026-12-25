@@ -166,17 +166,17 @@ class ReIDFaceTracker:
         detections: list[DetectedFace],
         is_scene_cut: bool,
         embed_fn: Callable[[DetectedFace], np.ndarray] | None = None,
+        rescue_fn: Callable[[np.ndarray], DetectedFace | None] | None = None,
     ) -> list[FrameDetection]:
-        """Associate detections on `frame_idx` to persistent Track IDs."""
-        if not detections:
-            return []
-
+        """Associate detections on `frame_idx` to persistent Track IDs (with optional steep-angle ROI rescue)."""
         active_ids = [
             tid
             for tid, tm in self.tracks.items()
             if (frame_idx - tm.last_frame_idx) <= self.cfg.max_lost_frames
         ]
-        overlapping_det_idxs = self._detect_overlapping_indices(detections)
+
+        work_detections = list(detections)
+        overlapping_det_idxs = self._detect_overlapping_indices(work_detections)
 
         matched_det_to_tid: dict[int, int] = {}
         matched_tids: set[int] = set()
@@ -184,7 +184,7 @@ class ReIDFaceTracker:
         det_has_emb: dict[int, bool] = {}
 
         def ensure_emb(det_idx: int) -> np.ndarray | None:
-            det = detections[det_idx]
+            det = work_detections[det_idx]
             if det.embedding is None and embed_fn is not None:
                 det.embedding = embed_fn(det)
             if det.embedding is not None:
@@ -192,14 +192,14 @@ class ReIDFaceTracker:
             return det.embedding
 
         # --- Pass 1: Spatial motion matching (disabled on hard scene cuts) ---
-        if not is_scene_cut and active_ids:
+        if not is_scene_cut and active_ids and work_detections:
             num_t = len(active_ids)
-            num_d = len(detections)
+            num_d = len(work_detections)
             cost = np.full((num_t, num_d), 1.0, dtype=np.float32)
 
             for ti, tid in enumerate(active_ids):
                 pred_box = self.tracks[tid].predict_bbox(frame_idx)
-                for di, det in enumerate(detections):
+                for di, det in enumerate(work_detections):
                     iou = bbox_iou(pred_box, det.bbox)
                     if iou >= self.cfg.iou_match_thresh:
                         # If detections overlap or track is stale, refine cost with Re-ID
@@ -219,7 +219,7 @@ class ReIDFaceTracker:
                 if cost[r, c] <= (1.0 - self.cfg.iou_match_thresh):
                     tid = active_ids[r]
                     # Double-check appearance if we already computed an embedding and it conflicts strongly
-                    det = detections[c]
+                    det = work_detections[c]
                     sim_val: float | None = None
                     if det.embedding is not None and self.tracks[tid].gallery_embeddings:
                         sim_val = self.tracks[tid].similarity_to(det.embedding)
@@ -230,7 +230,7 @@ class ReIDFaceTracker:
                     det_reid_sim[c] = sim_val
 
         # --- Pass 2: Appearance Re-ID against ALL known tracks (active + dormant) ---
-        unmatched_det_idxs = [i for i in range(len(detections)) if i not in matched_det_to_tid]
+        unmatched_det_idxs = [i for i in range(len(work_detections)) if i not in matched_det_to_tid]
         available_tids = [tid for tid in self.tracks if tid not in matched_tids]
 
         if unmatched_det_idxs and available_tids:
@@ -245,7 +245,7 @@ class ReIDFaceTracker:
                 for ti, tid in enumerate(available_tids):
                     tm = self.tracks[tid]
                     for ui, di in enumerate(valid_unmatched):
-                        emb = detections[di].embedding
+                        emb = work_detections[di].embedding
                         if emb is not None:
                             sim_matrix[ti, ui] = tm.similarity_to(emb)
 
@@ -260,9 +260,37 @@ class ReIDFaceTracker:
                         matched_tids.add(tid)
                         det_reid_sim[di] = round(sim, 4)
 
+        # --- Pass 2.5: Triggered Steep-Angle / Top-View ROI Rescue for recently-active missing tracks ---
+        if rescue_fn is not None and not is_scene_cut and active_ids:
+            missing_recent = [
+                tid
+                for tid in active_ids
+                if tid not in matched_tids
+                and (frame_idx - self.tracks[tid].last_frame_idx) <= 4
+                and self.tracks[tid].hits >= 2
+            ]
+            for tid in missing_recent:
+                pred_box = self.tracks[tid].predict_bbox(frame_idx)
+                rescued = rescue_fn(pred_box)
+                if rescued is None:
+                    continue
+                # Ensure rescued detection does not duplicate an already-matched face
+                if any(bbox_iou(rescued.bbox, work_detections[di].bbox) > 0.45 for di in matched_det_to_tid):
+                    continue
+                if bbox_iou(pred_box, rescued.bbox) < max(0.10, self.cfg.iou_match_thresh * 0.5):
+                    continue
+                new_idx = len(work_detections)
+                work_detections.append(rescued)
+                matched_det_to_tid[new_idx] = tid
+                matched_tids.add(tid)
+                det_reid_sim[new_idx] = None
+
+        if not work_detections:
+            return []
+
         # --- Pass 3: Update matched tracks & spawn new tracks for truly new identities ---
         results: list[FrameDetection] = []
-        for di, det in enumerate(detections):
+        for di, det in enumerate(work_detections):
             quality = (
                 det.det_score
                 * float(np.sqrt(max(1.0, bbox_area(det.bbox))))
@@ -332,6 +360,8 @@ class ReIDFaceTracker:
                     ),
                     reid_sim=det_reid_sim.get(di),
                     has_embedding=det_has_emb.get(di, False),
+                    interpolated=False,
+                    rescue_angle_deg=getattr(det, "rescue_angle_deg", None),
                 )
             )
 

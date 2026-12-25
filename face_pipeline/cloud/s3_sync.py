@@ -241,11 +241,12 @@ class S3WorkspaceSyncer:
             total.skipped += sub.skipped
             total.bytes_transferred += sub.bytes_transferred
 
-        # 1. Manifest + edits
+        # 1. Manifest + edits (track & occluder edits)
         remote_proj = self.list_remote_objects(proj_prefix)
         for local_f, rel_sub in (
             (ws.project_manifest_path(project_id), f"{proj_prefix}/project.json"),
             (ws.edits_path(project_id), f"{proj_prefix}/edits/track_edits.json"),
+            (ws.occluder_edits_path(project_id), f"{proj_prefix}/edits/occluder_edits.json"),
         ):
             if local_f.is_file():
                 did_up, nb = self.upload_file(local_f, rel_sub, remote_index=remote_proj)
@@ -295,9 +296,12 @@ class S3WorkspaceSyncer:
                 else:
                     total.skipped += 1
 
-        # 4. Stage 1 chunks & tracks index (if already computed locally or in prior run)
+        # 4. Stage 1 chunks, foreground occluder mattes & tracks index (if already computed)
         if include_stage1_chunks:
             _merge(self.sync_dir_to_s3(ws.stage1_chunks_dir(project_id), f"{proj_prefix}/stage1/chunks"))
+            occ_dir = ws.stage1_occluders_dir(project_id)
+            if occ_dir.is_dir():
+                _merge(self.sync_dir_to_s3(occ_dir, f"{proj_prefix}/stage1/occluders"))
             tidx = ws.tracks_index_path(project_id)
             if tidx.is_file():
                 did_up, nb = self.upload_file(tidx, f"{proj_prefix}/stage1/tracks_index.json", remote_index=remote_proj)
@@ -377,12 +381,19 @@ class S3WorkspaceSyncer:
                 finally:
                     tmp_manifest.unlink(missing_ok=True)
 
-        # Stage 1 tracks, chunks, observations, thumbnails & annotated_qa.mp4
+        # Stage 1 tracks, chunks, occluder mattes, observations, thumbnails & annotated_qa.mp4
         _merge(
             self.sync_s3_to_dir(
                 f"{proj_prefix}/stage1",
                 ws.stage1_dir(project_id),
                 exclude_segments=frozenset({"qa_chunks"}),
+            )
+        )
+        # Also pull occluder_edits.json if present remotely
+        _merge(
+            self.sync_s3_to_dir(
+                f"{proj_prefix}/edits",
+                ws.edits_path(project_id).parent,
             )
         )
 

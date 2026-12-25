@@ -59,6 +59,7 @@ def _rebuild_resolved_index(state: AppState, project_id: str, edits: TrackEditFi
             except (IndexError, ValueError):
                 continue
 
+    occ_edits = state.ws.load_occluder_edits(project_id)
     idx = build_tracks_index_from_chunks(
         project_id=project_id,
         chunk_paths=chunk_paths,
@@ -69,6 +70,7 @@ def _rebuild_resolved_index(state: AppState, project_id: str, edits: TrackEditFi
         low_confidence_thresh=proj.stage1_config.low_confidence_thresh,
         edits=edits,
         existing_thumbnails=existing_thumbs,
+        occluder_edits=occ_edits,
     )
     state.ws.save_tracks_index(idx)
     obs = build_observations_report_from_chunks(
@@ -149,6 +151,7 @@ def get_frame_detections_window(
     # Cap single request span to 3000 frames to keep browser overlay fetches crisp
     clamped_end = min(end_frame, start_frame + 3000)
     edits = state.ws.load_edits(project_id)
+    occ_edits = state.ws.load_occluder_edits(project_id)
     resolver = TrackResolver(edits)
     records = load_resolved_frame_range(
         chunks_dir=state.ws.stage1_chunks_dir(project_id),
@@ -157,6 +160,7 @@ def get_frame_detections_window(
         end_frame=clamped_end,
         resolver=resolver,
         drop_ignored=drop_ignored,
+        occluder_edits=occ_edits,
     )
     return {
         "start_frame": start_frame,

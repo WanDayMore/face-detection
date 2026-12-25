@@ -352,6 +352,78 @@ export function MergeTunerPanel({
             />
           </label>
 
+          {/* V4.2 3-Layer Foreground Holdout Paste-Back ("Greenscreen -> Swap -> Crisp Top Layer") */}
+          <div className="bg-fuchsia-950/20 border border-fuchsia-500/30 rounded-md p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-1.5 text-fuchsia-100 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={vfx.foreground_holdout_enabled}
+                  onChange={(e) => setVfx((p) => ({ ...p, foreground_holdout_enabled: e.target.checked }))}
+                  className="accent-fuchsia-400"
+                />
+                <span>Foreground Holdout Layer (Crisp Paste-Back on Top)</span>
+              </label>
+              {(index?.occluders?.filter((o) => o.holdout_enabled).length ?? 0) > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/20 border border-fuchsia-400/40 text-[10px] font-mono text-fuchsia-200">
+                  {index!.occluders!.filter((o) => o.holdout_enabled).length} tracked
+                </span>
+              )}
+            </div>
+            {vfx.foreground_holdout_enabled && (
+              <div className="space-y-1.5 pl-1">
+                <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={vfx.pre_swap_occluder_inpaint}
+                    onChange={(e) => setVfx((p) => ({ ...p, pre_swap_occluder_inpaint: e.target.checked }))}
+                    className="accent-fuchsia-400"
+                  />
+                  <span>Pre-Swap Greenscreen Removal (LaMa Crop Inpaint)</span>
+                </label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <label className="block space-y-0.5">
+                    <div className="flex justify-between text-slate-400">
+                      <span>Holdout Edge Feather</span>
+                      <span className="font-mono text-fuchsia-200">{vfx.foreground_edge_feather_px}px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={5}
+                      step={1}
+                      value={vfx.foreground_edge_feather_px}
+                      onChange={(e) =>
+                        setVfx((p) => ({ ...p, foreground_edge_feather_px: Number(e.target.value) }))
+                      }
+                      className="w-full accent-fuchsia-400"
+                    />
+                  </label>
+                  <label className="block space-y-0.5">
+                    <div className="flex justify-between text-slate-400">
+                      <span>Pre-Swap Inpaint Margin</span>
+                      <span className="font-mono text-fuchsia-200">{vfx.pre_swap_inpaint_dilate_px}px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={16}
+                      step={1}
+                      value={vfx.pre_swap_inpaint_dilate_px}
+                      onChange={(e) =>
+                        setVfx((p) => ({ ...p, pre_swap_inpaint_dilate_px: Number(e.target.value) }))
+                      }
+                      className="w-full accent-fuchsia-400"
+                    />
+                  </label>
+                </div>
+                <p className="text-[10px] text-slate-400 leading-snug">
+                  Lifts hands/props before swapping, blends the face unrestricted underneath, and composites original crisp foreground pixels back on top. Occluded frames are auto-included in the 6-frame preview.
+                </p>
+              </div>
+            )}
+          </div>
+
           {/* V3 LaMa Face-Shape / Jaw Silhouette Inpainting */}
           <div className="bg-studio-bg border border-studio-border rounded-md p-2 space-y-1.5">
             <label className="inline-flex items-center gap-1.5 text-slate-100 font-medium cursor-pointer">

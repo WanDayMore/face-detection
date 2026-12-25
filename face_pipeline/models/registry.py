@@ -199,6 +199,32 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         license_note="MIT (mattmdjaga / Xenova segformer_b2_clothes)",
         optional=True,
     ),
+    "sam2_hiera_small_encoder": ModelSpec(
+        key="sam2_hiera_small_encoder",
+        filename="sam2.1_hiera_small_encoder.onnx",
+        stage="stage1",
+        description="SAM 2.1 Hiera-Small Vision Encoder ONNX for crisp foreground occluder matting",
+        urls=(
+            "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/vision_encoder_fp16.onnx",
+            "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/vision_encoder.onnx",
+        ),
+        size_mb_approx=86,
+        license_note="Apache 2.0 (Meta SAM 2.1 / onnx-community)",
+        optional=True,
+    ),
+    "sam2_hiera_small_decoder": ModelSpec(
+        key="sam2_hiera_small_decoder",
+        filename="sam2.1_hiera_small_decoder.onnx",
+        stage="stage1",
+        description="SAM 2.1 Hiera-Small Prompt Encoder & Mask Decoder ONNX for foreground holdout masks",
+        urls=(
+            "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/prompt_encoder_mask_decoder_fp16.onnx",
+            "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/prompt_encoder_mask_decoder.onnx",
+        ),
+        size_mb_approx=17,
+        license_note="Apache 2.0 (Meta SAM 2.1 / onnx-community)",
+        optional=True,
+    ),
 }
 
 DFL_PRETRAINED_SPECS: dict[str, DFLPretrainedSpec] = {

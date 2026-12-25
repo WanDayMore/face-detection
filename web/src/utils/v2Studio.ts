@@ -143,6 +143,10 @@ export const DEFAULT_VFX_CONFIG: VFXBlendConfig = {
   temporal_deflicker_strength: 0.35,
   temporal_color_stabilize: 0.45,
   codeformer_strength: 0.0,
+  foreground_holdout_enabled: true,
+  pre_swap_occluder_inpaint: true,
+  pre_swap_inpaint_dilate_px: 4,
+  foreground_edge_feather_px: 1,
 };
 
 export function formatDurationMMSS(sec: number): string {

@@ -28,6 +28,8 @@ const WARNING_COLORS: Record<WarningMarker["kind"], string> = {
   scene_cut_handoff: "bg-sky-400",
   overlap: "bg-rose-400",
   track_birth: "bg-violet-400",
+  steep_angle_bridge: "bg-orange-400",
+  occluder_overlap: "bg-fuchsia-400",
 };
 
 export function MultiTrackTimeline({
@@ -105,6 +107,8 @@ export function MultiTrackTimeline({
             <option value="low_confidence">Low Confidence</option>
             <option value="scene_cut_handoff">Scene Cuts</option>
             <option value="overlap">Face Overlaps</option>
+            <option value="occluder_overlap">Foreground Occluders</option>
+            <option value="steep_angle_bridge">Steep-Angle Bridges</option>
             <option value="track_birth">Track Births</option>
           </select>
           <button
@@ -260,6 +264,52 @@ export function MultiTrackTimeline({
             })
           )}
 
+          {/* V4.2 Foreground Occluders Holdout Lane */}
+          {(index?.occluders?.length ?? 0) > 0 && (
+            <div className="flex items-center gap-2 rounded-lg p-1 border bg-fuchsia-950/20 border-fuchsia-500/30">
+              <div className="w-32 shrink-0 px-1.5 flex items-center justify-between gap-1 text-[10px] text-fuchsia-200">
+                <span className="truncate font-semibold">Fg Occluders</span>
+                <span className="font-mono text-fuchsia-300/80">{index!.occluders!.length}obj</span>
+              </div>
+              <div
+                onClick={handleTrackBarClick}
+                className="relative flex-1 h-5 rounded bg-slate-900/90 overflow-hidden cursor-pointer"
+              >
+                {index!.occluders!.flatMap((occ) =>
+                  occ.spans.map((sp, sIdx) => {
+                    const left = (sp.start_frame / Math.max(1, safeTotal - 1)) * 100;
+                    const width = Math.max(
+                      0.5,
+                      ((sp.end_frame - sp.start_frame + 1) / safeTotal) * 100,
+                    );
+                    return (
+                      <button
+                        key={`${occ.occluder_id}-${sp.start_frame}-${sIdx}`}
+                        type="button"
+                        title={`${occ.label} (${occ.holdout_enabled ? "Holdout ON" : "Holdout OFF"}): frames ${sp.start_frame}–${sp.end_frame}`}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          onSeekFrame(sp.start_frame);
+                        }}
+                        style={{
+                          left: `${left}%`,
+                          width: `${width}%`,
+                          backgroundColor: occ.holdout_enabled ? "#e879f9" : "#64748b",
+                          opacity: occ.holdout_enabled ? 0.88 : 0.4,
+                        }}
+                        className="absolute inset-y-1 rounded-sm hover:brightness-125 transition"
+                      />
+                    );
+                  }),
+                )}
+                <div
+                  style={{ left: `${playheadPct}%` }}
+                  className="absolute inset-y-0 w-0.5 bg-white/90 pointer-events-none"
+                />
+              </div>
+            </div>
+          )}
+
           {/* Scene Attire / Exposure Observation Lane (Read-Only Telemetry) */}
           {attireSpans.length > 0 && (
             <div className="flex items-center gap-2 rounded-lg p-1 border bg-studio-bg/50 border-studio-border/60">
@@ -312,6 +362,12 @@ export function MultiTrackTimeline({
         </span>
         <span className="inline-flex items-center gap-1">
           <span className="w-2 h-2 rounded-full bg-rose-400" /> Face Overlap
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <span className="w-2 h-2 rounded-full bg-fuchsia-400" /> Fg Occluder
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <span className="w-2 h-2 rounded-full bg-orange-400" /> Steep Bridge
         </span>
         <span className="inline-flex items-center gap-1">
           <Scissors className="w-3 h-3 text-slate-500" /> Click any bar or marker to jump playhead

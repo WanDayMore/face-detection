@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import cv2
@@ -78,6 +79,7 @@ class DFMSwapperPlugin(BaseFaceSwapper):
         self._out_names: list[str] = []
         self._landmarker = landmarker
         self._morph_factor = float(np.clip(morph_factor, 0.0, 1.0))
+        self._last_affine_by_track: dict[int, np.ndarray] = {}
 
     def load(
         self,
@@ -127,6 +129,9 @@ class DFMSwapperPlugin(BaseFaceSwapper):
         target_bbox: np.ndarray,
         target_kps: np.ndarray,
         identity: PreparedIdentity,
+        *,
+        track_id: int | None = None,
+        pre_swap_crop_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
     ) -> SwapperResult:
         if self._session is None:
             raise RuntimeError("DFMSwapperPlugin.load() must be called before swap_face().")
@@ -140,11 +145,33 @@ class DFMSwapperPlugin(BaseFaceSwapper):
             target_crop, M, _ = align_face_rigid_skull(
                 frame_bgr, dense.landmarks_px, image_size=self.input_size
             )
+            if track_id is not None:
+                self._last_affine_by_track[track_id] = M.copy()
         else:
             target_crop, M = align_face_5pt(frame_bgr, target_kps, image_size=self.input_size)
+            # Steep-angle stabilization: if MediaPipe dropped on a top-down frame, gently damp
+            # sudden 1-frame affine rotation/scale jumps against the prior rigid-skull matrix.
+            if track_id is not None and track_id in self._last_affine_by_track:
+                prev_m = self._last_affine_by_track[track_id]
+                # Only blend if translation stayed near the same face (no scene cut)
+                t_delta = float(np.linalg.norm(M[:, 2] - prev_m[:, 2]))
+                if t_delta < float(self.input_size) * 0.35:
+                    M = (0.70 * M + 0.30 * prev_m).astype(np.float32)
+                    target_crop = cv2.warpAffine(
+                        frame_bgr,
+                        M,
+                        (self.input_size, self.input_size),
+                        flags=cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_CONSTANT,
+                        borderValue=(0, 0, 0),
+                    )
+                self._last_affine_by_track[track_id] = M.copy()
+
+        # Optional V4.2 Layer 1 pre-swap "greenscreen" occluder removal (LaMa crop inpainting)
+        infer_crop = pre_swap_crop_fn(target_crop, M) if pre_swap_crop_fn is not None else target_crop
 
         # DeepFaceLab / DeepFaceLive .dfm models operate on BGR float32 [0, 1]
-        inp = target_crop.astype(np.float32) * (1.0 / 255.0)
+        inp = infer_crop.astype(np.float32) * (1.0 / 255.0)
         if self._is_nchw:
             inp_tensor = np.transpose(inp, (2, 0, 1))[None, ...]
         else:

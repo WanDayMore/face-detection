@@ -75,6 +75,44 @@ class Stage1Config(BaseModel):
     qa_draw_body_parts: bool = True
     qa_draw_clothes: bool = True
     qa_draw_attire_hud: bool = True
+    # Phase 25: Steep-Angle & Top-View Face Tracking Hardening
+    enable_steep_angle_rescue: bool = Field(
+        default=True,
+        description="Trigger ROI-cropped multi-angle rotated SCRFD rescue when an active track drops.",
+    )
+    steep_angle_rescue_angles: list[int] = Field(
+        default_factory=lambda: [-35, 35, -20, 20],
+        description="Rotation angles (degrees) tried on predicted ROI crops during steep-angle rescue.",
+    )
+    steep_angle_rescue_thresh: float = Field(
+        default=0.28,
+        ge=0.1,
+        le=0.95,
+        description="Relaxed SCRFD threshold strictly inside predicted ROI during track rescue.",
+    )
+    max_gap_bridge_frames: int = Field(
+        default=12,
+        ge=0,
+        le=45,
+        description="Max consecutive missing frames bridged via optical flow within a continuous shot.",
+    )
+    # Phase 26: Foreground Occluder Detection, Tracking & SAM 2.1 ONNX Matting
+    enable_occluder_tracking: bool = Field(
+        default=True,
+        description="Detect and track foreground objects overlapping tracked faces for Stage 2 holdout compositing.",
+    )
+    occluder_use_sam2: bool = Field(
+        default=True,
+        description="Use SAM 2.1 ONNX (hiera_small) to generate crisp per-frame foreground alpha mattes.",
+    )
+    occluder_xseg_prop_trigger: bool = Field(
+        default=True,
+        description="Use dfl_xseg.onnx hole discrepancy to discover unknown foreground props (phones, cups, etc.).",
+    )
+    qa_draw_occluders: bool = Field(
+        default=True,
+        description="Overlay detected foreground occluder contours and [HOLDOUT] badges in annotated QA video.",
+    )
 
 
 class Stage2Config(BaseModel):

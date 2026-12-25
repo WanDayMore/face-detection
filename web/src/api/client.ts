@@ -12,10 +12,12 @@ import type {
   JobTarget,
   JobType,
   MergePreviewItem,
+  OccluderTrackSummary,
   ProjectDetailResponse,
   ProjectManifest,
   ProjectObservationsReport,
   ReferenceSetMeta,
+  SegmentOccluderResponse,
   SourceDiversityReport,
   Stage1Config,
   Stage2Config,
@@ -217,6 +219,55 @@ export const api = {
       `/api/projects/${encodeURIComponent(projectId)}/tracks/edits/undo`,
       { method: "POST" },
     ),
+
+  // --- V4.2 Foreground Occluders & Interactive SAM 2.1 Holdout ---
+  listOccluders: (projectId: string) =>
+    requestJson<{ occluders: OccluderTrackSummary[]; occluded_frame_count: number }>(
+      `/api/projects/${encodeURIComponent(projectId)}/occluders`,
+    ),
+
+  updateOccluder: (
+    projectId: string,
+    occluderId: string,
+    patch: { holdout_enabled?: boolean; label?: string; deleted?: boolean },
+  ) =>
+    requestJson<{ occluders: OccluderTrackSummary[]; index: TracksIndex | null }>(
+      `/api/projects/${encodeURIComponent(projectId)}/occluders/${encodeURIComponent(occluderId)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  segmentOccluder: (
+    projectId: string,
+    payload: {
+      frame_idx: number;
+      occluder_id?: string | null;
+      label?: string;
+      kind?: string;
+      positive_points: [number, number][];
+      negative_points?: [number, number][];
+      bbox?: [number, number, number, number] | null;
+      propagate_backward?: number;
+      propagate_forward?: number;
+      save?: boolean;
+    },
+  ) =>
+    requestJson<SegmentOccluderResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/occluders/segment`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  occluderCutoutTestUrl: (projectId: string, frameIdx: number, cacheBust?: string | number) => {
+    const base = `/api/projects/${encodeURIComponent(projectId)}/occluders/cutout-test?frame_idx=${frameIdx}`;
+    return cacheBust !== undefined ? `${base}&v=${cacheBust}` : base;
+  },
 
   // --- Jobs & SSE ---
   listJobs: (projectId?: string) => {

@@ -11,6 +11,7 @@ import numpy as np
 
 from face_pipeline.dense.parser import BiSeNetFaceParser
 from face_pipeline.stage2.blending import FaceCompositor, lab_color_transfer
+from face_pipeline.stage2.holdout_loader import apply_foreground_holdout
 from face_pipeline.stage2.inpainting import LaMaInpainter, compute_exposed_jaw_mask
 from face_pipeline.storage.schemas import VFXBlendConfig
 
@@ -313,6 +314,7 @@ class PreparedCompositeInput:
     swapped_crop_bgr: np.ndarray
     target_crop_bgr: np.ndarray
     crop_mask: np.ndarray
+    stats_mask: np.ndarray
     bg_roi: np.ndarray
     roi_inv_M: np.ndarray
     rx1: int
@@ -355,19 +357,52 @@ class VFXCompositor:
             self.bisenet.load(providers, bisenet_path)
         if self.cfg.use_xseg_occluder and xseg_path and xseg_path.is_file():
             self.xseg.load_occluder(providers, xseg_path)
-        if self.cfg.jaw_inpaint_enabled and lama_path and lama_path.is_file():
+        if (self.cfg.jaw_inpaint_enabled or self.cfg.pre_swap_occluder_inpaint) and lama_path and lama_path.is_file():
             self.inpainter.load(providers, lama_path)
+
+    def inpaint_occluded_crop(
+        self,
+        target_crop_bgr: np.ndarray,
+        occ_crop_alpha: np.ndarray | None,
+    ) -> np.ndarray:
+        """Layer 1 pre-swap greenscreen removal: LaMa-inpaint occluded foreground region inside aligned crop."""
+        if not self.cfg.pre_swap_occluder_inpaint or occ_crop_alpha is None:
+            return target_crop_bgr
+        ch, cw = target_crop_bgr.shape[:2]
+        occ = np.clip(occ_crop_alpha.astype(np.float32), 0.0, 1.0)
+        if occ.shape[:2] != (ch, cw):
+            occ = cv2.resize(occ, (cw, ch), interpolation=cv2.INTER_LINEAR)
+        if float((occ > 0.25).sum()) < 16.0:
+            return target_crop_bgr
+        mask = (occ > 0.25).astype(np.float32)
+        dil = int(self.cfg.pre_swap_inpaint_dilate_px)
+        if dil > 0:
+            k = dil * 2 + 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+            mask = cv2.dilate(mask, kernel, iterations=1)
+        return self.inpainter.inpaint(target_crop_bgr, mask)
 
     def build_crop_mask(
         self,
         target_crop_bgr: np.ndarray,
         *,
         pred_mask: np.ndarray | None = None,
+        occ_crop_alpha: np.ndarray | None = None,
         track_id: int = 0,
         frame_idx: int = 0,
     ) -> np.ndarray:
         h, w = target_crop_bgr.shape[:2]
         xseg_m = self.xseg.build_soft_mask(target_crop_bgr) if self.cfg.use_xseg_occluder else None
+
+        # When V4.2 foreground holdout is active, fill the tracked occluder region inside xseg/base
+        # so the swapped face renders unrestricted underneath without blurry 11px cutout halos.
+        holdout_crop = None
+        if self.cfg.foreground_holdout_enabled and occ_crop_alpha is not None and float(occ_crop_alpha.max()) > 0.05:
+            holdout_crop = np.clip(occ_crop_alpha.astype(np.float32), 0.0, 1.0)
+            if holdout_crop.shape[:2] != (h, w):
+                holdout_crop = cv2.resize(holdout_crop, (w, h), interpolation=cv2.INTER_LINEAR)
+            if xseg_m is not None:
+                xseg_m = np.maximum(xseg_m, holdout_crop)
 
         if self.cfg.use_bisenet_parsing and self.bisenet.is_loaded:
             base = self.bisenet.build_semantic_face_mask(
@@ -377,6 +412,8 @@ class VFXCompositor:
                 exclude_glasses=True,
                 blur_px=3,
             )
+            if holdout_crop is not None:
+                base = np.maximum(base, holdout_crop)
         elif xseg_m is not None:
             base = xseg_m
         else:
@@ -401,6 +438,7 @@ class VFXCompositor:
         *,
         pred_mask: np.ndarray | None = None,
         target_mask: np.ndarray | None = None,
+        occ_full_alpha: np.ndarray | None = None,
         track_id: int = 0,
         frame_idx: int = 0,
     ) -> PreparedCompositeInput | None:
@@ -412,9 +450,32 @@ class VFXCompositor:
         if swapped_crop_bgr.shape[:2] != (ch, cw):
             swapped_crop_bgr = cv2.resize(swapped_crop_bgr, (cw, ch), interpolation=cv2.INTER_CUBIC)
 
+        occ_crop_alpha: np.ndarray | None = None
+        if self.cfg.foreground_holdout_enabled and occ_full_alpha is not None and float(occ_full_alpha.max()) > 1e-3:
+            occ_crop_alpha = cv2.warpAffine(
+                np.clip(occ_full_alpha.astype(np.float32), 0.0, 1.0),
+                np.asarray(affine_matrix, dtype=np.float32),
+                (cw, ch),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0.0,
+            )
+
         crop_mask = self.build_crop_mask(
-            target_crop_bgr, pred_mask=pred_mask, track_id=track_id, frame_idx=frame_idx
+            target_crop_bgr,
+            pred_mask=pred_mask,
+            occ_crop_alpha=occ_crop_alpha,
+            track_id=track_id,
+            frame_idx=frame_idx,
         )
+
+        # Exclude foreground occluder pixels from LCT/SOT color transfer, relighting & sensor grain stats
+        if occ_crop_alpha is not None:
+            stats_mask = np.clip(crop_mask * (1.0 - occ_crop_alpha), 0.0, 1.0).astype(np.float32)
+            if float((stats_mask > 0.2).sum()) < 32.0:
+                stats_mask = crop_mask
+        else:
+            stats_mask = crop_mask
 
         fh, fw = frame_bgr.shape[:2]
         inv_M = cv2.invertAffineTransform(np.asarray(affine_matrix, dtype=np.float32))
@@ -453,12 +514,18 @@ class VFXCompositor:
                     borderMode=cv2.BORDER_CONSTANT,
                     borderValue=0.0,
                 )
-                bg_roi = self.inpainter.inpaint(bg_roi, warped_exposed)
+                # Never alter foreground occluders during jaw clean-plate inpainting
+                if self.cfg.foreground_holdout_enabled and occ_full_alpha is not None:
+                    occ_roi = np.clip(occ_full_alpha[ry1:ry2, rx1:rx2].astype(np.float32), 0.0, 1.0)
+                    warped_exposed = warped_exposed * (1.0 - occ_roi)
+                if float((warped_exposed > 0.25).sum()) >= 16.0:
+                    bg_roi = self.inpainter.inpaint(bg_roi, warped_exposed)
 
         return PreparedCompositeInput(
             swapped_crop_bgr=swapped_crop_bgr,
             target_crop_bgr=target_crop_bgr,
             crop_mask=crop_mask,
+            stats_mask=stats_mask,
             bg_roi=bg_roi,
             roi_inv_M=roi_inv_M,
             rx1=rx1,
@@ -473,17 +540,17 @@ class VFXCompositor:
         """Pure GIL-free CPU VFX stage: 3D LCT/SOT, directional relighting, grain match & multi-band blend."""
         styled = prep.swapped_crop_bgr
         if self.cfg.color_transfer_mode == "lct":
-            styled = lct_color_transfer(styled, prep.target_crop_bgr, mask=prep.crop_mask)
+            styled = lct_color_transfer(styled, prep.target_crop_bgr, mask=prep.stats_mask)
         elif self.cfg.color_transfer_mode == "sot":
-            styled = sot_color_transfer(styled, prep.target_crop_bgr, mask=prep.crop_mask)
+            styled = sot_color_transfer(styled, prep.target_crop_bgr, mask=prep.stats_mask)
         elif self.cfg.color_transfer_mode == "lab":
-            styled = lab_color_transfer(styled, prep.target_crop_bgr, mask=prep.crop_mask)
+            styled = lab_color_transfer(styled, prep.target_crop_bgr, mask=prep.stats_mask)
 
         if self.cfg.directional_relight_strength > 1e-4:
             styled = apply_directional_relighting(
                 styled,
                 prep.target_crop_bgr,
-                mask=prep.crop_mask,
+                mask=prep.stats_mask,
                 strength=self.cfg.directional_relight_strength,
             )
 
@@ -491,7 +558,7 @@ class VFXCompositor:
             styled = match_sensor_grain(
                 styled,
                 prep.target_crop_bgr,
-                mask=prep.crop_mask,
+                mask=prep.stats_mask,
                 strength=self.cfg.grain_match_strength,
                 seed=(prep.frame_idx * 31 + prep.track_id),
             )
@@ -532,10 +599,12 @@ class VFXCompositor:
         *,
         pred_mask: np.ndarray | None = None,
         target_mask: np.ndarray | None = None,
+        occ_full_alpha: np.ndarray | None = None,
+        apply_holdout: bool = True,
         track_id: int = 0,
         frame_idx: int = 0,
     ) -> np.ndarray:
-        """Apply VFX color/relighting/grain in crop space, warp onto tight ROI, and multi-band blend."""
+        """Apply VFX color/relighting/grain in crop space, warp onto tight ROI, blend, and paste holdout on top."""
         prep = self.prepare_gpu_stage(
             frame_bgr,
             swapped_crop_bgr,
@@ -543,6 +612,7 @@ class VFXCompositor:
             affine_matrix,
             pred_mask=pred_mask,
             target_mask=target_mask,
+            occ_full_alpha=occ_full_alpha,
             track_id=track_id,
             frame_idx=frame_idx,
         )
@@ -551,4 +621,11 @@ class VFXCompositor:
         rx1, ry1, rx2, ry2, blended_roi = self.composite_cpu_stage(prep)
         out = frame_bgr.copy()
         out[ry1:ry2, rx1:rx2] = blended_roi
+        if apply_holdout and self.cfg.foreground_holdout_enabled and occ_full_alpha is not None:
+            out = apply_foreground_holdout(
+                out,
+                frame_bgr,
+                occ_full_alpha,
+                edge_feather_px=self.cfg.foreground_edge_feather_px,
+            )
         return out

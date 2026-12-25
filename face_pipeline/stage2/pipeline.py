@@ -46,6 +46,7 @@ from .base import BaseFaceSwapper, IdentitySpec, PreparedIdentity, swapper_regis
 from .blending import LandmarkSmoother
 from .dfm_swapper import DFMSwapperPlugin
 from .enhancer import FaceEnhancer
+from .holdout_loader import OccluderHoldoutResolver, apply_foreground_holdout
 from .reference_fusion import analyze_reference_set
 from .temporal_stabilizer import OpticalFlowTemporalStabilizer
 from .vfx_compositor import PreparedCompositeInput, VFXCompositor
@@ -92,6 +93,47 @@ def _render_side_by_side_compare(orig_bgr: np.ndarray, swapped_bgr: np.ndarray, 
     _badge(right, "Swapped (VFX)")
     divider = np.full((left.shape[0], 3, 3), 24, dtype=np.uint8)
     return np.concatenate([left, divider, right], axis=1)
+
+
+def _invoke_swapper_with_holdout(
+    swapper: BaseFaceSwapper,
+    frame_bgr: np.ndarray,
+    bbox: np.ndarray,
+    kps: np.ndarray,
+    prepared: PreparedIdentity,
+    *,
+    track_id: int,
+    compositor: VFXCompositor,
+    vfx_cfg: VFXBlendConfig,
+    occ_full_alpha: np.ndarray | None,
+):
+    """Call `swapper.swap_face`, passing Layer 1 pre-swap LaMa crop inpainting when supported."""
+    if isinstance(swapper, DFMSwapperPlugin):
+        pre_fn = None
+        if vfx_cfg.foreground_holdout_enabled and vfx_cfg.pre_swap_occluder_inpaint and occ_full_alpha is not None:
+
+            def _pre_swap_crop(target_crop: np.ndarray, affine_m: np.ndarray) -> np.ndarray:
+                ch, cw = target_crop.shape[:2]
+                occ_crop = cv2.warpAffine(
+                    np.clip(occ_full_alpha.astype(np.float32), 0.0, 1.0),
+                    np.asarray(affine_m, dtype=np.float32),
+                    (cw, ch),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0.0,
+                )
+                return compositor.inpaint_occluded_crop(target_crop, occ_crop)
+
+            pre_fn = _pre_swap_crop
+        return swapper.swap_face(
+            frame_bgr,
+            bbox,
+            kps,
+            prepared,
+            track_id=track_id,
+            pre_swap_crop_fn=pre_fn,
+        )
+    return swapper.swap_face(frame_bgr, bbox, kps, prepared)
 
 
 class Stage2Runner:
@@ -325,6 +367,11 @@ class Stage2Runner:
         if not resolved_by_frame:
             raise ValueError("No target track frames found inside the selected range for merge preview.")
 
+        occ_edits = self.ws.load_occluder_edits(project_id)
+        holdout_resolver = OccluderHoldoutResolver(
+            self.ws.project_dir(project_id), resolved_by_frame, occ_edits
+        )
+
         available = sorted(resolved_by_frame.keys())
         if frame_indices:
             selected = sorted({idx for idx in frame_indices if idx in resolved_by_frame})
@@ -332,11 +379,22 @@ class Stage2Runner:
                 selected = available[: max(1, num_samples)]
         else:
             k = max(1, min(num_samples, len(available)))
-            if k == 1:
-                selected = [available[len(available) // 2]]
-            else:
-                pick_positions = np.linspace(0, len(available) - 1, k)
-                selected = sorted({available[round(p)] for p in pick_positions})
+            occ_candidates = [idx for idx in holdout_resolver.occluded_frame_indices() if idx in resolved_by_frame]
+            chosen: set[int] = set()
+            # Automatically include up to half of the sample frames from occluded spans for instant holdout QA
+            if occ_candidates and k >= 2:
+                n_occ = min(len(occ_candidates), max(1, k // 2))
+                for p in np.linspace(0, len(occ_candidates) - 1, n_occ):
+                    chosen.add(occ_candidates[round(p)])
+            remaining = k - len(chosen)
+            if remaining > 0:
+                pool = [idx for idx in available if idx not in chosen] or available
+                if remaining == 1:
+                    chosen.add(pool[len(pool) // 2])
+                else:
+                    for p in np.linspace(0, len(pool) - 1, min(remaining, len(pool))):
+                        chosen.add(pool[round(p)])
+            selected = sorted(chosen)
 
         selected_set = set(selected)
         out_dir = self.ws.merge_previews_dir(project_id)
@@ -356,6 +414,11 @@ class Stage2Runner:
             if fidx not in selected_set:
                 continue
             rec = resolved_by_frame[fidx]
+            occ_alpha = (
+                holdout_resolver.load_frame_alpha(fidx, df.bgr.shape[:2])
+                if vfx_cfg.foreground_holdout_enabled
+                else None
+            )
             frame_out = df.bgr.copy()
             for face in rec.faces:
                 entry = per_track_swappers.get(face.track_id)
@@ -364,7 +427,17 @@ class Stage2Runner:
                 swapper, prepared = entry
                 kps_raw = np.asarray(face.kps, dtype=np.float32).reshape(5, 2)
                 bbox = np.asarray(face.bbox, dtype=np.float32)
-                res = swapper.swap_face(frame_out, bbox, kps_raw, prepared)
+                res = _invoke_swapper_with_holdout(
+                    swapper,
+                    frame_out,
+                    bbox,
+                    kps_raw,
+                    prepared,
+                    track_id=face.track_id,
+                    compositor=compositor,
+                    vfx_cfg=vfx_cfg,
+                    occ_full_alpha=occ_alpha,
+                )
                 swapped_crop = enhancer.enhance(res.swapped_crop_bgr)
                 frame_out = compositor.composite(
                     frame_out,
@@ -373,8 +446,17 @@ class Stage2Runner:
                     res.affine_matrix,
                     pred_mask=res.pred_mask,
                     target_mask=res.target_mask,
+                    occ_full_alpha=occ_alpha,
+                    apply_holdout=False,
                     track_id=face.track_id,
                     frame_idx=fidx,
+                )
+            if vfx_cfg.foreground_holdout_enabled and occ_alpha is not None:
+                frame_out = apply_foreground_holdout(
+                    frame_out,
+                    df.bgr,
+                    occ_alpha,
+                    edge_feather_px=vfx_cfg.foreground_edge_feather_px,
                 )
 
             swapped_name = f"swapped_f{fidx:06d}.png"
@@ -422,6 +504,10 @@ class Stage2Runner:
         compositor = self._build_vfx_compositor(vfx_cfg, providers)
         resolved_by_frame = self._resolve_target_frames(
             project_id, set(per_track_swappers.keys()), win_start, win_end
+        )
+        occ_edits = self.ws.load_occluder_edits(project_id)
+        holdout_resolver = OccluderHoldoutResolver(
+            self.ws.project_dir(project_id), resolved_by_frame, occ_edits
         )
 
         total_frames = max(1, win_end - win_start)
@@ -518,14 +604,14 @@ class Stage2Runner:
 
         vfx_workers = min(4, max(2, (os.cpu_count() or 2) // 2)) if cfg.enable_async_pipeline else 1
         max_in_flight = vfx_workers * 2
-        # Strict FIFO queue of (fidx, rel_idx, orig_bgr, rec_or_none, future_or_frame)
+        # Strict FIFO queue of (fidx, rel_idx, orig_bgr, rec_or_none, occ_alpha_or_none, future_or_frame)
         in_flight: deque[
-            tuple[int, int, np.ndarray, FrameRecord | None, Future[np.ndarray] | np.ndarray]
+            tuple[int, int, np.ndarray, FrameRecord | None, np.ndarray | None, Future[np.ndarray] | np.ndarray]
         ] = deque()
 
         def _drain_one() -> None:
             nonlocal last_seen_frame, last_report
-            fidx_q, rel_q, orig_q, rec_q, item = in_flight.popleft()
+            fidx_q, rel_q, orig_q, rec_q, occ_q, item = in_flight.popleft()
             frame_out = item.result() if isinstance(item, Future) else item
             if rec_q is not None:
                 for face in rec_q.faces:
@@ -538,6 +624,14 @@ class Stage2Runner:
                             np.asarray(face.bbox, dtype=np.float32),
                             is_scene_cut=rec_q.is_scene_cut,
                         )
+            # Layer 3 Crisp Foreground Paste-Back runs strictly AFTER blending & deflicker
+            if vfx_cfg.foreground_holdout_enabled and occ_q is not None:
+                frame_out = apply_foreground_holdout(
+                    frame_out,
+                    orig_q,
+                    occ_q,
+                    edge_feather_px=vfx_cfg.foreground_edge_feather_px,
+                )
             assert writer is not None
             writer.write_frame(frame_out)
             last_seen_frame = fidx_q
@@ -598,8 +692,13 @@ class Stage2Runner:
 
                 rec = resolved_by_frame.get(fidx)
                 if rec is None:
-                    in_flight.append((fidx, rel_idx, df.bgr, None, df.bgr))
+                    in_flight.append((fidx, rel_idx, df.bgr, None, None, df.bgr))
                 else:
+                    occ_alpha = (
+                        holdout_resolver.load_frame_alpha(fidx, df.bgr.shape[:2])
+                        if vfx_cfg.foreground_holdout_enabled
+                        else None
+                    )
                     active_faces = [f for f in rec.faces if f.track_id in per_track_swappers]
                     if len(active_faces) == 1 and vfx_pool is not None:
                         # Common 1-face fast path: GPU stage on main thread -> GIL-free CPU VFX in thread pool
@@ -609,7 +708,17 @@ class Stage2Runner:
                         kps_smooth = smoother.smooth(face.track_id, fidx, kps_raw)
                         bbox = np.asarray(face.bbox, dtype=np.float32)
 
-                        res = swapper.swap_face(df.bgr, bbox, kps_smooth, prepared)
+                        res = _invoke_swapper_with_holdout(
+                            swapper,
+                            df.bgr,
+                            bbox,
+                            kps_smooth,
+                            prepared,
+                            track_id=face.track_id,
+                            compositor=compositor,
+                            vfx_cfg=vfx_cfg,
+                            occ_full_alpha=occ_alpha,
+                        )
                         swapped_crop = enhancer.enhance(res.swapped_crop_bgr)
                         prep = compositor.prepare_gpu_stage(
                             df.bgr,
@@ -618,14 +727,15 @@ class Stage2Runner:
                             res.affine_matrix,
                             pred_mask=res.pred_mask,
                             target_mask=res.target_mask,
+                            occ_full_alpha=occ_alpha,
                             track_id=face.track_id,
                             frame_idx=fidx,
                         )
                         if prep is not None:
                             fut = vfx_pool.submit(_blend_single_face_cpu, df.bgr, prep)
-                            in_flight.append((fidx, rel_idx, df.bgr, rec, fut))
+                            in_flight.append((fidx, rel_idx, df.bgr, rec, occ_alpha, fut))
                         else:
-                            in_flight.append((fidx, rel_idx, df.bgr, rec, df.bgr))
+                            in_flight.append((fidx, rel_idx, df.bgr, rec, occ_alpha, df.bgr))
                     else:
                         # Multi-face or synchronous fallback: composite each face sequentially onto frame_out
                         frame_out = df.bgr.copy()
@@ -635,7 +745,17 @@ class Stage2Runner:
                             kps_smooth = smoother.smooth(face.track_id, fidx, kps_raw)
                             bbox = np.asarray(face.bbox, dtype=np.float32)
 
-                            res = swapper.swap_face(frame_out, bbox, kps_smooth, prepared)
+                            res = _invoke_swapper_with_holdout(
+                                swapper,
+                                frame_out,
+                                bbox,
+                                kps_smooth,
+                                prepared,
+                                track_id=face.track_id,
+                                compositor=compositor,
+                                vfx_cfg=vfx_cfg,
+                                occ_full_alpha=occ_alpha,
+                            )
                             swapped_crop = enhancer.enhance(res.swapped_crop_bgr)
                             frame_out = compositor.composite(
                                 frame_out,
@@ -644,10 +764,12 @@ class Stage2Runner:
                                 res.affine_matrix,
                                 pred_mask=res.pred_mask,
                                 target_mask=res.target_mask,
+                                occ_full_alpha=occ_alpha,
+                                apply_holdout=False,
                                 track_id=face.track_id,
                                 frame_idx=fidx,
                             )
-                        in_flight.append((fidx, rel_idx, df.bgr, rec, frame_out))
+                        in_flight.append((fidx, rel_idx, df.bgr, rec, occ_alpha, frame_out))
 
                 while len(in_flight) >= max_in_flight:
                     _drain_one()

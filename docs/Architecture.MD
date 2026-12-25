@@ -119,3 +119,19 @@ s3://<bucket>/
    - **DFL Whole-Face Training**: 8-vCPU `SampleGeneratorFace` multiprocessing reading from 450 GB NVMe → L4/T4 VRAM-scaled SAEHD training (`Stages A → B → C`) → background S3 checkpoint/preview/`.dfm` sync.
    - **Stage 2 Cinema Render**: 4-stage async pipeline (`Prefetch Decode → GPU DFM/BiSeNet/XSeg/LaMa → Parallel CPU VFX ThreadPool → In-Order DIS Optical-Flow Stabilizer → NVENC AsyncVideoWriter`).
 5. **Immediate Zero-Orphan Cleanup:** On batch queue drain, user Cancel, PHP budget cap, or IMDSv2 2-minute Spot warning, the worker flushes final checkpoints/outputs to S3, calls `ec2:TerminateInstances` on itself, and halts — leaving **₱0/hr** running compute, zero EBS leftovers, and no stale Tailscale devices.
+
+---
+
+## V4.2 Architecture — 3-Layer Foreground Occluder Holdout & Steep-Angle Tracking (Phases 25–28)
+
+1. **Steep-Angle / Top-View Tracking (`face_pipeline/stage1/detector.py`, `tracker.py`, `steep_angle_bridge.py`, `stage2/dfm_swapper.py`):**
+   - Pass 2.5 in `ReIDFaceTracker.update()` triggers `InsightFaceDetector.detect_in_roi_with_rotations()` strictly inside a `2.2×` zoomed crop around missing recently-active tracks (`0°`, `±20°`, `±35°`, lowered threshold `0.28`), mapping recovered bboxes/landmarks back to full-frame coordinates with zero cost on upright frames.
+   - `bridge_steep_angle_gaps()` runs bidirectional Lucas-Kanade optical flow (`cv2.calcOpticalFlowPyrLK`) over compact 320px grayscale frames to bridge `1..12` frame drops within a single continuous shot (`interpolated=True`), strictly halting at `is_scene_cut=True`.
+   - `DFMSwapperPlugin` stabilizes steep-angle affine fallbacks when MediaPipe 478-pt FaceLandmarker drops.
+2. **Stage 1 Foreground Occluder Discovery & SAM 2.1 ONNX Matting (`face_pipeline/stage1/sam2_matting.py`, `occluder_tracker.py`):**
+   - `ForegroundOccluderTracker` fuses three face-overlap triggers (21-pt MediaPipe Hands, SegFormer hair/glasses/accessories/arms, and `dfl_xseg.onnx` unknown-prop holes) and prompts `SAM2MatteSegmenter` (`sam2.1_hiera_small_encoder.onnx` + `sam2.1_hiera_small_decoder.onnx` via existing `onnxruntime-gpu`/CPU, with GrabCut/hull fallback) to save compact cropped 8-bit PNG alpha mattes under `stage1/occluders/<occluder_id>/fXXXXXX.png` synced via S3.
+   - Non-destructive `edits/occluder_edits.json` stores per-object `holdout_enabled`, labels, deletions, and interactive click-created SAM 2 occluder spans (`server/routes/occluders.py`).
+3. **Stage 2 3-Layer VFX Holdout Compositing (`face_pipeline/stage2/holdout_loader.py`, `vfx_compositor.py`, `pipeline.py`):**
+   - **Layer 1 (Greenscreen Removal):** `VFXCompositor.inpaint_occluded_crop()` runs `lama_fp32.onnx` over the dilated occluder region inside the aligned crop right before `.dfm` inference so foreground fingers/props never distort adjacent unoccluded features.
+   - **Layer 2 (Unrestricted Face Swap):** `build_crop_mask()` fills the tracked holdout area inside `xseg`/`bisenet` so the face blends seamlessly underneath (eliminating 11px Gaussian cutout halos & temporal smear), while LCT/SOT/LAB, directional relighting, sensor grain, and jaw inpainting strictly exclude `occ_alpha` from their masks/statistics.
+   - **Layer 3 (Crisp Top Holdout):** `apply_foreground_holdout()` runs *after* Laplacian/Poisson blending and `OpticalFlowTemporalStabilizer` to composite untouched original foreground pixels strictly on top (`1px` anti-aliased edge feather with solid core pinned to `1.0`).

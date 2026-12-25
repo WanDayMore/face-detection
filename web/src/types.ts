@@ -51,6 +51,11 @@ export interface Stage1Config {
   qa_draw_body_parts?: boolean;
   qa_draw_clothes?: boolean;
   qa_draw_attire_hud?: boolean;
+  enable_steep_angle_rescue?: boolean;
+  max_gap_bridge_frames?: number;
+  enable_occluder_tracking?: boolean;
+  occluder_use_sam2?: boolean;
+  qa_draw_occluders?: boolean;
 }
 
 export interface Stage2Config {
@@ -152,6 +157,45 @@ export interface AttireObservation {
   covered_regions: string[];
 }
 
+export interface FaceOcclusionAnnotation {
+  occluder_id: string;
+  kind: string;
+  label: string;
+  bbox: [number, number, number, number];
+  matte_bbox: number[];
+  matte_rel_path: string;
+  target_track_ids: number[];
+  overlap_ratio: number;
+  score: number;
+  holdout_enabled: boolean;
+  source: "auto" | "manual";
+}
+
+export interface OccluderTrackSummary {
+  occluder_id: string;
+  kind: string;
+  label: string;
+  source: "auto" | "manual";
+  holdout_enabled: boolean;
+  target_track_ids: number[];
+  frame_count: number;
+  best_frame: number;
+  max_overlap_ratio: number;
+  sample_matte_rel_path: string | null;
+  spans: TrackSpan[];
+}
+
+export interface SegmentOccluderResponse {
+  occluder_id: string;
+  frame_idx: number;
+  matte_rel_path: string;
+  matte_bbox: number[];
+  score: number;
+  frames_segmented: number;
+  saved: boolean;
+  occluders: OccluderTrackSummary[];
+}
+
 export interface FrameDetection {
   track_id: number;
   bbox: [number, number, number, number];
@@ -161,6 +205,8 @@ export interface FrameDetection {
   demographics?: FaceDemographics | null;
   reid_sim: number | null;
   has_embedding: boolean;
+  interpolated?: boolean;
+  rescue_angle_deg?: number | null;
 }
 
 export interface FrameRecord {
@@ -172,6 +218,7 @@ export interface FrameRecord {
   clothes?: ClothingAnnotation[];
   attire?: AttireObservation[];
   scene_tags?: string[];
+  face_occlusions?: FaceOcclusionAnnotation[];
 }
 
 export interface TrackSpan {
@@ -246,6 +293,7 @@ export interface ProjectObservationsReport {
   scene_wardrobe: ClothingSummaryStat[];
   scene_body_parts: BodyPartSummaryStat[];
   tag_index: TagOccurrenceSpan[];
+  occluders?: OccluderTrackSummary[];
   updated_at: string;
 }
 
@@ -274,7 +322,13 @@ export interface TrackSummary {
 export interface WarningMarker {
   frame_idx: number;
   pts_sec: number;
-  kind: "low_confidence" | "scene_cut_handoff" | "overlap" | "track_birth";
+  kind:
+    | "low_confidence"
+    | "scene_cut_handoff"
+    | "overlap"
+    | "track_birth"
+    | "steep_angle_bridge"
+    | "occluder_overlap";
   track_ids: number[];
   score: number | null;
   message: string;
@@ -289,6 +343,7 @@ export interface TracksIndex {
   chunk_files: string[];
   tracks: TrackSummary[];
   warnings: WarningMarker[];
+  occluders?: OccluderTrackSummary[];
   updated_at: string;
 }
 
@@ -460,6 +515,10 @@ export interface VFXBlendConfig {
   temporal_deflicker_strength: number;
   temporal_color_stabilize: number;
   codeformer_strength: number;
+  foreground_holdout_enabled: boolean;
+  pre_swap_occluder_inpaint: boolean;
+  pre_swap_inpaint_dilate_px: number;
+  foreground_edge_feather_px: number;
 }
 
 export type TrainingPresetName = "dfl_wf_224_fast" | "dfl_wf_256_rtm" | "dfl_wf_320_cinema";
