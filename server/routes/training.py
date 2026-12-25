@@ -552,12 +552,16 @@ def list_merge_previews(
             except (IndexError, ValueError):
                 fidx = 0
             sw_name = f"swapped_f{fidx:06d}.png"
+            mask_name = f"mask_f{fidx:06d}.png"
             previews.append(
                 {
                     "frame_idx": fidx,
                     "compare_rel_path": f"stage2/merge_previews/{cmp_path.name}",
                     "swapped_rel_path": f"stage2/merge_previews/{sw_name}"
                     if (out_dir / sw_name).is_file()
+                    else None,
+                    "mask_debug_rel_path": f"stage2/merge_previews/{mask_name}"
+                    if (out_dir / mask_name).is_file()
                     else None,
                 }
             )

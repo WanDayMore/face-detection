@@ -16,7 +16,6 @@ from face_pipeline.models.registry import ModelRegistry
 from server.routes.aws import router as aws_router
 from server.routes.jobs import router as jobs_router
 from server.routes.media import router as media_router
-from server.routes.occluders import router as occluders_router
 from server.routes.projects import router as projects_router
 from server.routes.tracks import router as tracks_router
 from server.routes.training import router as training_router
@@ -77,7 +76,6 @@ def create_app(
     app.include_router(aws_router)
     app.include_router(projects_router)
     app.include_router(media_router)
-    app.include_router(occluders_router)
     app.include_router(tracks_router)
     app.include_router(training_router)
     app.include_router(jobs_router)

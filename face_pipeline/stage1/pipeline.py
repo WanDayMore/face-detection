@@ -40,7 +40,6 @@ from .demographics import FairFaceClassifier, TrackDemographicsAggregator
 from .detector import InsightFaceDetector
 from .edits import TrackResolver, build_tracks_index_from_chunks, iter_chunk_records
 from .observations import build_observations_report_from_chunks
-from .occluder_tracker import ForegroundOccluderTracker, apply_occluder_edits_to_frame
 from .scene_cut import SceneCutDetector
 from .steep_angle_bridge import bridge_steep_angle_gaps, make_flow_gray
 from .tracker import ReIDFaceTracker
@@ -99,7 +98,6 @@ def draw_frame_annotations(
     draw_body = config.qa_draw_body_parts if config is not None else True
     draw_clothes = config.qa_draw_clothes if config is not None else True
     draw_hud = config.qa_draw_attire_hud if config is not None else True
-    draw_occluders = config.qa_draw_occluders if config is not None else True
 
     # 1. Clothing / Wardrobe Boxes (soft indigo)
     if draw_clothes and record.clothes:
@@ -218,32 +216,6 @@ def draw_frame_annotations(
                 for pt in face.kps:
                     cv2.circle(out, (round(pt[0]), round(pt[1])), 2, (255, 255, 255), -1)
 
-    # 3.5 Foreground Occluders Overlay (V4.2 Holdout Layer Visibility)
-    if draw_occluders and record.face_occlusions:
-        for occ in record.face_occlusions:
-            ox1, oy1, ox2, oy2 = [round(v) for v in occ.bbox[:4]]
-            occ_color = (220, 70, 245) if occ.holdout_enabled else (130, 130, 145)
-            # Soft tinted fill so foreground objects stand out clearly over faces in QA video
-            roi = out[max(0, oy1) : min(fh, oy2), max(0, ox1) : min(fw, ox2)]
-            if roi.size > 0:
-                tint = np.full_like(roi, occ_color, dtype=np.uint8)
-                cv2.addWeighted(tint, 0.22 if occ.holdout_enabled else 0.10, roi, 0.78 if occ.holdout_enabled else 0.90, 0, roi)
-            cv2.rectangle(out, (ox1, oy1), (ox2, oy2), occ_color, 2, lineType=cv2.LINE_AA)
-            occ_tag = f"OCCLUDER: {occ.label} [{'HOLDOUT' if occ.holdout_enabled else 'OFF'}]"
-            (otw, oth), _ = cv2.getTextSize(occ_tag, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
-            oy_lbl = max(oth + 6, oy1 - 4)
-            cv2.rectangle(out, (ox1, oy_lbl - oth - 4), (ox1 + otw + 8, oy_lbl + 2), (24, 14, 34), -1)
-            cv2.putText(
-                out,
-                occ_tag,
-                (ox1 + 4, oy_lbl - 2),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.44,
-                occ_color,
-                1,
-                cv2.LINE_AA,
-            )
-
     # 4. Read-Only Observational HUD Banner (Top-Right)
     if draw_hud and (record.attire or record.clothes or record.body_parts):
         att_states = sorted({a.state for a in record.attire if a.state != "unknown"})
@@ -328,7 +300,6 @@ class Stage1Runner:
         detector: InsightFaceDetector | None = None,
         fairface_classifier: FairFaceClassifier | None = None,
         body_scene_analyzer: BodySceneAnalyzer | None = None,
-        occluder_tracker: ForegroundOccluderTracker | None = None,
         auto_download_optional_models: bool = True,
     ) -> None:
         self.ws = workspace
@@ -337,7 +308,6 @@ class Stage1Runner:
         self._custom_detector = detector
         self._custom_fairface = fairface_classifier
         self._custom_body_analyzer = body_scene_analyzer
-        self._custom_occluder_tracker = occluder_tracker
         self._auto_download_optional = auto_download_optional_models
 
     def run(
@@ -387,17 +357,6 @@ class Stage1Runner:
                 enable_clothes=cfg.enable_clothes_annotations,
                 enable_attire=cfg.enable_attire_tags,
                 interval=cfg.scene_analysis_interval,
-                auto_download=auto_dl,
-            )
-
-        occluder_tracker = self._custom_occluder_tracker
-        if occluder_tracker is None and cfg.enable_occluder_tracking:
-            occluder_tracker = ForegroundOccluderTracker(
-                occluders_dir=self.ws.stage1_occluders_dir(project_id),
-                model_registry=self.registry,
-                device=self.device,
-                use_sam2=cfg.occluder_use_sam2 and auto_dl,
-                enable_xseg_prop_trigger=cfg.occluder_xseg_prop_trigger and not using_custom_stub,
                 auto_download=auto_dl,
             )
 
@@ -606,19 +565,6 @@ class Stage1Runner:
                     attire = []
                     scene_tags = []
 
-                # Foreground occluder discovery & SAM 2.1 ONNX crisp matte generation (V4.2)
-                face_occlusions = (
-                    occluder_tracker.detect_frame_occluders(
-                        frame_idx=fidx,
-                        frame_bgr=df.bgr,
-                        faces=frame_faces,
-                        body_parts=body_parts,
-                        clothes=clothes,
-                    )
-                    if occluder_tracker is not None and frame_faces
-                    else []
-                )
-
                 rec = FrameRecord(
                     frame_idx=fidx,
                     pts_sec=round(df.pts_sec, 4),
@@ -628,7 +574,6 @@ class Stage1Runner:
                     clothes=clothes,
                     attire=attire,
                     scene_tags=scene_tags,
-                    face_occlusions=face_occlusions,
                 )
                 chunk_records.append(rec)
                 if cfg.max_gap_bridge_frames > 0:
@@ -688,7 +633,6 @@ class Stage1Runner:
             chunk_paths = sorted(chunks_dir.glob("chunk_*.jsonl"))
             actual_total = max(processed_count, total_frames)
             edits = self.ws.load_edits(project_id)
-            occ_edits = self.ws.load_occluder_edits(project_id)
             index = build_tracks_index_from_chunks(
                 project_id=project_id,
                 chunk_paths=chunk_paths,
@@ -699,7 +643,6 @@ class Stage1Runner:
                 low_confidence_thresh=cfg.low_confidence_thresh,
                 edits=edits,
                 existing_thumbnails=thumb_rel_map,
-                occluder_edits=occ_edits,
             )
             self.ws.save_tracks_index(index)
 
@@ -772,16 +715,10 @@ def render_annotated_qa_video(
         raise RuntimeError("Stage 1 tracking data not found; run Stage 1 first.")
 
     edits = workspace.load_edits(project_id)
-    occ_edits = workspace.load_occluder_edits(project_id)
     resolver = TrackResolver(edits)
     records_by_frame: dict[int, FrameRecord] = {}
     for rec in iter_chunk_records(chunk_paths):
-        r_res = resolver.resolve_frame(rec, drop_ignored=True)
-        if occ_edits.overrides:
-            r_res = r_res.model_copy(
-                update={"face_occlusions": apply_occluder_edits_to_frame(r_res, occ_edits)}
-            )
-        records_by_frame[rec.frame_idx] = r_res
+        records_by_frame[rec.frame_idx] = resolver.resolve_frame(rec, drop_ignored=True)
 
     qa_out_chunk = workspace.stage1_qa_chunks_dir(project_id) / "qa_rebuilt_0000.mp4"
     total_frames = max(1, manifest.video.frame_count)

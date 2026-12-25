@@ -45,7 +45,7 @@ face-detection/
 │   │   ├── scratch.py                # Local NVMe scratchpad & AsyncDriveSyncer / S3 hook
 │   │   └── job_queue.py              # Atomic file-based JobQueue & worker heartbeats
 │   ├── models/
-│   │   └── registry.py               # 13 ONNX/MediaPipe models + DFL_PRETRAINED_SPECS + custom drop-in discovery
+│   │   └── registry.py               # 15 ONNX/MediaPipe models (incl. xseg_2/xseg_3) + DFL_PRETRAINED_SPECS + custom drop-in discovery
 │   ├── video/
 │   │   ├── reader.py                 # Streaming PyAV frame reader + bounded prefetch thread
 │   │   └── writer.py                 # 3-tier smart auto-encoder (PyAV NVENC -> FFmpeg NVENC -> multi-core libx264) + AsyncVideoWriter
@@ -88,7 +88,9 @@ s3://<bucket>/
 │   ├── segformer_b2_clothes.onnx     # 18-class ATR clothing parser
 │   ├── face_landmarker.task          # MediaPipe 478-pt 3D FaceMesh
 │   ├── bisenet_resnet_34.onnx        # 19-class semantic face parser
-│   ├── dfl_xseg.onnx                 # XSeg face occluder
+│   ├── dfl_xseg.onnx                 # XSeg v1 face occluder
+│   ├── xseg_2.onnx                   # XSeg v2 face occluder
+│   ├── xseg_3.onnx                   # XSeg v3 face occluder (default)
 │   ├── lama_fp32.onnx                # Big-LaMa jaw/neck inpainter
 │   ├── inswapper_128.onnx            # Fast Draft swapper
 │   └── dfl_pretrained/               # Pretrained WF base weights (224 / 256 / 320 / custom)
@@ -122,16 +124,17 @@ s3://<bucket>/
 
 ---
 
-## V4.2 Architecture — 3-Layer Foreground Occluder Holdout & Steep-Angle Tracking (Phases 25–28)
+## V4.2 / V4.3 Architecture — Steep-Angle Tracking & Sharp Traditional Dual-Edge Face Masking (Phases 25, 29–31)
 
 1. **Steep-Angle / Top-View Tracking (`face_pipeline/stage1/detector.py`, `tracker.py`, `steep_angle_bridge.py`, `stage2/dfm_swapper.py`):**
    - Pass 2.5 in `ReIDFaceTracker.update()` triggers `InsightFaceDetector.detect_in_roi_with_rotations()` strictly inside a `2.2×` zoomed crop around missing recently-active tracks (`0°`, `±20°`, `±35°`, lowered threshold `0.28`), mapping recovered bboxes/landmarks back to full-frame coordinates with zero cost on upright frames.
    - `bridge_steep_angle_gaps()` runs bidirectional Lucas-Kanade optical flow (`cv2.calcOpticalFlowPyrLK`) over compact 320px grayscale frames to bridge `1..12` frame drops within a single continuous shot (`interpolated=True`), strictly halting at `is_scene_cut=True`.
    - `DFMSwapperPlugin` stabilizes steep-angle affine fallbacks when MediaPipe 478-pt FaceLandmarker drops.
-2. **Stage 1 Foreground Occluder Discovery & SAM 2.1 ONNX Matting (`face_pipeline/stage1/sam2_matting.py`, `occluder_tracker.py`):**
-   - `ForegroundOccluderTracker` fuses three face-overlap triggers (21-pt MediaPipe Hands, SegFormer hair/glasses/accessories/arms, and `dfl_xseg.onnx` unknown-prop holes) and prompts `SAM2MatteSegmenter` (`sam2.1_hiera_small_encoder.onnx` + `sam2.1_hiera_small_decoder.onnx` via existing `onnxruntime-gpu`/CPU, with GrabCut/hull fallback) to save compact cropped 8-bit PNG alpha mattes under `stage1/occluders/<occluder_id>/fXXXXXX.png` synced via S3.
-   - Non-destructive `edits/occluder_edits.json` stores per-object `holdout_enabled`, labels, deletions, and interactive click-created SAM 2 occluder spans (`server/routes/occluders.py`).
-3. **Stage 2 3-Layer VFX Holdout Compositing (`face_pipeline/stage2/holdout_loader.py`, `vfx_compositor.py`, `pipeline.py`):**
-   - **Layer 1 (Greenscreen Removal):** `VFXCompositor.inpaint_occluded_crop()` runs `lama_fp32.onnx` over the dilated occluder region inside the aligned crop right before `.dfm` inference so foreground fingers/props never distort adjacent unoccluded features.
-   - **Layer 2 (Unrestricted Face Swap):** `build_crop_mask()` fills the tracked holdout area inside `xseg`/`bisenet` so the face blends seamlessly underneath (eliminating 11px Gaussian cutout halos & temporal smear), while LCT/SOT/LAB, directional relighting, sensor grain, and jaw inpainting strictly exclude `occ_alpha` from their masks/statistics.
-   - **Layer 3 (Crisp Top Holdout):** `apply_foreground_holdout()` runs *after* Laplacian/Poisson blending and `OpticalFlowTemporalStabilizer` to composite untouched original foreground pixels strictly on top (`1px` anti-aliased edge feather with solid core pinned to `1.0`).
+2. **Stage 2 Sharp Traditional Dual-Edge Masking & Hard Occlusion Clamp (`face_pipeline/stage2/blending.py`, `vfx_compositor.py`, `pipeline.py`):**
+   - **Native BGR Unblurred XSeg (`FaceCompositor.predict_raw_occluder`):** Passes native OpenCV BGR float32 `[0, 1]` directly to `xseg_3.onnx` (default), `xseg_2.onnx`, or `dfl_xseg.onnx` with zero 31px pre-blur and zero elliptical cropping.
+   - **Decoupled Dual Masks (`VFXCompositor.build_dual_masks`):**
+     - `outer_seam_mask`: Soft feathered outer cheek/jaw/forehead blend mask (`mask_erode_px`, `mask_blur_px`, `TemporalMaskSmoother`) for invisible skin transitions.
+     - `sharp_occ_keep_mask`: Crisp per-frame interior occlusion gate (`1.0` = visible face, `0.0` = hand/finger/hair/glasses/prop) fusing raw XSeg + single-pass BiSeNet `{6, 16, 17, 18}` via `_sharpen_occluder_gate(threshold, erode_px, edge_blur_px=0..5)` with **zero temporal smear** and solid occluded core pinned strictly to `0.0`.
+   - **Occluder-Excluded VFX & Hard Post-Pyramid / Post-Deflicker Clamp:** `stats_mask = outer_mask * occ_keep_crop` excludes hands/props from LCT/SOT color transfer, directional relighting, sensor grain, and LaMa jaw inpainting. After 5-level Laplacian/Poisson blending and after `OpticalFlowTemporalStabilizer` (`clamp_frame_with_occ_keep`), original frame pixels are hard-clamped onto `warped_occ_keep_roi == 0` so zero pyramid halo or deflicker drift ever touches hands/skin interactions.
+   - **Mask Debug Verification (`render_mask_debug_overlay`):** `Stage2Runner.render_sample_merge_previews()` writes `mask_fXXXXXX.png` alongside `compare_fXXXXXX.png`, surfaced via a **Compare | Mask Debug** toggle in `MergeTunerPanel.tsx`.
+   - *(The experimental V4.2 Stage 1 SAM 2 foreground-occluder tracker/routes/UI were cleanly retired in V4.3 while preserving 16-thread parallel S3 sync, Windows `os.replace()` retry, and Tailscale resilience.)*

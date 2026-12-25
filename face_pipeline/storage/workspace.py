@@ -17,7 +17,6 @@ logger = logging.getLogger(__name__)
 
 from .schemas import (
     ChunkCheckpoint,
-    OccluderEditFile,
     ProjectManifest,
     ProjectObservationsReport,
     ReferenceSetMeta,
@@ -144,9 +143,6 @@ class WorkspaceManager:
     def stage1_qa_chunks_dir(self, project_id: str) -> Path:
         return self.stage1_dir(project_id) / "qa_chunks"
 
-    def stage1_occluders_dir(self, project_id: str) -> Path:
-        return self.stage1_dir(project_id) / "occluders"
-
     def stage1_checkpoint_path(self, project_id: str) -> Path:
         return self.stage1_dir(project_id) / "checkpoint.json"
 
@@ -158,9 +154,6 @@ class WorkspaceManager:
 
     def edits_path(self, project_id: str) -> Path:
         return self.project_dir(project_id) / "edits" / "track_edits.json"
-
-    def occluder_edits_path(self, project_id: str) -> Path:
-        return self.project_dir(project_id) / "edits" / "occluder_edits.json"
 
     def facesets_dir(self, project_id: str) -> Path:
         return self.project_dir(project_id) / "facesets"
@@ -341,16 +334,6 @@ class WorkspaceManager:
     def save_edits(self, project_id: str, edits: TrackEditFile) -> None:
         edits.updated_at = utc_now_iso()
         atomic_write_json(self.edits_path(project_id), edits)
-
-    def load_occluder_edits(self, project_id: str) -> OccluderEditFile:
-        path = self.occluder_edits_path(project_id)
-        if not path.is_file():
-            return OccluderEditFile()
-        return read_json_model(path, OccluderEditFile)
-
-    def save_occluder_edits(self, project_id: str, edits: OccluderEditFile) -> None:
-        edits.updated_at = utc_now_iso()
-        atomic_write_json(self.occluder_edits_path(project_id), edits)
 
     def load_checkpoint(self, path: Path) -> ChunkCheckpoint | None:
         if not path.is_file():

@@ -9,9 +9,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from face_pipeline.dense.parser import BiSeNetFaceParser
+from face_pipeline.dense.parser import FACE_CORE_CLASSES, BiSeNetFaceParser
 from face_pipeline.stage2.blending import FaceCompositor, lab_color_transfer
-from face_pipeline.stage2.holdout_loader import apply_foreground_holdout
 from face_pipeline.stage2.inpainting import LaMaInpainter, compute_exposed_jaw_mask
 from face_pipeline.storage.schemas import VFXBlendConfig
 
@@ -307,6 +306,108 @@ def _shape_mask(mask: np.ndarray, erode_px: int, blur_px: int) -> np.ndarray:
     return np.clip(m, 0.0, 1.0).astype(np.float32)
 
 
+def _sharpen_occluder_gate(
+    raw_keep: np.ndarray,
+    *,
+    threshold: float = 0.50,
+    erode_px: int = 0,
+    edge_blur_px: int = 2,
+) -> np.ndarray:
+    """Turn raw `[0, 1]` occlusion probabilities into a crisp anti-aliased keep mask (`1`=face, `0`=hand/prop)."""
+    t = float(np.clip(threshold, 0.10, 0.90))
+    half_band = 0.08
+    lo = max(0.0, t - half_band)
+    hi = min(1.0, t + half_band)
+    m = np.clip((raw_keep.astype(np.float32) - lo) / max(1e-4, hi - lo), 0.0, 1.0)
+
+    if erode_px != 0:
+        k = abs(int(erode_px)) * 2 + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        if erode_px > 0:
+            # Positive erode_px shrinks swap area -> expands hand/object protection margin
+            m = cv2.erode(m, kernel, iterations=1)
+        else:
+            m = cv2.dilate(m, kernel, iterations=1)
+
+    blur = max(0, min(5, int(edge_blur_px)))
+    if blur > 0:
+        bk = blur * 2 + 1
+        # Keep solid occluded core (<= 0.02) pinned strictly to 0.0 so zero blur leaks onto hands
+        solid_occ = m <= 0.02
+        softened = cv2.GaussianBlur(m, (bk, bk), 0)
+        m = np.where(solid_occ, 0.0, softened).astype(np.float32)
+
+    return np.clip(m, 0.0, 1.0).astype(np.float32)
+
+
+def render_mask_debug_overlay(
+    orig_bgr: np.ndarray,
+    outer_mask_roi: np.ndarray,
+    occ_keep_roi: np.ndarray,
+    rx1: int,
+    ry1: int,
+    rx2: int,
+    ry2: int,
+    *,
+    max_width: int = 960,
+) -> np.ndarray:
+    """Render visual mask verification over `orig_bgr`: Green=Swapped Face, Red=Protected Hand/Occluder."""
+    out = orig_bgr.copy()
+    roi = out[ry1:ry2, rx1:rx2].astype(np.float32)
+    outer = np.clip(outer_mask_roi.astype(np.float32), 0.0, 1.0)
+    occ_keep = np.clip(occ_keep_roi.astype(np.float32), 0.0, 1.0)
+
+    active_swap = outer * occ_keep
+    protected_occ = outer * (1.0 - occ_keep)
+
+    # Green tint on swappable face pixels; bright crimson tint on protected interior occlusions
+    green = np.array([75.0, 225.0, 95.0], dtype=np.float32)
+    red = np.array([75.0, 55.0, 245.0], dtype=np.float32)
+    a_g = (active_swap * 0.34)[..., None]
+    a_r = (protected_occ * 0.62)[..., None]
+    tinted = roi * (1.0 - a_g) + green * a_g
+    tinted = tinted * (1.0 - a_r) + red * a_r
+    roi_u8 = np.clip(tinted, 0.0, 255.0).astype(np.uint8)
+
+    # Draw crisp red contour around protected hand/hair cutout inside the face
+    occ_bin = (protected_occ > 0.35).astype(np.uint8) * 255
+    contours, _ = cv2.findContours(occ_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if contours:
+        cv2.drawContours(roi_u8, contours, -1, (90, 80, 255), 2, lineType=cv2.LINE_AA)
+    out[ry1:ry2, rx1:rx2] = roi_u8
+
+    h, w = out.shape[:2]
+    if w > max_width:
+        scale = float(max_width) / float(w)
+        out = cv2.resize(out, (max_width, max(2, round(h * scale))), interpolation=cv2.INTER_AREA)
+
+    legend = "Mask Debug  |  Green: Swap Face  |  Red: Crisp Protected Occluder"
+    (tw, th), _ = cv2.getTextSize(legend, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 1)
+    cv2.rectangle(out, (8, 8), (tw + 24, th + 20), (16, 18, 26), -1)
+    cv2.putText(out, legend, (16, th + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 244, 255), 1, cv2.LINE_AA)
+    return out
+
+
+def clamp_frame_with_occ_keep(
+    frame_out: np.ndarray,
+    orig_bgr: np.ndarray,
+    prep: PreparedCompositeInput,
+) -> np.ndarray:
+    """Re-enforce hard occlusion clamp strictly after temporal deflicker so moving hands stay bit-exact."""
+    if prep.warped_occ_keep_roi is None:
+        return frame_out
+    if float(prep.warped_occ_keep_roi.min()) >= 0.995:
+        return frame_out
+    out = frame_out.copy()
+    k3 = np.clip(prep.warped_occ_keep_roi, 0.0, 1.0)[..., None]
+    roi_sw = out[prep.ry1 : prep.ry2, prep.rx1 : prep.rx2].astype(np.float32)
+    roi_or = orig_bgr[prep.ry1 : prep.ry2, prep.rx1 : prep.rx2].astype(np.float32)
+    out[prep.ry1 : prep.ry2, prep.rx1 : prep.rx2] = np.clip(
+        np.round(k3 * roi_sw + (1.0 - k3) * roi_or), 0.0, 255.0
+    ).astype(np.uint8)
+    return out
+
+
 @dataclass
 class PreparedCompositeInput:
     """Thread-safe payload handed from the GPU masking/inpainting stage to the parallel CPU VFX pool."""
@@ -314,8 +415,10 @@ class PreparedCompositeInput:
     swapped_crop_bgr: np.ndarray
     target_crop_bgr: np.ndarray
     crop_mask: np.ndarray
+    occ_keep_crop: np.ndarray
     stats_mask: np.ndarray
     bg_roi: np.ndarray
+    orig_roi_bgr: np.ndarray
     roi_inv_M: np.ndarray
     rx1: int
     ry1: int
@@ -323,6 +426,8 @@ class PreparedCompositeInput:
     ry2: int
     track_id: int
     frame_idx: int
+    warped_outer_roi: np.ndarray | None = None
+    warped_occ_keep_roi: np.ndarray | None = None
 
 
 class VFXCompositor:
@@ -357,77 +462,94 @@ class VFXCompositor:
             self.bisenet.load(providers, bisenet_path)
         if self.cfg.use_xseg_occluder and xseg_path and xseg_path.is_file():
             self.xseg.load_occluder(providers, xseg_path)
-        if (self.cfg.jaw_inpaint_enabled or self.cfg.pre_swap_occluder_inpaint) and lama_path and lama_path.is_file():
+        if self.cfg.jaw_inpaint_enabled and lama_path and lama_path.is_file():
             self.inpainter.load(providers, lama_path)
 
-    def inpaint_occluded_crop(
+    def build_dual_masks(
         self,
         target_crop_bgr: np.ndarray,
-        occ_crop_alpha: np.ndarray | None,
-    ) -> np.ndarray:
-        """Layer 1 pre-swap greenscreen removal: LaMa-inpaint occluded foreground region inside aligned crop."""
-        if not self.cfg.pre_swap_occluder_inpaint or occ_crop_alpha is None:
-            return target_crop_bgr
-        ch, cw = target_crop_bgr.shape[:2]
-        occ = np.clip(occ_crop_alpha.astype(np.float32), 0.0, 1.0)
-        if occ.shape[:2] != (ch, cw):
-            occ = cv2.resize(occ, (cw, ch), interpolation=cv2.INTER_LINEAR)
-        if float((occ > 0.25).sum()) < 16.0:
-            return target_crop_bgr
-        mask = (occ > 0.25).astype(np.float32)
-        dil = int(self.cfg.pre_swap_inpaint_dilate_px)
-        if dil > 0:
-            k = dil * 2 + 1
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-            mask = cv2.dilate(mask, kernel, iterations=1)
-        return self.inpainter.inpaint(target_crop_bgr, mask)
+        *,
+        pred_mask: np.ndarray | None = None,
+        track_id: int = 0,
+        frame_idx: int = 0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Build decoupled `(outer_seam_mask, sharp_occ_keep_mask)` in crop space.
+
+        - `outer_seam_mask`: soft feathered cheeks/jaw/forehead blend mask + temporal smoothing.
+        - `sharp_occ_keep_mask`: crisp `1-5px` anti-aliased interior occlusion gate (`1`=face, `0`=hand/hair/prop)
+          with ZERO 31px blur and ZERO temporal smear so moving fingers/skin contacts stay razor-sharp.
+        """
+        h, w = target_crop_bgr.shape[:2]
+
+        # Single BiSeNet pass feeds BOTH outer facial core and sharp hair/glasses/cloth exclusion
+        parsing = (
+            self.bisenet.parse(target_crop_bgr)
+            if (self.cfg.use_bisenet_parsing and self.bisenet.is_loaded)
+            else None
+        )
+        if parsing is not None:
+            outer_base = np.isin(parsing, list(FACE_CORE_CLASSES)).astype(np.float32)
+        else:
+            outer_base = np.zeros((h, w), dtype=np.float32)
+            cv2.ellipse(outer_base, (w // 2, int(h * 0.51)), (int(w * 0.40), int(h * 0.44)), 0, 0, 360, 1.0, -1)
+
+        if pred_mask is not None:
+            pm = pred_mask.astype(np.float32)
+            if pm.shape[:2] != (h, w):
+                pm = cv2.resize(pm, (w, h), interpolation=cv2.INTER_LINEAR)
+            outer_base = outer_base * np.clip(pm, 0.0, 1.0)
+
+        outer_shaped = _shape_mask(
+            outer_base, erode_px=self.cfg.mask_erode_px, blur_px=self.cfg.mask_blur_px
+        )
+        outer_mask = self.mask_smoother.smooth(track_id, frame_idx, outer_shaped)
+
+        # Sharp Interior Occlusion Gate (XSeg raw unblurred BGR + BiSeNet hair/glasses/cloth)
+        raw_occ_keep = np.ones((h, w), dtype=np.float32)
+        has_occ_signal = False
+        if self.cfg.use_xseg_occluder:
+            xseg_raw = self.xseg.predict_raw_occluder(target_crop_bgr)
+            if xseg_raw is not None:
+                if xseg_raw.shape[:2] != (h, w):
+                    xseg_raw = cv2.resize(xseg_raw, (w, h), interpolation=cv2.INTER_LINEAR)
+                raw_occ_keep = raw_occ_keep * np.clip(xseg_raw, 0.0, 1.0)
+                has_occ_signal = True
+
+        if parsing is not None:
+            # Hair(17), eyeglasses(6), clothing(16), hat(18) stay crisply in front
+            bisenet_occ = np.isin(parsing, [6, 16, 17, 18])
+            if np.any(bisenet_occ):
+                raw_occ_keep[bisenet_occ] = 0.0
+                has_occ_signal = True
+
+        if has_occ_signal:
+            occ_keep_mask = _sharpen_occluder_gate(
+                raw_occ_keep,
+                threshold=self.cfg.occluder_threshold,
+                erode_px=self.cfg.occluder_erode_px,
+                edge_blur_px=self.cfg.occluder_edge_blur_px,
+            )
+        else:
+            occ_keep_mask = raw_occ_keep
+
+        return outer_mask, occ_keep_mask
 
     def build_crop_mask(
         self,
         target_crop_bgr: np.ndarray,
         *,
         pred_mask: np.ndarray | None = None,
-        occ_crop_alpha: np.ndarray | None = None,
         track_id: int = 0,
         frame_idx: int = 0,
     ) -> np.ndarray:
-        h, w = target_crop_bgr.shape[:2]
-        xseg_m = self.xseg.build_soft_mask(target_crop_bgr) if self.cfg.use_xseg_occluder else None
-
-        # When V4.2 foreground holdout is active, fill the tracked occluder region inside xseg/base
-        # so the swapped face renders unrestricted underneath without blurry 11px cutout halos.
-        holdout_crop = None
-        if self.cfg.foreground_holdout_enabled and occ_crop_alpha is not None and float(occ_crop_alpha.max()) > 0.05:
-            holdout_crop = np.clip(occ_crop_alpha.astype(np.float32), 0.0, 1.0)
-            if holdout_crop.shape[:2] != (h, w):
-                holdout_crop = cv2.resize(holdout_crop, (w, h), interpolation=cv2.INTER_LINEAR)
-            if xseg_m is not None:
-                xseg_m = np.maximum(xseg_m, holdout_crop)
-
-        if self.cfg.use_bisenet_parsing and self.bisenet.is_loaded:
-            base = self.bisenet.build_semantic_face_mask(
-                target_crop_bgr,
-                xseg_mask=xseg_m,
-                exclude_hair=True,
-                exclude_glasses=True,
-                blur_px=3,
-            )
-            if holdout_crop is not None:
-                base = np.maximum(base, holdout_crop)
-        elif xseg_m is not None:
-            base = xseg_m
-        else:
-            base = np.zeros((h, w), dtype=np.float32)
-            cv2.ellipse(base, (w // 2, int(h * 0.51)), (int(w * 0.40), int(h * 0.44)), 0, 0, 360, 1.0, -1)
-
-        if pred_mask is not None:
-            pm = pred_mask.astype(np.float32)
-            if pm.shape[:2] != (h, w):
-                pm = cv2.resize(pm, (w, h), interpolation=cv2.INTER_LINEAR)
-            base = base * np.clip(pm, 0.0, 1.0)
-
-        shaped = _shape_mask(base, erode_px=self.cfg.mask_erode_px, blur_px=self.cfg.mask_blur_px)
-        return self.mask_smoother.smooth(track_id, frame_idx, shaped)
+        """Return effective combined crop mask (`outer_seam_mask * sharp_occ_keep_mask`)."""
+        outer_mask, occ_keep_mask = self.build_dual_masks(
+            target_crop_bgr,
+            pred_mask=pred_mask,
+            track_id=track_id,
+            frame_idx=frame_idx,
+        )
+        return np.clip(outer_mask * occ_keep_mask, 0.0, 1.0).astype(np.float32)
 
     def prepare_gpu_stage(
         self,
@@ -438,11 +560,10 @@ class VFXCompositor:
         *,
         pred_mask: np.ndarray | None = None,
         target_mask: np.ndarray | None = None,
-        occ_full_alpha: np.ndarray | None = None,
         track_id: int = 0,
         frame_idx: int = 0,
     ) -> PreparedCompositeInput | None:
-        """Run GPU-bound semantic/occlusion masking and LaMa jaw inpainting on the main GPU thread.
+        """Run GPU-bound dual-edge masking and LaMa jaw inpainting on the main GPU thread.
 
         Returns a self-contained `PreparedCompositeInput` safe for GIL-free parallel CPU VFX blending.
         """
@@ -450,32 +571,17 @@ class VFXCompositor:
         if swapped_crop_bgr.shape[:2] != (ch, cw):
             swapped_crop_bgr = cv2.resize(swapped_crop_bgr, (cw, ch), interpolation=cv2.INTER_CUBIC)
 
-        occ_crop_alpha: np.ndarray | None = None
-        if self.cfg.foreground_holdout_enabled and occ_full_alpha is not None and float(occ_full_alpha.max()) > 1e-3:
-            occ_crop_alpha = cv2.warpAffine(
-                np.clip(occ_full_alpha.astype(np.float32), 0.0, 1.0),
-                np.asarray(affine_matrix, dtype=np.float32),
-                (cw, ch),
-                flags=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_CONSTANT,
-                borderValue=0.0,
-            )
-
-        crop_mask = self.build_crop_mask(
+        outer_mask, occ_keep_crop = self.build_dual_masks(
             target_crop_bgr,
             pred_mask=pred_mask,
-            occ_crop_alpha=occ_crop_alpha,
             track_id=track_id,
             frame_idx=frame_idx,
         )
 
-        # Exclude foreground occluder pixels from LCT/SOT color transfer, relighting & sensor grain stats
-        if occ_crop_alpha is not None:
-            stats_mask = np.clip(crop_mask * (1.0 - occ_crop_alpha), 0.0, 1.0).astype(np.float32)
-            if float((stats_mask > 0.2).sum()) < 32.0:
-                stats_mask = crop_mask
-        else:
-            stats_mask = crop_mask
+        # Exclude occluded hand/hair/prop pixels from LCT/SOT color transfer, relighting & grain stats
+        stats_mask = np.clip(outer_mask * occ_keep_crop, 0.0, 1.0).astype(np.float32)
+        if float((stats_mask > 0.2).sum()) < 32.0:
+            stats_mask = outer_mask
 
         fh, fw = frame_bgr.shape[:2]
         inv_M = cv2.invertAffineTransform(np.asarray(affine_matrix, dtype=np.float32))
@@ -494,7 +600,28 @@ class VFXCompositor:
         roi_inv_M[1, 2] -= ry1
         rw, rh = rx2 - rx1, ry2 - ry1
 
-        bg_roi = frame_bgr[ry1:ry2, rx1:rx2].copy()
+        orig_roi_bgr = frame_bgr[ry1:ry2, rx1:rx2].copy()
+        bg_roi = orig_roi_bgr.copy()
+
+        warped_outer_roi = cv2.warpAffine(
+            outer_mask,
+            roi_inv_M,
+            (rw, rh),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0.0,
+        )
+        # Warp sharp occlusion gate with borderValue=1.0 outside crop so non-crop background stays untouched
+        warped_occ_keep_roi = cv2.warpAffine(
+            occ_keep_crop,
+            roi_inv_M,
+            (rw, rh),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=1.0,
+        )
+        # Re-pin any hard occluded interior pixels cleanly to 0.0 after affine resampling
+        warped_occ_keep_roi = np.where(warped_occ_keep_roi < 0.04, 0.0, warped_occ_keep_roi).astype(np.float32)
 
         # LaMa Neural Jaw/Neck Silhouette Inpainting runs on GPU stage before handing off to CPU VFX workers
         if self.cfg.jaw_inpaint_enabled and target_mask is not None and pred_mask is not None:
@@ -514,19 +641,19 @@ class VFXCompositor:
                     borderMode=cv2.BORDER_CONSTANT,
                     borderValue=0.0,
                 )
-                # Never alter foreground occluders during jaw clean-plate inpainting
-                if self.cfg.foreground_holdout_enabled and occ_full_alpha is not None:
-                    occ_roi = np.clip(occ_full_alpha[ry1:ry2, rx1:rx2].astype(np.float32), 0.0, 1.0)
-                    warped_exposed = warped_exposed * (1.0 - occ_roi)
+                # Never alter foreground hands/hair near the jawline during jaw inpainting
+                warped_exposed = warped_exposed * warped_occ_keep_roi
                 if float((warped_exposed > 0.25).sum()) >= 16.0:
                     bg_roi = self.inpainter.inpaint(bg_roi, warped_exposed)
 
         return PreparedCompositeInput(
             swapped_crop_bgr=swapped_crop_bgr,
             target_crop_bgr=target_crop_bgr,
-            crop_mask=crop_mask,
+            crop_mask=outer_mask,
+            occ_keep_crop=occ_keep_crop,
             stats_mask=stats_mask,
             bg_roi=bg_roi,
+            orig_roi_bgr=orig_roi_bgr,
             roi_inv_M=roi_inv_M,
             rx1=rx1,
             ry1=ry1,
@@ -534,6 +661,8 @@ class VFXCompositor:
             ry2=ry2,
             track_id=track_id,
             frame_idx=frame_idx,
+            warped_outer_roi=warped_outer_roi,
+            warped_occ_keep_roi=warped_occ_keep_roi,
         )
 
     def composite_cpu_stage(self, prep: PreparedCompositeInput) -> tuple[int, int, int, int, np.ndarray]:
@@ -567,13 +696,23 @@ class VFXCompositor:
         warped_face = cv2.warpAffine(
             styled, prep.roi_inv_M, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101
         )
-        warped_mask = cv2.warpAffine(
-            prep.crop_mask,
-            prep.roi_inv_M,
-            (rw, rh),
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0.0,
+        warped_outer = (
+            prep.warped_outer_roi
+            if prep.warped_outer_roi is not None
+            else cv2.warpAffine(
+                prep.crop_mask,
+                prep.roi_inv_M,
+                (rw, rh),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0.0,
+            )
+        )
+        warped_occ_keep = prep.warped_occ_keep_roi
+        warped_mask = (
+            np.clip(warped_outer * warped_occ_keep, 0.0, 1.0).astype(np.float32)
+            if warped_occ_keep is not None
+            else warped_outer
         )
 
         if self.cfg.blend_mode == "laplacian":
@@ -584,6 +723,15 @@ class VFXCompositor:
             alpha = np.clip(warped_mask, 0.0, 1.0)[..., None]
             blended_roi = np.clip(
                 alpha * warped_face.astype(np.float32) + (1.0 - alpha) * prep.bg_roi.astype(np.float32),
+                0.0,
+                255.0,
+            ).astype(np.uint8)
+
+        # V4.3 Hard Occlusion Clamp: eliminate all 5-level Laplacian / 17px outer-envelope bleed onto hands/hair
+        if warped_occ_keep is not None and float(warped_occ_keep.min()) < 0.995:
+            k3 = np.clip(warped_occ_keep, 0.0, 1.0)[..., None]
+            blended_roi = np.clip(
+                np.round(k3 * blended_roi.astype(np.float32) + (1.0 - k3) * prep.orig_roi_bgr.astype(np.float32)),
                 0.0,
                 255.0,
             ).astype(np.uint8)
@@ -599,12 +747,10 @@ class VFXCompositor:
         *,
         pred_mask: np.ndarray | None = None,
         target_mask: np.ndarray | None = None,
-        occ_full_alpha: np.ndarray | None = None,
-        apply_holdout: bool = True,
         track_id: int = 0,
         frame_idx: int = 0,
     ) -> np.ndarray:
-        """Apply VFX color/relighting/grain in crop space, warp onto tight ROI, blend, and paste holdout on top."""
+        """Apply VFX color/relighting/grain in crop space, warp onto tight ROI, blend, and hard-clamp occluders."""
         prep = self.prepare_gpu_stage(
             frame_bgr,
             swapped_crop_bgr,
@@ -612,7 +758,6 @@ class VFXCompositor:
             affine_matrix,
             pred_mask=pred_mask,
             target_mask=target_mask,
-            occ_full_alpha=occ_full_alpha,
             track_id=track_id,
             frame_idx=frame_idx,
         )
@@ -621,11 +766,4 @@ class VFXCompositor:
         rx1, ry1, rx2, ry2, blended_roi = self.composite_cpu_stage(prep)
         out = frame_bgr.copy()
         out[ry1:ry2, rx1:rx2] = blended_roi
-        if apply_holdout and self.cfg.foreground_holdout_enabled and occ_full_alpha is not None:
-            out = apply_foreground_holdout(
-                out,
-                frame_bgr,
-                occ_full_alpha,
-                edge_feather_px=self.cfg.foreground_edge_feather_px,
-            )
         return out

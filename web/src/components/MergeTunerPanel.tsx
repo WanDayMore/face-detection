@@ -62,6 +62,7 @@ export function MergeTunerPanel({
   const [target, setTarget] = useState<JobTarget>(awsOnline ? "aws" : "local");
   const [previews, setPreviews] = useState<MergePreviewItem[]>([]);
   const [activeIdx, setActiveIdx] = useState(0);
+  const [previewMode, setPreviewMode] = useState<"compare" | "mask_debug">("compare");
   const [previewBusy, setPreviewBusy] = useState(false);
   const [renderBusy, setRenderBusy] = useState(false);
   const [cacheBust, setCacheBust] = useState(0);
@@ -167,6 +168,13 @@ export function MergeTunerPanel({
   };
 
   const currentPreview = previews[activeIdx] ?? null;
+  const hasMaskDebug = Boolean(currentPreview?.mask_debug_rel_path);
+  const showingMaskDebug = previewMode === "mask_debug" && hasMaskDebug;
+  const currentPreviewSrc = currentPreview
+    ? showingMaskDebug && currentPreview.mask_debug_rel_path
+      ? currentPreview.mask_debug_rel_path
+      : currentPreview.compare_rel_path
+    : null;
 
   return (
     <div className="space-y-3">
@@ -211,45 +219,86 @@ export function MergeTunerPanel({
 
       {/* 6-Frame Before/After Sample Viewer */}
       <section className="bg-studio-card border border-studio-border rounded-lg p-3 space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <Eye className="w-4 h-4 text-sky-400" />
             <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-200">
               Sample-Frame Merge Viewer ({previews.length} frames)
             </h3>
           </div>
-          {previews.length > 1 && (
-            <div className="inline-flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setActiveIdx((i) => (i - 1 + previews.length) % previews.length)}
-                className="p-1 rounded bg-studio-bg hover:bg-slate-800 border border-studio-border text-slate-200"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-              <span className="text-[11px] font-mono text-slate-300 px-1">
-                {activeIdx + 1}/{previews.length}
-              </span>
-              <button
-                type="button"
-                onClick={() => setActiveIdx((i) => (i + 1) % previews.length)}
-                className="p-1 rounded bg-studio-bg hover:bg-slate-800 border border-studio-border text-slate-200"
-              >
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
+          <div className="flex items-center gap-1.5">
+            {currentPreview && (
+              <div className="inline-flex rounded-md bg-studio-bg p-0.5 border border-studio-border text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => setPreviewMode("compare")}
+                  className={`px-2 py-0.5 rounded font-medium transition ${
+                    !showingMaskDebug
+                      ? "bg-sky-500 text-slate-950"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  Compare
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasMaskDebug}
+                  title={
+                    hasMaskDebug
+                      ? "Inspect green swap region vs crisp red protected occluder cutouts"
+                      : "Re-render 6-frame preview to generate mask debug overlays"
+                  }
+                  onClick={() => setPreviewMode("mask_debug")}
+                  className={`px-2 py-0.5 rounded font-medium transition disabled:opacity-40 ${
+                    showingMaskDebug
+                      ? "bg-rose-500 text-slate-950"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  Mask Debug
+                </button>
+              </div>
+            )}
+            {previews.length > 1 && (
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setActiveIdx((i) => (i - 1 + previews.length) % previews.length)}
+                  className="p-1 rounded bg-studio-bg hover:bg-slate-800 border border-studio-border text-slate-200"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <span className="text-[11px] font-mono text-slate-300 px-1">
+                  {activeIdx + 1}/{previews.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveIdx((i) => (i + 1) % previews.length)}
+                  className="p-1 rounded bg-studio-bg hover:bg-slate-800 border border-studio-border text-slate-200"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
-        {currentPreview ? (
+        {currentPreview && currentPreviewSrc ? (
           <div className="space-y-1.5">
             <img
-              src={`${api.assetUrl(project.project_id, currentPreview.compare_rel_path)}?v=${cacheBust}`}
-              alt={`Merge preview frame ${currentPreview.frame_idx}`}
+              src={`${api.assetUrl(project.project_id, currentPreviewSrc)}?v=${cacheBust}`}
+              alt={
+                showingMaskDebug
+                  ? `Mask debug overlay frame ${currentPreview.frame_idx}`
+                  : `Merge preview frame ${currentPreview.frame_idx}`
+              }
               className="w-full rounded-md border border-studio-border bg-black"
             />
             <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
-              <span>Frame #{currentPreview.frame_idx}</span>
+              <span>
+                Frame #{currentPreview.frame_idx}
+                {showingMaskDebug ? " · Green=Swap / Red=Protected Occluder" : ""}
+              </span>
               {currentPreview.pts_sec !== undefined && <span>{currentPreview.pts_sec.toFixed(2)}s</span>}
             </div>
           </div>
@@ -352,73 +401,123 @@ export function MergeTunerPanel({
             />
           </label>
 
-          {/* V4.2 3-Layer Foreground Holdout Paste-Back ("Greenscreen -> Swap -> Crisp Top Layer") */}
-          <div className="bg-fuchsia-950/20 border border-fuchsia-500/30 rounded-md p-2.5 space-y-2">
+          {/* V4.3 Sharp Dual-Edge Occlusion & Skin-Interaction Masking */}
+          <div className="bg-emerald-950/20 border border-emerald-500/30 rounded-md p-2.5 space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <label className="inline-flex items-center gap-1.5 text-fuchsia-100 font-semibold cursor-pointer">
+              <span className="text-emerald-200 font-semibold">
+                Sharp Occlusion &amp; Skin-Interaction Masking (V4.3)
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-mono text-emerald-200">
+                Hard Clamp ON
+              </span>
+            </div>
+
+            <div className="flex flex-wrap gap-3">
+              <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={vfx.foreground_holdout_enabled}
-                  onChange={(e) => setVfx((p) => ({ ...p, foreground_holdout_enabled: e.target.checked }))}
-                  className="accent-fuchsia-400"
+                  checked={vfx.use_xseg_occluder}
+                  onChange={(e) => setVfx((p) => ({ ...p, use_xseg_occluder: e.target.checked }))}
+                  className="accent-emerald-400"
                 />
-                <span>Foreground Holdout Layer (Crisp Paste-Back on Top)</span>
+                <span>XSeg Occlusion</span>
               </label>
-              {(index?.occluders?.filter((o) => o.holdout_enabled).length ?? 0) > 0 && (
-                <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/20 border border-fuchsia-400/40 text-[10px] font-mono text-fuchsia-200">
-                  {index!.occluders!.filter((o) => o.holdout_enabled).length} tracked
-                </span>
-              )}
+              <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={vfx.use_bisenet_parsing}
+                  onChange={(e) => setVfx((p) => ({ ...p, use_bisenet_parsing: e.target.checked }))}
+                  className="accent-emerald-400"
+                />
+                <span>BiSeNet Hair &amp; Glasses</span>
+              </label>
             </div>
-            {vfx.foreground_holdout_enabled && (
-              <div className="space-y-1.5 pl-1">
-                <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={vfx.pre_swap_occluder_inpaint}
-                    onChange={(e) => setVfx((p) => ({ ...p, pre_swap_occluder_inpaint: e.target.checked }))}
-                    className="accent-fuchsia-400"
-                  />
-                  <span>Pre-Swap Greenscreen Removal (LaMa Crop Inpaint)</span>
-                </label>
+
+            {(vfx.use_xseg_occluder || vfx.use_bisenet_parsing) && (
+              <div className="space-y-2 pt-0.5">
+                {vfx.use_xseg_occluder && (
+                  <label className="block space-y-1">
+                    <span className="text-slate-400">XSeg Occlusion Model</span>
+                    <select
+                      value={vfx.xseg_model}
+                      onChange={(e) =>
+                        setVfx((p) => ({
+                          ...p,
+                          xseg_model: e.target.value as VFXBlendConfig["xseg_model"],
+                        }))
+                      }
+                      className="w-full bg-studio-bg border border-studio-border rounded px-2 py-1 text-xs text-slate-100"
+                    >
+                      <option value="xseg_3">XSeg v3 (Recommended — Crisp Hands/Fingers)</option>
+                      <option value="xseg_2">XSeg v2 (Balanced)</option>
+                      <option value="dfl_xseg">DFL XSeg v1 (Classic)</option>
+                    </select>
+                  </label>
+                )}
+
                 <div className="grid grid-cols-2 gap-2.5">
                   <label className="block space-y-0.5">
-                    <div className="flex justify-between text-slate-400">
-                      <span>Holdout Edge Feather</span>
-                      <span className="font-mono text-fuchsia-200">{vfx.foreground_edge_feather_px}px</span>
+                    <div className="flex justify-between text-slate-300">
+                      <span>Occluder Edge Blur</span>
+                      <span className="font-mono text-emerald-200">
+                        {vfx.occluder_edge_blur_px === 0 ? "0px (Razor)" : `${vfx.occluder_edge_blur_px}px`}
+                      </span>
                     </div>
                     <input
                       type="range"
                       min={0}
                       max={5}
                       step={1}
-                      value={vfx.foreground_edge_feather_px}
+                      value={vfx.occluder_edge_blur_px}
                       onChange={(e) =>
-                        setVfx((p) => ({ ...p, foreground_edge_feather_px: Number(e.target.value) }))
+                        setVfx((p) => ({ ...p, occluder_edge_blur_px: Number(e.target.value) }))
                       }
-                      className="w-full accent-fuchsia-400"
+                      className="w-full accent-emerald-400"
                     />
                   </label>
                   <label className="block space-y-0.5">
-                    <div className="flex justify-between text-slate-400">
-                      <span>Pre-Swap Inpaint Margin</span>
-                      <span className="font-mono text-fuchsia-200">{vfx.pre_swap_inpaint_dilate_px}px</span>
+                    <div className="flex justify-between text-slate-300">
+                      <span>Hand / Occluder Margin</span>
+                      <span className="font-mono text-emerald-200">
+                        {vfx.occluder_erode_px > 0 ? `+${vfx.occluder_erode_px}px` : `${vfx.occluder_erode_px}px`}
+                      </span>
                     </div>
                     <input
                       type="range"
-                      min={0}
-                      max={16}
+                      min={-12}
+                      max={12}
                       step={1}
-                      value={vfx.pre_swap_inpaint_dilate_px}
+                      value={vfx.occluder_erode_px}
                       onChange={(e) =>
-                        setVfx((p) => ({ ...p, pre_swap_inpaint_dilate_px: Number(e.target.value) }))
+                        setVfx((p) => ({ ...p, occluder_erode_px: Number(e.target.value) }))
                       }
-                      className="w-full accent-fuchsia-400"
+                      className="w-full accent-emerald-400"
                     />
                   </label>
                 </div>
+
+                {vfx.use_xseg_occluder && (
+                  <label className="block space-y-0.5">
+                    <div className="flex justify-between text-slate-300">
+                      <span>Occluder Cutout Threshold</span>
+                      <span className="font-mono text-emerald-200">{vfx.occluder_threshold.toFixed(2)}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={0.9}
+                      step={0.05}
+                      value={vfx.occluder_threshold}
+                      onChange={(e) =>
+                        setVfx((p) => ({ ...p, occluder_threshold: Number(e.target.value) }))
+                      }
+                      className="w-full accent-emerald-400"
+                    />
+                  </label>
+                )}
+
                 <p className="text-[10px] text-slate-400 leading-snug">
-                  Lifts hands/props before swapping, blends the face unrestricted underneath, and composites original crisp foreground pixels back on top. Occluded frames are auto-included in the 6-frame preview.
+                  Keeps soft 5-level Laplacian blending on the outer cheek/jaw seam while hands, fingers, hair &amp; glasses cut cleanly with zero temporal smear and hard-clamped original pixels. Toggle <strong className="text-slate-200">Mask Debug</strong> above to verify.
                 </p>
               </div>
             )}
@@ -551,27 +650,6 @@ export function MergeTunerPanel({
                 onChange={(e) => setVfx((p) => ({ ...p, codeformer_strength: Number(e.target.value) }))}
                 className="w-full accent-amber-400"
               />
-            </label>
-          </div>
-
-          <div className="flex flex-wrap gap-3 pt-1">
-            <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={vfx.use_bisenet_parsing}
-                onChange={(e) => setVfx((p) => ({ ...p, use_bisenet_parsing: e.target.checked }))}
-                className="accent-emerald-400"
-              />
-              <span>BiSeNet Hair &amp; Glasses Exclusion</span>
-            </label>
-            <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={vfx.use_xseg_occluder}
-                onChange={(e) => setVfx((p) => ({ ...p, use_xseg_occluder: e.target.checked }))}
-                className="accent-emerald-400"
-              />
-              <span>XSeg Occlusion</span>
             </label>
           </div>
         </div>

@@ -53,9 +53,6 @@ export interface Stage1Config {
   qa_draw_attire_hud?: boolean;
   enable_steep_angle_rescue?: boolean;
   max_gap_bridge_frames?: number;
-  enable_occluder_tracking?: boolean;
-  occluder_use_sam2?: boolean;
-  qa_draw_occluders?: boolean;
 }
 
 export interface Stage2Config {
@@ -157,45 +154,6 @@ export interface AttireObservation {
   covered_regions: string[];
 }
 
-export interface FaceOcclusionAnnotation {
-  occluder_id: string;
-  kind: string;
-  label: string;
-  bbox: [number, number, number, number];
-  matte_bbox: number[];
-  matte_rel_path: string;
-  target_track_ids: number[];
-  overlap_ratio: number;
-  score: number;
-  holdout_enabled: boolean;
-  source: "auto" | "manual";
-}
-
-export interface OccluderTrackSummary {
-  occluder_id: string;
-  kind: string;
-  label: string;
-  source: "auto" | "manual";
-  holdout_enabled: boolean;
-  target_track_ids: number[];
-  frame_count: number;
-  best_frame: number;
-  max_overlap_ratio: number;
-  sample_matte_rel_path: string | null;
-  spans: TrackSpan[];
-}
-
-export interface SegmentOccluderResponse {
-  occluder_id: string;
-  frame_idx: number;
-  matte_rel_path: string;
-  matte_bbox: number[];
-  score: number;
-  frames_segmented: number;
-  saved: boolean;
-  occluders: OccluderTrackSummary[];
-}
-
 export interface FrameDetection {
   track_id: number;
   bbox: [number, number, number, number];
@@ -218,7 +176,6 @@ export interface FrameRecord {
   clothes?: ClothingAnnotation[];
   attire?: AttireObservation[];
   scene_tags?: string[];
-  face_occlusions?: FaceOcclusionAnnotation[];
 }
 
 export interface TrackSpan {
@@ -293,7 +250,6 @@ export interface ProjectObservationsReport {
   scene_wardrobe: ClothingSummaryStat[];
   scene_body_parts: BodyPartSummaryStat[];
   tag_index: TagOccurrenceSpan[];
-  occluders?: OccluderTrackSummary[];
   updated_at: string;
 }
 
@@ -327,8 +283,7 @@ export interface WarningMarker {
     | "scene_cut_handoff"
     | "overlap"
     | "track_birth"
-    | "steep_angle_bridge"
-    | "occluder_overlap";
+    | "steep_angle_bridge";
   track_ids: number[];
   score: number | null;
   message: string;
@@ -343,7 +298,6 @@ export interface TracksIndex {
   chunk_files: string[];
   tracks: TrackSummary[];
   warnings: WarningMarker[];
-  occluders?: OccluderTrackSummary[];
   updated_at: string;
 }
 
@@ -508,6 +462,10 @@ export interface VFXBlendConfig {
   mask_blur_px: number;
   use_bisenet_parsing: boolean;
   use_xseg_occluder: boolean;
+  xseg_model: "dfl_xseg" | "xseg_2" | "xseg_3";
+  occluder_threshold: number;
+  occluder_erode_px: number;
+  occluder_edge_blur_px: number;
   jaw_inpaint_enabled: boolean;
   jaw_inpaint_dilate_px: number;
   grain_match_strength: number;
@@ -515,10 +473,6 @@ export interface VFXBlendConfig {
   temporal_deflicker_strength: number;
   temporal_color_stabilize: number;
   codeformer_strength: number;
-  foreground_holdout_enabled: boolean;
-  pre_swap_occluder_inpaint: boolean;
-  pre_swap_inpaint_dilate_px: number;
-  foreground_edge_feather_px: number;
 }
 
 export type TrainingPresetName = "dfl_wf_224_fast" | "dfl_wf_256_rtm" | "dfl_wf_320_cinema";
@@ -642,6 +596,7 @@ export interface MergePreviewItem {
   pts_sec?: number;
   swapped_rel_path: string | null;
   compare_rel_path: string;
+  mask_debug_rel_path?: string | null;
 }
 
 // --- V4 Ephemeral AWS EC2 + S3 + Tailscale Types ---

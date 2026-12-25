@@ -95,8 +95,37 @@ class FaceCompositor:
                 self._occ_size = int(dims[0])
         return True
 
+    def predict_raw_occluder(self, target_crop_bgr: np.ndarray) -> np.ndarray | None:
+        """Predict raw unblurred `[0, 1]` XSeg occlusion probability map (`1.0` = visible face, `0.0` = occluder).
+
+        Uses native OpenCV BGR float32 `[0, 1]` matching FaceFusion/DeepFaceLab XSeg training convention
+        and deliberately skips elliptical cropping and Gaussian blurring so callers can enforce crisp edges.
+        """
+        if self._occluder_session is None:
+            return None
+        h, w = target_crop_bgr.shape[:2]
+        try:
+            inp = cv2.resize(target_crop_bgr, (self._occ_size, self._occ_size), interpolation=cv2.INTER_AREA)
+            bgr_f = inp.astype(np.float32) * (1.0 / 255.0)
+            expected_shape = self._occluder_session.get_inputs()[0].shape
+            if len(expected_shape) == 4 and expected_shape[1] == 3 and expected_shape[3] != 3:
+                tensor = np.transpose(bgr_f, (2, 0, 1))[None, ...]
+            else:
+                tensor = bgr_f[None, ...]
+            pred = self._occluder_session.run(None, {self._occ_input_name: np.ascontiguousarray(tensor)})[0]
+            occ = np.squeeze(pred).astype(np.float32)
+            if occ.ndim == 3:
+                occ = occ[0] if occ.shape[0] <= 3 else occ[:, :, 0]
+            occ = np.clip(occ, 0.0, 1.0)
+            if occ.shape != (h, w):
+                occ = cv2.resize(occ, (w, h), interpolation=cv2.INTER_LINEAR)
+            return occ.astype(np.float32)
+        except (RuntimeError, ValueError, cv2.error) as exc:
+            logger.warning("Occlusion model inference failed; skipping XSeg mask: %s", exc)
+            return None
+
     def build_soft_mask(self, target_crop_bgr: np.ndarray) -> np.ndarray:
-        """Compute float32 mask in [0, 1] of shape (H, W) for aligned crop."""
+        """Compute float32 mask in [0, 1] of shape (H, W) for V1 single-stage feathered compositing."""
         h, w = target_crop_bgr.shape[:2]
 
         # Base feathered inner-face ellipse avoids hard rectangular borders
@@ -112,24 +141,9 @@ class FaceCompositor:
             thickness=-1,
         )
 
-        if self._occluder_session is not None:
-            try:
-                inp = cv2.resize(target_crop_bgr, (self._occ_size, self._occ_size), interpolation=cv2.INTER_AREA)
-                rgb = cv2.cvtColor(inp, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-                expected_shape = self._occluder_session.get_inputs()[0].shape
-                if len(expected_shape) == 4 and expected_shape[1] == 3:
-                    tensor = np.transpose(rgb, (2, 0, 1))[None, ...]
-                else:
-                    tensor = rgb[None, ...]
-                pred = self._occluder_session.run(None, {self._occ_input_name: tensor})[0]
-                occ = np.squeeze(pred).astype(np.float32)
-                if occ.ndim == 3:
-                    occ = occ[0] if occ.shape[0] <= 3 else occ[:, :, 0]
-                occ = np.clip(occ, 0.0, 1.0)
-                occ = cv2.resize(occ, (w, h), interpolation=cv2.INTER_LINEAR)
-                base_mask = base_mask * occ
-            except (RuntimeError, ValueError, cv2.error) as exc:
-                logger.warning("Occlusion model inference failed; using fallback mask: %s", exc)
+        occ = self.predict_raw_occluder(target_crop_bgr)
+        if occ is not None:
+            base_mask = base_mask * occ
 
         k = max(3, round(min(h, w) * self.mask_feather_ratio) | 1)
         soft = cv2.GaussianBlur(base_mask, (k, k), 0)

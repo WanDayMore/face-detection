@@ -495,5 +495,4 @@ def build_observations_report_from_chunks(
         scene_wardrobe=_compile_cloth_list(scene_cloth_frames, denom_total),
         scene_body_parts=_compile_body_list(scene_body_frames, denom_total),
         tag_index=tag_index,
-        occluders=list(tracks_index.occluders),
     )

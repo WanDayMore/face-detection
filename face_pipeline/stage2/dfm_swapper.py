@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
 
 import cv2
@@ -131,7 +130,6 @@ class DFMSwapperPlugin(BaseFaceSwapper):
         identity: PreparedIdentity,
         *,
         track_id: int | None = None,
-        pre_swap_crop_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
     ) -> SwapperResult:
         if self._session is None:
             raise RuntimeError("DFMSwapperPlugin.load() must be called before swap_face().")
@@ -167,11 +165,8 @@ class DFMSwapperPlugin(BaseFaceSwapper):
                     )
                 self._last_affine_by_track[track_id] = M.copy()
 
-        # Optional V4.2 Layer 1 pre-swap "greenscreen" occluder removal (LaMa crop inpainting)
-        infer_crop = pre_swap_crop_fn(target_crop, M) if pre_swap_crop_fn is not None else target_crop
-
         # DeepFaceLab / DeepFaceLive .dfm models operate on BGR float32 [0, 1]
-        inp = infer_crop.astype(np.float32) * (1.0 / 255.0)
+        inp = target_crop.astype(np.float32) * (1.0 / 255.0)
         if self._is_nchw:
             inp_tensor = np.transpose(inp, (2, 0, 1))[None, ...]
         else:

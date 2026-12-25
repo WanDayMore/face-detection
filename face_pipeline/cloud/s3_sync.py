@@ -7,7 +7,9 @@ import logging
 import os
 import queue
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -61,8 +63,13 @@ class S3WorkspaceSyncer:
     def client(self) -> Any:
         if self._s3_client is None:
             import boto3
+            from botocore.config import Config
 
-            self._s3_client = boto3.client("s3", region_name=self.region)
+            self._s3_client = boto3.client(
+                "s3",
+                region_name=self.region,
+                config=Config(max_pool_connections=32, retries={"max_attempts": 3, "mode": "standard"}),
+            )
         return self._s3_client
 
     def s3_key(self, rel_path: str) -> str:
@@ -146,9 +153,28 @@ class S3WorkspaceSyncer:
         local_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = local_path.parent / f".{local_path.name}.s3tmp.{uuid.uuid4().hex[:8]}"
         try:
-            self.client.download_file(self.bucket, key, str(tmp))
-            size = tmp.stat().st_size
-            os.replace(tmp, local_path)
+            # Fast single-RTT path for small files (<4MB) avoids s3transfer per-file thread-pool overhead
+            use_fast_get = (
+                expected_size is not None
+                and expected_size < 4 * 1024 * 1024
+                and hasattr(self.client, "get_object")
+            )
+            if use_fast_get:
+                resp = self.client.get_object(Bucket=self.bucket, Key=key)
+                data = resp["Body"].read()
+                tmp.write_bytes(data)
+                size = len(data)
+            else:
+                self.client.download_file(self.bucket, key, str(tmp))
+                size = tmp.stat().st_size
+            for attempt in range(6):
+                try:
+                    os.replace(tmp, local_path)
+                    break
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.04 * (attempt + 1))
             return True, size
         finally:
             if tmp.exists():
@@ -160,12 +186,14 @@ class S3WorkspaceSyncer:
         rel_prefix: str,
         *,
         skip_suffixes: frozenset[str] = frozenset(),
+        max_workers: int | None = None,
     ) -> S3SyncStats:
         stats = S3SyncStats()
         if not local_dir.is_dir():
             return stats
         remote_idx = self.list_remote_objects(rel_prefix)
         base_prefix = rel_prefix.strip("/")
+        tasks: list[tuple[Path, str]] = []
         for child in sorted(local_dir.rglob("*")):
             if not child.is_file():
                 continue
@@ -175,12 +203,32 @@ class S3WorkspaceSyncer:
                 continue
             rel_child = child.relative_to(local_dir).as_posix()
             rel_key = f"{base_prefix}/{rel_child}" if base_prefix else rel_child
-            did_up, nbytes = self.upload_file(child, rel_key, remote_index=remote_idx)
-            if did_up:
-                stats.uploaded += 1
-                stats.bytes_transferred += nbytes
-            else:
-                stats.skipped += 1
+            tasks.append((child, rel_key))
+
+        if not tasks:
+            return stats
+
+        workers = max_workers if max_workers is not None else (16 if self._s3_client is None else 1)
+        if workers <= 1 or len(tasks) <= 2:
+            for child, rel_key in tasks:
+                did_up, nbytes = self.upload_file(child, rel_key, remote_index=remote_idx)
+                if did_up:
+                    stats.uploaded += 1
+                    stats.bytes_transferred += nbytes
+                else:
+                    stats.skipped += 1
+        else:
+            # Ensure boto3 client is initialized on main thread before parallel worker calls
+            _ = self.client
+            with ThreadPoolExecutor(max_workers=min(workers, len(tasks)), thread_name_prefix="s3-up") as pool:
+                for did_up, nbytes in pool.map(
+                    lambda item: self.upload_file(item[0], item[1], remote_index=remote_idx), tasks
+                ):
+                    if did_up:
+                        stats.uploaded += 1
+                        stats.bytes_transferred += nbytes
+                    else:
+                        stats.skipped += 1
         return stats
 
     def sync_s3_to_dir(
@@ -190,11 +238,13 @@ class S3WorkspaceSyncer:
         *,
         exclude_segments: frozenset[str] = frozenset(),
         exclude_suffixes: frozenset[str] = frozenset(),
+        max_workers: int | None = None,
     ) -> S3SyncStats:
         stats = S3SyncStats()
         local_dir.mkdir(parents=True, exist_ok=True)
         full_prefix = self.s3_key(rel_prefix).rstrip("/") + "/"
         remote_idx = self.list_remote_objects(rel_prefix)
+        tasks: list[tuple[str, Path, int, str]] = []
         for full_key, (rsize, retag) in sorted(remote_idx.items()):
             if not full_key.startswith(full_prefix):
                 continue
@@ -210,17 +260,37 @@ class S3WorkspaceSyncer:
                 stats.skipped += 1
                 continue
             rel_key_for_dl = f"{rel_prefix.strip('/')}/{rel_sub}"
-            did_dl, nbytes = self.download_file(
-                rel_key_for_dl,
-                dest,
-                expected_size=rsize,
-                expected_etag=retag,
-            )
-            if did_dl:
-                stats.downloaded += 1
-                stats.bytes_transferred += nbytes
-            else:
-                stats.skipped += 1
+            tasks.append((rel_key_for_dl, dest, rsize, retag))
+
+        if not tasks:
+            return stats
+
+        workers = max_workers if max_workers is not None else (16 if self._s3_client is None else 1)
+        if workers <= 1 or len(tasks) <= 2:
+            for rel_key_for_dl, dest, rsize, retag in tasks:
+                did_dl, nbytes = self.download_file(
+                    rel_key_for_dl,
+                    dest,
+                    expected_size=rsize,
+                    expected_etag=retag,
+                )
+                if did_dl:
+                    stats.downloaded += 1
+                    stats.bytes_transferred += nbytes
+                else:
+                    stats.skipped += 1
+        else:
+            _ = self.client
+            with ThreadPoolExecutor(max_workers=min(workers, len(tasks)), thread_name_prefix="s3-dl") as pool:
+                for did_dl, nbytes in pool.map(
+                    lambda t: self.download_file(t[0], t[1], expected_size=t[2], expected_etag=t[3]),
+                    tasks,
+                ):
+                    if did_dl:
+                        stats.downloaded += 1
+                        stats.bytes_transferred += nbytes
+                    else:
+                        stats.skipped += 1
         return stats
 
     def prestage_project_for_aws(
@@ -241,12 +311,11 @@ class S3WorkspaceSyncer:
             total.skipped += sub.skipped
             total.bytes_transferred += sub.bytes_transferred
 
-        # 1. Manifest + edits (track & occluder edits)
+        # 1. Manifest + edits
         remote_proj = self.list_remote_objects(proj_prefix)
         for local_f, rel_sub in (
             (ws.project_manifest_path(project_id), f"{proj_prefix}/project.json"),
             (ws.edits_path(project_id), f"{proj_prefix}/edits/track_edits.json"),
-            (ws.occluder_edits_path(project_id), f"{proj_prefix}/edits/occluder_edits.json"),
         ):
             if local_f.is_file():
                 did_up, nb = self.upload_file(local_f, rel_sub, remote_index=remote_proj)
@@ -296,12 +365,9 @@ class S3WorkspaceSyncer:
                 else:
                     total.skipped += 1
 
-        # 4. Stage 1 chunks, foreground occluder mattes & tracks index (if already computed)
+        # 4. Stage 1 chunks & tracks index (if already computed locally or in prior run)
         if include_stage1_chunks:
             _merge(self.sync_dir_to_s3(ws.stage1_chunks_dir(project_id), f"{proj_prefix}/stage1/chunks"))
-            occ_dir = ws.stage1_occluders_dir(project_id)
-            if occ_dir.is_dir():
-                _merge(self.sync_dir_to_s3(occ_dir, f"{proj_prefix}/stage1/occluders"))
             tidx = ws.tracks_index_path(project_id)
             if tidx.is_file():
                 did_up, nb = self.upload_file(tidx, f"{proj_prefix}/stage1/tracks_index.json", remote_index=remote_proj)
@@ -381,19 +447,12 @@ class S3WorkspaceSyncer:
                 finally:
                     tmp_manifest.unlink(missing_ok=True)
 
-        # Stage 1 tracks, chunks, occluder mattes, observations, thumbnails & annotated_qa.mp4
+        # Stage 1 metadata, chunks, observations, thumbnails & annotated_qa.mp4 (skip qa_chunks & legacy occluders)
         _merge(
             self.sync_s3_to_dir(
                 f"{proj_prefix}/stage1",
                 ws.stage1_dir(project_id),
-                exclude_segments=frozenset({"qa_chunks"}),
-            )
-        )
-        # Also pull occluder_edits.json if present remotely
-        _merge(
-            self.sync_s3_to_dir(
-                f"{proj_prefix}/edits",
-                ws.edits_path(project_id).parent,
+                exclude_segments=frozenset({"qa_chunks", "occluders"}),
             )
         )
 

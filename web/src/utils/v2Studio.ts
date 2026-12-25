@@ -136,6 +136,10 @@ export const DEFAULT_VFX_CONFIG: VFXBlendConfig = {
   mask_blur_px: 11,
   use_bisenet_parsing: true,
   use_xseg_occluder: true,
+  xseg_model: "xseg_3",
+  occluder_threshold: 0.5,
+  occluder_erode_px: 0,
+  occluder_edge_blur_px: 2,
   jaw_inpaint_enabled: true,
   jaw_inpaint_dilate_px: 10,
   grain_match_strength: 0.35,
@@ -143,10 +147,6 @@ export const DEFAULT_VFX_CONFIG: VFXBlendConfig = {
   temporal_deflicker_strength: 0.35,
   temporal_color_stabilize: 0.45,
   codeformer_strength: 0.0,
-  foreground_holdout_enabled: true,
-  pre_swap_occluder_inpaint: true,
-  pre_swap_inpaint_dilate_px: 4,
-  foreground_edge_feather_px: 1,
 };
 
 export function formatDurationMMSS(sec: number): string {

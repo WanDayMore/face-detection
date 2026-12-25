@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -39,6 +40,21 @@ from face_pipeline.worker import execute_pipeline_job
 logger = logging.getLogger(__name__)
 
 
+def _read_env_var_with_windows_user_fallback(name: str) -> str:
+    """Read an env var from process env, falling back to Windows HKCU\\Environment if set after server start."""
+    val = os.environ.get(name, "").strip()
+    if val or sys.platform != "win32":
+        return val
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            reg_val, _ = winreg.QueryValueEx(key, name)
+            return str(reg_val).strip()
+    except OSError:
+        return ""
+
+
 class AppState:
     """Mutable control-plane state supporting local workspace management & ephemeral AWS EC2 orchestration."""
 
@@ -64,6 +80,7 @@ class AppState:
         self._cached_detector: Any | None = None
         self._worker_lock = threading.Lock()
         self._aws_lock = threading.Lock()
+        self._s3_sync_lock = threading.Lock()
         self._last_s3_poll_mono: float = 0.0
         self._initial_s3_sync_done: bool = False
         self._local_worker_thread: threading.Thread | None = None
@@ -175,7 +192,7 @@ class AppState:
                 if self.ws.jobs_dir.is_dir():
                     syncer.sync_dir_to_s3(self.ws.jobs_dir, "jobs")
 
-                ts_key = os.environ.get(cfg.tailscale_auth_key_env, "").strip()
+                ts_key = _read_env_var_with_windows_user_fallback(cfg.tailscale_auth_key_env)
                 ec2_mgr = self.get_ec2_manager()
                 launched = ec2_mgr.launch_session(
                     project_id=project_id,
@@ -344,6 +361,8 @@ class AppState:
         is_initial_sync = not self._initial_s3_sync_done
         if not has_active_session and not aws_jobs and not is_initial_sync:
             return
+        if not self._s3_sync_lock.acquire(blocking=False):
+            return
 
         self._last_s3_poll_mono = now_mono
         self._initial_s3_sync_done = True
@@ -400,6 +419,8 @@ class AppState:
                 )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Throttled S3 queue/run sync skipped: %s", exc)
+        finally:
+            self._s3_sync_lock.release()
 
     def get_aws_status(self) -> AWSSessionState:
         """Return live EC2 session state enriched with EC2 state, S3 sync, PHP/USD cost & Tailscale GPU telemetry."""

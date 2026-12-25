@@ -646,7 +646,23 @@
 - [x] Created `face_pipeline/stage2/holdout_loader.py` (`OccluderHoldoutResolver`, Layer 3 `apply_foreground_holdout()`, and Stage 1 `render_greenscreen_test_frame()`)
 - [x] Upgraded `VFXCompositor` & `Stage2Runner` with Layer 1 pre-swap LaMa crop inpainting, Layer 2 unrestricted face blend + occluder-excluded LCT/SOT/relighting/grain/jaw-inpaint, Layer 3 post-deflicker crisp foreground paste-back, and occluded-frame prioritization in 6-frame Merge Previews
 
-## Phase 28: Occluder API Routes & Studio UI Controls (`server/routes/occluders.py`, `web/src/`)
-- [x] Added `server/routes/occluders.py` (`GET /occluders`, `PATCH /occluders/{id}`, `POST /occluders/segment`, `GET /occluders/cutout-test`) and wired `occluder_edits` into `tracks.py` & `s3_sync.py`
-- [x] Built `web/src/components/OccludersPanel.tsx`, upgraded `MultiTrackTimeline.tsx` (Foreground Occluders lane + new marker filters), `VideoCanvasPlayer.tsx` (`Occluders` layer toggle + interactive **+ Pick Occluder** SAM 2 click-to-add & propagate tool + `[BRIDGED]` face badges), `MergeTunerPanel.tsx` (V4.2 holdout controls), and `ReviewStudio.tsx`
-- [x] **Verification**: `tests/test_v4_2_occluders_and_holdout.py` + full Python `pytest` + `ruff check .` (0 errors) + frontend `tsc --noEmit` + Vitest (`23/23`) + `vite build` + secret audit (0 leaks)
+## Phase 28: Occluder API Routes & Studio UI Controls (`server/routes/occluders.py`, `web/src/`) *(Superseded & Retired in V4.3)*
+- [x] Built and live-tested on AWS (`proj_2d68251ca6`); retired in V4.3 after live footage showed Stage 1 automatic object-box selection missed hands touching facial skin while generating 2,313 PNGs.
+
+---
+
+# V4.3 Milestones: Sharp Traditional Dual-Edge Face Masking & Upgraded XSeg v2/v3
+
+## Phase 29: Retire Stage 1 SAM 2 Occluders & Register XSeg v2/v3 (`face_pipeline/`, `server/`, `models/registry.py`)
+- [x] Removed `sam2_matting.py`, `occluder_tracker.py`, `holdout_loader.py`, `server/routes/occluders.py`, `web/src/components/OccludersPanel.tsx`, and cached SAM 2 weights while preserving V4.2 Steep-Angle tracking, 16-thread parallel S3 sync + Windows `os.replace()` retry, and Tailscale `--ephemeral` / `HKCU\Environment` fixes
+- [x] Registered `xseg_2` (`facefusion/models-3.1.0`) and `xseg_3` (`facefusion/models-3.2.0`) alongside `face_occluder` (`dfl_xseg.onnx`) in `ModelRegistry` (15 total models), downloaded weights locally, and empirically verified native OpenCV **BGR** float32 `[0, 1]` channel order on real face crops
+
+## Phase 30: Stage 2 Sharp Dual-Edge Masking & Hard Occlusion Clamp (`face_pipeline/stage2/`)
+- [x] Updated `VFXBlendConfig` (`xseg_model="xseg_3"`, `occluder_threshold=0.50`, `occluder_erode_px=0`, `occluder_edge_blur_px=2`)
+- [x] Added `FaceCompositor.predict_raw_occluder()` (native BGR input, zero 31px pre-blur, zero ellipse crop)
+- [x] Implemented `VFXCompositor.build_dual_masks()` (decoupled soft temporally-smoothed `outer_mask` vs. crisp per-frame `occ_keep_mask` from raw XSeg + single-pass BiSeNet `{6, 16, 17, 18}` with zero temporal smear), occluder-excluded `stats_mask` & LaMa jaw protection, hard post-Laplacian & post-deflicker occlusion clamp (`clamp_frame_with_occ_keep()`), and `render_mask_debug_overlay()` (`mask_fXXXXXX.png`)
+
+## Phase 31: Merge Tuner V4.3 Controls, Mask Debug Toggle & Full Verification (`web/src/`, `tests/`)
+- [x] Cleaned Stage 1 occluder chrome from `types.ts`, `client.ts`, `v2Studio.ts`, `MultiTrackTimeline.tsx`, `VideoCanvasPlayer.tsx`, and `ReviewStudio.tsx` while preserving `[BRIDGED]` / `[±deg]` steep-angle indicators
+- [x] Added **Sharp Occlusion & Skin-Interaction Masking (V4.3)** controls (`XSeg v3/v2/v1`, `Occluder Edge Blur 0–5px`, `Hand / Occluder Margin -12..+12px`, `Occluder Cutout Threshold`) and **Compare | Mask Debug** preview toggle in `MergeTunerPanel.tsx`
+- [x] Added `tests/test_v4_3_dual_edge_masking.py` verifying BGR channel order, zero 31px blur, bit-exact post-Laplacian & post-deflicker occlusion clamping, zero temporal smear on moving hands, BiSeNet hair/glasses exclusion, and Mask Debug rendering

@@ -17,7 +17,6 @@ from face_pipeline.storage.schemas import (
     FaceDemographics,
     FrameDetection,
     FrameRecord,
-    OccluderEditFile,
     TrackEditFile,
     TracksIndex,
     TrackSpan,
@@ -173,12 +172,10 @@ def load_resolved_frame_range(
     end_frame: int,
     resolver: TrackResolver | None = None,
     drop_ignored: bool = False,
-    occluder_edits: OccluderEditFile | None = None,
 ) -> list[FrameRecord]:
     """Load only the chunks overlapping `[start_frame, end_frame]` and return resolved records."""
     if end_frame < start_frame:
         return []
-    from .occluder_tracker import apply_occluder_edits_to_frame
 
     first_chunk = max(0, start_frame // chunk_frames)
     last_chunk = max(first_chunk, end_frame // chunk_frames)
@@ -200,10 +197,6 @@ def load_resolved_frame_range(
                 rec = FrameRecord.model_validate(raw)
                 if resolver is not None:
                     rec = resolver.resolve_frame(rec, drop_ignored=drop_ignored)
-                if occluder_edits is not None and occluder_edits.overrides:
-                    rec = rec.model_copy(
-                        update={"face_occlusions": apply_occluder_edits_to_frame(rec, occluder_edits)}
-                    )
                 results.append(rec)
     return results
 
@@ -218,14 +211,8 @@ def build_tracks_index_from_chunks(
     low_confidence_thresh: float = 0.60,
     edits: TrackEditFile | None = None,
     existing_thumbnails: dict[int, str] | None = None,
-    occluder_edits: OccluderEditFile | None = None,
 ) -> TracksIndex:
     """Aggregate chunked JSONL detections (with optional non-destructive edits) into TracksIndex."""
-    from .occluder_tracker import (
-        apply_occluder_edits_to_frame,
-        build_occluder_summaries,
-    )
-
     resolver = TrackResolver(edits)
     existing_thumbnails = existing_thumbnails or {}
 
@@ -240,7 +227,6 @@ def build_tracks_index_from_chunks(
     # Track throttling for warning markers so we don't spam every single frame
     last_low_conf_marker: dict[int, int] = {}
     last_bridge_marker: dict[int, int] = {}
-    last_occ_marker: int = -999999
     last_overlap_marker: int = -999999
     min_marker_gap = max(15, round(fps * 1.5))
 
@@ -329,21 +315,6 @@ def build_tracks_index_from_chunks(
                         )
                     )
                     last_low_conf_marker[tid] = fidx
-
-        eff_occs = apply_occluder_edits_to_frame(rec, occluder_edits)
-        if eff_occs and (fidx - last_occ_marker) >= min_marker_gap:
-            top_occ = max(eff_occs, key=lambda o: o.overlap_ratio)
-            warnings.append(
-                WarningMarker(
-                    frame_idx=fidx,
-                    pts_sec=round(pts, 3),
-                    kind="occluder_overlap",
-                    track_ids=list(top_occ.target_track_ids),
-                    score=round(top_occ.overlap_ratio, 3),
-                    message=f"Foreground occluder: {top_occ.label} ({round(top_occ.overlap_ratio * 100)}% overlap)",
-                )
-            )
-            last_occ_marker = fidx
 
         for at in rec.attire:
             if at.track_id is not None:
@@ -446,13 +417,6 @@ def build_tracks_index_from_chunks(
     summaries.sort(key=lambda s: (0 if s.role == "primary" else 1, -importance_map.get(s.track_id, 0.0), s.track_id))
     warnings.sort(key=lambda w: w.frame_idx)
 
-    occluder_summaries = build_occluder_summaries(
-        chunk_paths,
-        fps,
-        edits=edits,
-        occluder_edits=occluder_edits,
-    )
-
     return TracksIndex(
         project_id=project_id,
         total_frames=total_frames,
@@ -461,5 +425,4 @@ def build_tracks_index_from_chunks(
         chunk_files=[p.name for p in chunk_paths],
         tracks=summaries,
         warnings=warnings[:2000],  # Cap extreme noise on multi-hour clips
-        occluders=occluder_summaries,
     )

@@ -25,7 +25,6 @@ import { clampTrimWindow, MAX_V2_DURATION_SEC } from "../utils/v2Studio";
 import { ClassificationsPanel } from "./ClassificationsPanel";
 import { MergeTunerPanel } from "./MergeTunerPanel";
 import { MultiTrackTimeline } from "./MultiTrackTimeline";
-import { OccludersPanel } from "./OccludersPanel";
 import { SourceDatasetPanel } from "./SourceDatasetPanel";
 import { SwapConfiguratorPanel } from "./SwapConfiguratorPanel";
 import { TrackInspectorPanel } from "./TrackInspectorPanel";
@@ -174,15 +173,6 @@ export function ReviewStudio({
       // Non-fatal if observations not generated yet
     }
   }, [project.project_id]);
-
-  const handleOccludersMutated = useCallback(async () => {
-    const [tracksRes] = await Promise.all([
-      api.getTracks(project.project_id),
-      invalidateAndRefetchOverlay(currentFrame),
-      refreshObservations(),
-    ]);
-    setTracksIndex(tracksRes.index);
-  }, [currentFrame, invalidateAndRefetchOverlay, project.project_id, refreshObservations]);
 
   const handleApplyEdit = async (op: NewTrackEditPayload) => {
     setEditBusy(true);
@@ -367,7 +357,6 @@ export function ReviewStudio({
           selectedTrackId={selectedTrackId}
           onFrameChange={setCurrentFrame}
           onSelectTrack={setSelectedTrackId}
-          onOccludersMutated={handleOccludersMutated}
         />
 
         <MultiTrackTimeline
@@ -379,14 +368,6 @@ export function ReviewStudio({
           selectedTrackId={selectedTrackId}
           onSeekFrame={setCurrentFrame}
           onSelectTrack={setSelectedTrackId}
-        />
-
-        <OccludersPanel
-          projectId={project.project_id}
-          occluders={tracksIndex?.occluders ?? []}
-          currentFrame={currentFrame}
-          onSeekFrame={setCurrentFrame}
-          onOccludersMutated={handleOccludersMutated}
         />
 
         <ClassificationsPanel

@@ -96,23 +96,6 @@ class Stage1Config(BaseModel):
         le=45,
         description="Max consecutive missing frames bridged via optical flow within a continuous shot.",
     )
-    # Phase 26: Foreground Occluder Detection, Tracking & SAM 2.1 ONNX Matting
-    enable_occluder_tracking: bool = Field(
-        default=True,
-        description="Detect and track foreground objects overlapping tracked faces for Stage 2 holdout compositing.",
-    )
-    occluder_use_sam2: bool = Field(
-        default=True,
-        description="Use SAM 2.1 ONNX (hiera_small) to generate crisp per-frame foreground alpha mattes.",
-    )
-    occluder_xseg_prop_trigger: bool = Field(
-        default=True,
-        description="Use dfl_xseg.onnx hole discrepancy to discover unknown foreground props (phones, cups, etc.).",
-    )
-    qa_draw_occluders: bool = Field(
-        default=True,
-        description="Overlay detected foreground occluder contours and [HOLDOUT] badges in annotated QA video.",
-    )
 
 
 class Stage2Config(BaseModel):

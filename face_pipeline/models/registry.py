@@ -201,37 +201,31 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         license_note="MIT (mattmdjaga / Xenova segformer_b2_clothes)",
         optional=True,
     ),
-    "sam2_hiera_small_encoder": ModelSpec(
-        key="sam2_hiera_small_encoder",
-        filename="sam2.1_hiera_small_encoder.onnx",
-        stage="stage1",
-        description="SAM 2.1 Hiera-Small Vision Encoder ONNX for crisp foreground occluder matting",
+    "xseg_2": ModelSpec(
+        key="xseg_2",
+        filename="xseg_2.onnx",
+        stage="stage2b",
+        description="FaceFusion XSeg v2 ONNX face occlusion mask (improved hands, fingers & hair boundaries)",
         urls=(
-            "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/vision_encoder_fp16.onnx",
+            "https://huggingface.co/facefusion/models-3.1.0/resolve/main/xseg_2.onnx",
+            "https://github.com/facefusion/facefusion-assets/releases/download/models-3.1.0/xseg_2.onnx",
         ),
-        size_mb_approx=82,
-        license_note="Apache 2.0 (Meta SAM 2.1 / onnx-community)",
+        size_mb_approx=67,
+        license_note="Open-source / community weights (FaceFusion XSeg v2)",
         optional=True,
-        companion_filename="vision_encoder_fp16.onnx_data",
-        companion_urls=(
-            "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/vision_encoder_fp16.onnx_data",
-        ),
     ),
-    "sam2_hiera_small_decoder": ModelSpec(
-        key="sam2_hiera_small_decoder",
-        filename="sam2.1_hiera_small_decoder.onnx",
-        stage="stage1",
-        description="SAM 2.1 Hiera-Small Prompt Encoder & Mask Decoder ONNX for foreground holdout masks",
+    "xseg_3": ModelSpec(
+        key="xseg_3",
+        filename="xseg_3.onnx",
+        stage="stage2b",
+        description="FaceFusion XSeg v3 ONNX face occlusion mask (sharpest generic hand/skin/object cutout)",
         urls=(
-            "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/prompt_encoder_mask_decoder_fp16.onnx",
+            "https://huggingface.co/facefusion/models-3.2.0/resolve/main/xseg_3.onnx",
+            "https://github.com/facefusion/facefusion-assets/releases/download/models-3.2.0/xseg_3.onnx",
         ),
-        size_mb_approx=11,
-        license_note="Apache 2.0 (Meta SAM 2.1 / onnx-community)",
+        size_mb_approx=67,
+        license_note="Open-source / community weights (FaceFusion XSeg v3)",
         optional=True,
-        companion_filename="prompt_encoder_mask_decoder_fp16.onnx_data",
-        companion_urls=(
-            "https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/resolve/main/onnx/prompt_encoder_mask_decoder_fp16.onnx_data",
-        ),
     ),
 }
 
