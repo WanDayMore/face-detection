@@ -480,22 +480,36 @@ class _BackgroundDriveSync:
             self._thread = None
 
 
-def _export_dfm_in_clean_subprocess(cfg: dict[str, Any]) -> bool:
-    """Run `export_dfm()` in a fresh `is_training=False` subprocess (zero SampleGenerators/optimizers -> ~3 GB RAM)."""
+def _export_dfm_in_clean_subprocess(cfg: dict[str, Any], *, timeout_sec: int = 240) -> bool:
+    """Run `export_dfm()` in a fresh `is_training=False` subprocess with GPU + multi-core CPU & hard timeout."""
     model_dir = Path(cfg["model_dir"])
     model_dir.mkdir(parents=True, exist_ok=True)
     export_cfg_path = model_dir.parent / "driver_export_dfm.json"
     _atomic_write_bytes(export_cfg_path, json.dumps(cfg, indent=2).encode("utf-8"))
-    res = subprocess.run(
-        [
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "--config",
-            str(export_cfg_path),
-            "--export-dfm-only",
-        ],
-        check=False,
-    )
+    # Restore multi-core BLAS/OpenMP threads for fast tf2onnx graph optimization (single-thread is only for training workers)
+    export_env = os.environ.copy()
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        export_env.pop(var, None)
+    try:
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--config",
+                str(export_cfg_path),
+                "--export-dfm-only",
+            ],
+            env=export_env,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            f"[dfl_headless_driver] Warning: isolated export_dfm subprocess timed out after {timeout_sec}s; "
+            "SAEHD checkpoint weights remain safely saved.",
+            flush=True,
+        )
+        return False
     if res.returncode != 0:
         print(
             f"[dfl_headless_driver] Warning: isolated export_dfm subprocess exited with code {res.returncode}; "
@@ -528,8 +542,9 @@ def _run_export_dfm_only(cfg: dict[str, Any]) -> None:
     if hasattr(dfl_nn, "initialize_main_env"):
         dfl_nn.initialize_main_env()
 
-    # Use CPU for lean ONNX graph export so GPU VRAM & CUDA allocator overhead stay at zero
-    dfl_nn.initialize(dfl_nn.DeviceConfig.CPU())
+    use_gpu = bool(cfg.get("use_gpu", True))
+    device_config = dfl_nn.DeviceConfig.GPUIndexes([0]) if use_gpu else dfl_nn.DeviceConfig.CPU()
+    dfl_nn.initialize(device_config)
     _install_non_interactive_io({})
 
     try:
@@ -539,7 +554,8 @@ def _run_export_dfm_only(cfg: dict[str, Any]) -> None:
             is_exporting=True,
             saved_models_path=model_dir,
             force_model_name=resolved_model_name,
-            cpu_only=True,
+            force_gpu_idxs=[0] if use_gpu else [],
+            cpu_only=not use_gpu,
             silent_start=True,
             debug=False,
         )

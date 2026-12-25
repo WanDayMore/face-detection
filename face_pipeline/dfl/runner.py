@@ -629,9 +629,25 @@ class DFLTrainerRunner:
             last_step_seen = start_step
             last_ckpt_step_synced = start_step
             last_dat_mtime = _latest_model_dat_mtime(model_dir)
+            last_marker_mtime = (
+                (model_dir / "checkpoint_saved.json").stat().st_mtime
+                if (model_dir / "checkpoint_saved.json").is_file()
+                else 0.0
+            )
             last_heartbeat_ts = time.perf_counter()
             try:
                 while proc.poll() is None:
+                    # Immediately mirror final checkpoint weights to S3 when a segment finishes (before export_dfm!)
+                    marker_f = model_dir / "checkpoint_saved.json"
+                    if marker_f.is_file():
+                        m_mtime = marker_f.stat().st_mtime
+                        if m_mtime > last_marker_mtime + 0.1:
+                            last_marker_mtime = m_mtime
+                            last_dat_mtime = _latest_model_dat_mtime(model_dir)
+                            if using_scratch and model_dir.is_dir():
+                                sync_dir_atomic(model_dir, drive_dfl_ws / "model")
+                            if s3_mirror is not None and model_dir.is_dir():
+                                s3_mirror.enqueue_dir(model_dir, f"{s3_run_prefix}/dfl_workspace/model")
                     recs = _read_latest_metrics(metrics_path)
                     if recs:
                         latest = recs[-1]

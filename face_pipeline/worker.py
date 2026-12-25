@@ -536,6 +536,11 @@ class AWSBatchWorker(PipelineWorker):
         try:
             self._active_project_id = job.project_id
             self._active_job = job
+            # Push running state to S3 immediately on claim so the Studio UI flips from Queued -> Running right away
+            running_f = self.ws.jobs_dir / "running" / f"{job.job_id}.json"
+            if running_f.is_file():
+                self.s3_syncer.upload_file(running_f, f"jobs/running/{job.job_id}.json")
+                self.s3_syncer.delete_key(f"jobs/pending/{job.job_id}.json")
             self.sync_project_inputs_from_s3(job.project_id)
 
             def _bind_trainer(tr: DFLTrainerRunner) -> None:
