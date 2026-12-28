@@ -69,7 +69,7 @@ def _iter_file_slice(path: Path, start: int, end: int) -> Iterator[bytes]:
 @router.get("/video/{kind}")
 def stream_project_video(
     project_id: str,
-    kind: Literal["source", "qa", "swapped"],
+    kind: Literal["source", "qa", "swapped", "dubbed"],
     state: Annotated[AppState, Depends(get_state)],
     range_header: Annotated[str | None, Header(alias="range")] = None,
 ) -> StreamingResponse:
@@ -82,6 +82,8 @@ def stream_project_video(
         rel_path = proj.video.relative_path
     elif kind == "qa":
         rel_path = proj.annotated_qa_rel_path
+    elif kind == "dubbed":
+        rel_path = proj.dubbed_output_rel_path
     else:
         rel_path = proj.swapped_output_rel_path
 

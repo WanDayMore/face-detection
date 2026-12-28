@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 from .schemas import (
     ChunkCheckpoint,
+    FaceCompatibilityReport,
+    LibraryModelEntry,
     ProjectManifest,
     ProjectObservationsReport,
     ReferenceSetMeta,
@@ -24,7 +26,11 @@ from .schemas import (
     TrackEditFile,
     TracksIndex,
     TrainingRunMeta,
+    VideoAudioAnalysis,
     VideoMetadata,
+    VoiceModelMeta,
+    VoiceRecordingMeta,
+    VoiceTakeMeta,
     utc_now_iso,
 )
 
@@ -90,6 +96,14 @@ class WorkspaceManager:
         return self.root / "models_cache"
 
     @property
+    def dfm_library_dir(self) -> Path:
+        return self.models_dir / "dfm_library"
+
+    @property
+    def voice_library_dir(self) -> Path:
+        return self.models_dir / "voice_library"
+
+    @property
     def jobs_dir(self) -> Path:
         return self.root / "jobs"
 
@@ -105,6 +119,8 @@ class WorkspaceManager:
         for sub in [
             self.root,
             self.models_dir,
+            self.dfm_library_dir,
+            self.voice_library_dir,
             self.workers_dir,
             self.projects_dir,
             self.jobs_dir / "pending",
@@ -424,3 +440,340 @@ class WorkspaceManager:
         meta.updated_at = utc_now_iso()
         mpath = self.training_run_dir(meta.project_id, meta.run_id) / "run.json"
         atomic_write_json(mpath, meta)
+
+    # --- V4.4 Workspace-Relative Resolution & Shared Model Library ---
+
+    def resolve_workspace_path(self, rel_path: str) -> Path:
+        """Safely resolve a workspace-relative path, blocking path traversal outside workspace root."""
+        cleaned = str(rel_path).replace("\\", "/").lstrip("/")
+        candidate = (self.root / cleaned).resolve()
+        root_res = self.root.resolve()
+        try:
+            candidate.relative_to(root_res)
+        except ValueError as exc:
+            raise ValueError(f"Path traversal blocked outside workspace root: {rel_path}") from exc
+        return candidate
+
+    def library_model_dir(self, model_id: str) -> Path:
+        if not model_id or "/" in model_id or "\\" in model_id or ".." in model_id:
+            raise ValueError(f"Invalid library model id: {model_id}")
+        return self.dfm_library_dir / model_id
+
+    def save_library_model(self, entry: LibraryModelEntry) -> None:
+        entry.updated_at = utc_now_iso()
+        mdir = self.library_model_dir(entry.model_id)
+        mdir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(mdir / "meta.json", entry)
+
+    def load_library_model(self, model_id: str) -> LibraryModelEntry:
+        mpath = self.library_model_dir(model_id) / "meta.json"
+        if not mpath.is_file():
+            raise FileNotFoundError(f"Library model not found: {model_id}")
+        return read_json_model(mpath, LibraryModelEntry)
+
+    def list_library_models(self) -> list[LibraryModelEntry]:
+        if not self.dfm_library_dir.is_dir():
+            return []
+        out: list[LibraryModelEntry] = []
+        for child in sorted(self.dfm_library_dir.iterdir()):
+            mpath = child / "meta.json"
+            if mpath.is_file():
+                try:
+                    out.append(read_json_model(mpath, LibraryModelEntry))
+                except (OSError, ValueError) as exc:
+                    logger.debug("Skipping unreadable library model %s: %s", mpath, exc)
+                    continue
+        out.sort(key=lambda e: e.updated_at, reverse=True)
+        return out
+
+    def delete_library_model(self, model_id: str) -> bool:
+        mdir = self.library_model_dir(model_id)
+        if not mdir.exists():
+            return False
+        shutil.rmtree(mdir)
+        return True
+
+    def inspect_run_transfer_assets(
+        self,
+        project_id: str,
+        run_id: str,
+        *,
+        s3_rel_keys: set[str] | None = None,
+    ) -> tuple[bool, bool, bool]:
+        """Return `(has_dfm, can_finetune, has_inherited_src_aligned)` checking local files + optional S3 keys."""
+        rdir = self.training_run_dir(project_id, run_id)
+        dfl_ws = rdir / "dfl_workspace"
+        model_dir = dfl_ws / "model"
+        src_aligned = dfl_ws / "data_src" / "aligned"
+        s3_keys = s3_rel_keys or set()
+        run_prefix = f"projects/{project_id}/training_runs/{run_id}"
+
+        has_dfm = (rdir / "model.dfm").is_file() or f"{run_prefix}/model.dfm" in s3_keys
+
+        local_ckpt = model_dir.is_dir() and any(model_dir.glob("*_data.dat"))
+        s3_ckpt_prefix = f"{run_prefix}/dfl_workspace/model/"
+        s3_ckpt = any(k.startswith(s3_ckpt_prefix) and k.endswith("_data.dat") for k in s3_keys)
+        can_finetune = local_ckpt or s3_ckpt
+
+        local_src = (
+            (src_aligned.is_dir() and (any(src_aligned.glob("*.jpg")) or any(src_aligned.glob("*.png"))))
+            or (dfl_ws / "aligned_cache.tar").is_file()
+        )
+        s3_src = f"{run_prefix}/dfl_workspace/aligned_cache.tar" in s3_keys
+        has_src_aligned = local_src or s3_src
+        return has_dfm, can_finetune, has_src_aligned
+
+    def discover_reusable_models(
+        self,
+        *,
+        s3_rel_keys: set[str] | None = None,
+    ) -> list[LibraryModelEntry]:
+        """Return unified list of Shared Library entries + auto-discovered trained runs across all projects."""
+        entries: list[LibraryModelEntry] = []
+        s3_keys = s3_rel_keys or set()
+
+        # 1. Saved & Uploaded Shared Library Entries (enriched with live local/S3 capability flags)
+        for lib_entry in self.list_library_models():
+            dfm_ok = False
+            if lib_entry.dfm_workspace_rel_path:
+                try:
+                    dfm_ok = (
+                        self.resolve_workspace_path(lib_entry.dfm_workspace_rel_path).is_file()
+                        or lib_entry.dfm_workspace_rel_path in s3_keys
+                    )
+                except ValueError:
+                    dfm_ok = False
+            can_ft = False
+            has_src = False
+            if lib_entry.base_project_id and lib_entry.base_run_id:
+                run_dfm, can_ft, has_src = self.inspect_run_transfer_assets(
+                    lib_entry.base_project_id,
+                    lib_entry.base_run_id,
+                    s3_rel_keys=s3_keys,
+                )
+                dfm_ok = dfm_ok or run_dfm
+            entries.append(
+                lib_entry.model_copy(
+                    update={
+                        "has_dfm": dfm_ok,
+                        "can_finetune": can_ft,
+                        "has_inherited_src_aligned": has_src,
+                    }
+                )
+            )
+
+        # 2. Auto-discovered trained runs across all projects
+        for proj in self.list_projects():
+            for run in self.list_training_runs(proj.project_id):
+                has_dfm, can_ft, has_src = self.inspect_run_transfer_assets(
+                    proj.project_id,
+                    run.run_id,
+                    s3_rel_keys=s3_keys,
+                )
+                # Also honor metadata pointer when run was completed on cloud and pulled
+                if run.dfm_rel_path and not has_dfm:
+                    has_dfm = (self.project_dir(proj.project_id) / run.dfm_rel_path).is_file()
+                if not has_dfm and not can_ft:
+                    continue
+
+                dfm_ws_rel = (
+                    f"projects/{proj.project_id}/training_runs/{run.run_id}/model.dfm"
+                    if has_dfm
+                    else None
+                )
+                prev_ws_rel = (
+                    f"projects/{proj.project_id}/{run.latest_preview_rel_path.lstrip('/')}"
+                    if run.latest_preview_rel_path
+                    else None
+                )
+                entries.append(
+                    LibraryModelEntry(
+                        model_id=f"run:{proj.project_id}:{run.run_id}",
+                        name=f"{proj.name} · {run.run_id}",
+                        notes=f"Auto-discovered from project '{proj.name}' (Track #{run.track_id})",
+                        source_kind="project_run",
+                        dfm_workspace_rel_path=dfm_ws_rel,
+                        has_dfm=has_dfm,
+                        can_finetune=can_ft,
+                        has_inherited_src_aligned=has_src,
+                        base_project_id=proj.project_id,
+                        base_project_name=proj.name,
+                        base_run_id=run.run_id,
+                        resolution=run.config.resolution,
+                        archi=run.config.archi,
+                        face_type=run.config.face_type,
+                        steps_trained=run.current_step,
+                        preview_workspace_rel_path=prev_ws_rel,
+                        created_at=run.created_at,
+                        updated_at=run.updated_at,
+                    )
+                )
+
+        return entries
+
+    # --- V5 Shared Voice Library & Per-Project Voice Studio Storage ---
+
+    def voice_model_dir(self, voice_id: str) -> Path:
+        if not voice_id or "/" in voice_id or "\\" in voice_id or ".." in voice_id:
+            raise ValueError(f"Invalid voice id: {voice_id}")
+        return self.voice_library_dir / voice_id
+
+    def save_voice_model(self, meta: VoiceModelMeta) -> None:
+        meta.updated_at = utc_now_iso()
+        vdir = self.voice_model_dir(meta.voice_id)
+        vdir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(vdir / "voice.json", meta)
+
+    def load_voice_model(self, voice_id: str) -> VoiceModelMeta:
+        vpath = self.voice_model_dir(voice_id) / "voice.json"
+        if not vpath.is_file():
+            raise FileNotFoundError(f"Voice model not found: {voice_id}")
+        return read_json_model(vpath, VoiceModelMeta)
+
+    def list_voice_models(self) -> list[VoiceModelMeta]:
+        if not self.voice_library_dir.is_dir():
+            return []
+        out: list[VoiceModelMeta] = []
+        for child in sorted(self.voice_library_dir.iterdir()):
+            vpath = child / "voice.json"
+            if vpath.is_file():
+                try:
+                    out.append(read_json_model(vpath, VoiceModelMeta))
+                except (OSError, ValueError) as exc:
+                    logger.debug("Skipping unreadable voice model %s: %s", vpath, exc)
+                    continue
+        out.sort(key=lambda m: m.updated_at, reverse=True)
+        return out
+
+    def delete_voice_model(self, voice_id: str) -> bool:
+        vdir = self.voice_model_dir(voice_id)
+        if not vdir.exists():
+            return False
+        shutil.rmtree(vdir)
+        return True
+
+    def project_voice_dir(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / "voice"
+
+    def voice_stems_dir(self, project_id: str) -> Path:
+        return self.project_voice_dir(project_id) / "stems"
+
+    def voice_recordings_dir(self, project_id: str) -> Path:
+        return self.project_voice_dir(project_id) / "recordings"
+
+    def voice_takes_dir(self, project_id: str) -> Path:
+        return self.project_voice_dir(project_id) / "takes"
+
+    def voice_take_dir(self, project_id: str, take_id: str) -> Path:
+        if not take_id or "/" in take_id or "\\" in take_id or ".." in take_id:
+            raise ValueError(f"Invalid voice take id: {take_id}")
+        return self.voice_takes_dir(project_id) / take_id
+
+    def save_video_audio_analysis(self, analysis: VideoAudioAnalysis) -> None:
+        analysis.updated_at = utc_now_iso()
+        sdir = self.voice_stems_dir(analysis.project_id)
+        sdir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(sdir / "speakers.json", analysis)
+
+    def load_video_audio_analysis(self, project_id: str) -> VideoAudioAnalysis | None:
+        spath = self.voice_stems_dir(project_id) / "speakers.json"
+        if not spath.is_file():
+            return None
+        return read_json_model(spath, VideoAudioAnalysis)
+
+    def save_voice_recording(self, rec: VoiceRecordingMeta) -> None:
+        rdir = self.voice_recordings_dir(rec.project_id)
+        rdir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(rdir / f"{rec.recording_id}.json", rec)
+
+    def load_voice_recording(self, project_id: str, recording_id: str) -> VoiceRecordingMeta:
+        rpath = self.voice_recordings_dir(project_id) / f"{recording_id}.json"
+        if not rpath.is_file():
+            raise FileNotFoundError(f"Voice recording not found: {recording_id}")
+        return read_json_model(rpath, VoiceRecordingMeta)
+
+    def list_voice_recordings(self, project_id: str) -> list[VoiceRecordingMeta]:
+        rdir = self.voice_recordings_dir(project_id)
+        if not rdir.is_dir():
+            return []
+        out: list[VoiceRecordingMeta] = []
+        for jf in sorted(rdir.glob("*.json")):
+            try:
+                out.append(read_json_model(jf, VoiceRecordingMeta))
+            except (OSError, ValueError) as exc:
+                logger.debug("Skipping unreadable voice recording %s: %s", jf, exc)
+                continue
+        out.sort(key=lambda r: r.created_at, reverse=True)
+        return out
+
+    def save_voice_take(self, take: VoiceTakeMeta) -> None:
+        take.updated_at = utc_now_iso()
+        tdir = self.voice_take_dir(take.project_id, take.take_id)
+        tdir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(tdir / "take.json", take)
+
+    def load_voice_take(self, project_id: str, take_id: str) -> VoiceTakeMeta:
+        tpath = self.voice_take_dir(project_id, take_id) / "take.json"
+        if not tpath.is_file():
+            raise FileNotFoundError(f"Voice take not found: {take_id}")
+        return read_json_model(tpath, VoiceTakeMeta)
+
+    def list_voice_takes(self, project_id: str) -> list[VoiceTakeMeta]:
+        tdir = self.voice_takes_dir(project_id)
+        if not tdir.is_dir():
+            return []
+        out: list[VoiceTakeMeta] = []
+        for child in sorted(tdir.iterdir()):
+            tpath = child / "take.json"
+            if tpath.is_file():
+                try:
+                    out.append(read_json_model(tpath, VoiceTakeMeta))
+                except (OSError, ValueError) as exc:
+                    logger.debug("Skipping unreadable voice take %s: %s", tpath, exc)
+                    continue
+        out.sort(key=lambda t: t.created_at, reverse=True)
+        return out
+
+    # --- V5.1 Local Face Compatibility Reports & Candidate Leaderboard ---
+
+    def compatibility_dir(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / "compatibility"
+
+    def compatibility_report_dir(self, project_id: str, report_id: str) -> Path:
+        if not report_id or "/" in report_id or "\\" in report_id or ".." in report_id:
+            raise ValueError(f"Invalid compatibility report id: {report_id}")
+        return self.compatibility_dir(project_id) / report_id
+
+    def save_compatibility_report(self, report: FaceCompatibilityReport) -> None:
+        rdir = self.compatibility_report_dir(report.project_id, report.report_id)
+        rdir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(rdir / "report.json", report)
+
+    def load_compatibility_report(self, project_id: str, report_id: str) -> FaceCompatibilityReport:
+        rpath = self.compatibility_report_dir(project_id, report_id) / "report.json"
+        if not rpath.is_file():
+            raise FileNotFoundError(f"Compatibility report not found: {report_id}")
+        return read_json_model(rpath, FaceCompatibilityReport)
+
+    def list_compatibility_reports(self, project_id: str) -> list[FaceCompatibilityReport]:
+        cdir = self.compatibility_dir(project_id)
+        if not cdir.is_dir():
+            return []
+        out: list[FaceCompatibilityReport] = []
+        for child in sorted(cdir.iterdir()):
+            rpath = child / "report.json"
+            if rpath.is_file():
+                try:
+                    out.append(read_json_model(rpath, FaceCompatibilityReport))
+                except (OSError, ValueError) as exc:
+                    logger.debug("Skipping unreadable compatibility report %s: %s", rpath, exc)
+                    continue
+        out.sort(key=lambda r: (r.overall_score, r.created_at), reverse=True)
+        return out
+
+    def delete_compatibility_report(self, project_id: str, report_id: str) -> bool:
+        rdir = self.compatibility_report_dir(project_id, report_id)
+        if not rdir.is_dir():
+            return False
+        shutil.rmtree(rdir)
+        return True

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowRightLeft,
   Check,
@@ -19,6 +19,7 @@ import {
   buildReassignRangeOp,
   buildRenameOp,
   buildSplitOp,
+  resolveMergeTarget,
   type NewTrackEditPayload,
 } from "../utils/editBuilders";
 import { trackHexColor } from "../utils/overlayMath";
@@ -56,6 +57,7 @@ export function TrackInspectorPanel({
 }: TrackInspectorPanelProps) {
   const [roleFilter, setRoleFilter] = useState<"all" | "primary" | "minor">("all");
   const [checkedIds, setCheckedIds] = useState<number[]>([]);
+  const [mergeTargetChoice, setMergeTargetChoice] = useState<number | null>(null);
   const [renamingId, setRenamingId] = useState<number | null>(null);
   const [renameText, setRenameText] = useState("");
 
@@ -64,14 +66,33 @@ export function TrackInspectorPanel({
   const [reassignTargetId, setReassignTargetId] = useState<number>(1);
   const [localError, setLocalError] = useState<string | null>(null);
 
-  const tracks = index?.tracks ?? [];
+  const tracks = useMemo(() => index?.tracks ?? [], [index]);
   const visibleTracks = tracks.filter((t) => {
     if (roleFilter === "primary") return t.role === "primary" && !t.ignored;
     if (roleFilter === "minor") return t.role === "minor" || t.ignored;
     return true;
   });
 
+  // Drop stale checked IDs whenever tracks change (e.g. after merge/undo)
+  useEffect(() => {
+    const valid = new Set(tracks.map((t) => t.track_id));
+    setCheckedIds((prev) => {
+      const next = prev.filter((id) => valid.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [tracks]);
+
   const selectedTrack = tracks.find((t) => t.track_id === selectedTrackId) ?? null;
+  const effectiveMergeTarget = useMemo(
+    () => resolveMergeTarget(checkedIds, mergeTargetChoice, selectedTrackId, tracks),
+    [checkedIds, mergeTargetChoice, selectedTrackId, tracks],
+  );
+  const checkedTrackObjs = useMemo(
+    () => tracks.filter((t) => checkedIds.includes(t.track_id)),
+    [tracks, checkedIds],
+  );
+  const effectiveTargetTrack =
+    tracks.find((t) => t.track_id === effectiveMergeTarget) ?? null;
 
   const runEdit = async (fn: () => NewTrackEditPayload) => {
     setLocalError(null);
@@ -90,10 +111,13 @@ export function TrackInspectorPanel({
   };
 
   const handleMergeChecked = async () => {
-    const target = selectedTrackId ?? checkedIds[0];
-    if (target == null) return;
-    await runEdit(() => buildMergeOp(checkedIds, target));
+    if (effectiveMergeTarget == null) return;
+    const validChecked = checkedTrackObjs.map((t) => t.track_id);
+    if (validChecked.length < 2) return;
+    await runEdit(() => buildMergeOp(validChecked, effectiveMergeTarget));
     setCheckedIds([]);
+    setMergeTargetChoice(null);
+    onSelectTrack(effectiveMergeTarget);
   };
 
   const handleRenameSubmit = async (tid: number) => {
@@ -149,25 +173,38 @@ export function TrackInspectorPanel({
       {localError && <p className="text-xs text-rose-400">{localError}</p>}
 
       {/* Merge Checked Action */}
-      {checkedIds.length >= 2 && (
-        <div className="p-2.5 rounded-lg bg-sky-500/10 border border-sky-500/40 flex items-center justify-between gap-2">
-          <span className="text-[11px] text-sky-200">
-            Merge {checkedIds.length} tracks into{" "}
-            <strong>
-              {selectedTrack && checkedIds.includes(selectedTrack.track_id)
-                ? selectedTrack.label
-                : `Face ${checkedIds[0]}`}
-            </strong>
-          </span>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={handleMergeChecked}
-            className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-sky-500 hover:bg-sky-400 text-slate-950 inline-flex items-center gap-1"
-          >
-            <GitMerge className="w-3 h-3" />
-            Merge
-          </button>
+      {checkedTrackObjs.length >= 2 && effectiveMergeTarget != null && (
+        <div className="p-2.5 rounded-lg bg-sky-500/10 border border-sky-500/40 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-sky-200 flex-1 min-w-0">
+              <span className="shrink-0">Merge {checkedTrackObjs.length} into</span>
+              <select
+                value={effectiveMergeTarget}
+                onChange={(e) => setMergeTargetChoice(Number(e.target.value))}
+                className="bg-studio-bg border border-sky-500/40 rounded px-1.5 py-0.5 text-[11px] font-semibold text-white min-w-0 flex-1"
+              >
+                {checkedTrackObjs.map((t) => (
+                  <option key={t.track_id} value={t.track_id}>
+                    {t.label} (#{t.track_id} · {t.frame_count}f{t.ignored ? " · ignored" : ""})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleMergeChecked}
+              className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-sky-500 hover:bg-sky-400 text-slate-950 inline-flex items-center gap-1 shrink-0"
+            >
+              <GitMerge className="w-3 h-3" />
+              Merge
+            </button>
+          </div>
+          {effectiveTargetTrack?.ignored && (
+            <p className="text-[10px] text-amber-300">
+              Note: {effectiveTargetTrack.label} is currently ignored — un-ignore it after merging to see it on the timeline.
+            </p>
+          )}
         </div>
       )}
 

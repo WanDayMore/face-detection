@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
+import pickle
+import re
 import shutil
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import requests
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -34,13 +40,19 @@ class DFLPretrainedSpec:
     label: str
     resolution: Literal[192, 224, 256, 320, 384]
     archi: Literal["liae-ud", "liae-udt", "df-ud", "df-udt"]
-    face_type: Literal["wf", "head"]
+    face_type: Literal["wf", "f", "head"]
     description: str
     urls: tuple[str, ...]
     size_mb_approx: int
     recommended_vram_gb: int
     default_batch_size: int
     default_steps: int
+    ae_dims: int | None = None
+    e_dims: int | None = None
+    d_dims: int | None = None
+    d_mask_dims: int | None = None
+    iterations: int | None = None
+    adabelief: bool | None = None
 
 
 MODEL_SPECS: dict[str, ModelSpec] = {
@@ -244,6 +256,11 @@ DFL_PRETRAINED_SPECS: dict[str, DFLPretrainedSpec] = {
         recommended_vram_gb=12,
         default_batch_size=12,
         default_steps=35_000,
+        ae_dims=256,
+        e_dims=64,
+        d_dims=64,
+        d_mask_dims=16,
+        iterations=1_000_000,
     ),
     "dfl_wf_256_rtm": DFLPretrainedSpec(
         key="dfl_wf_256_rtm",
@@ -275,6 +292,27 @@ DFL_PRETRAINED_SPECS: dict[str, DFLPretrainedSpec] = {
         default_batch_size=6,
         default_steps=80_000,
     ),
+    "dfl_df_256_f": DFLPretrainedSpec(
+        key="dfl_df_256_f",
+        label="DFL DF-UDT 256 Full-Face (447k iters · Direct HF)",
+        resolution=256,
+        archi="df-udt",
+        face_type="f",
+        description="Direct zero-login HuggingFace DF-UDT 256px Full-Face (brows-to-chin) pretrained base for preserving reference eye and bone proportions.",
+        urls=(
+            "https://huggingface.co/datasets/dimanchkek/Deepfacelive-DFM-Models/resolve/main/Pretrained/model-DF-UDT256F.zip",
+        ),
+        size_mb_approx=1035,
+        recommended_vram_gb=12,
+        default_batch_size=12,
+        default_steps=50_000,
+        ae_dims=256,
+        e_dims=64,
+        d_dims=64,
+        d_mask_dims=22,
+        iterations=447_515,
+        adabelief=True,
+    ),
 }
 
 
@@ -296,8 +334,285 @@ def _has_dfl_weight_files(model_dir: Path) -> bool:
     )
 
 
+_ALLOWED_DFL_RESOLUTIONS: tuple[int, ...] = (192, 224, 256, 320, 384)
+_IMPORT_META_FILENAME = ".import_meta.json"
+
+
+def _normalize_dfl_resolution(raw: Any) -> Literal[192, 224, 256, 320, 384] | None:
+    if raw is None:
+        return None
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if val in _ALLOWED_DFL_RESOLUTIONS:
+        return val  # type: ignore[return-value]
+    if 128 <= val <= 512:
+        nearest = min(_ALLOWED_DFL_RESOLUTIONS, key=lambda r: abs(r - val))
+        return nearest  # type: ignore[return-value]
+    return None
+
+
+def _normalize_dfl_archi(raw: Any) -> Literal["liae-ud", "liae-udt", "df-ud", "df-udt"] | None:
+    if not raw:
+        return None
+    s = str(raw).strip().lower().replace("_", "-")
+    if s.startswith("df-udt"):
+        return "df-udt"
+    if s.startswith("df-ud") or s == "df-u":
+        return "df-ud"
+    if s.startswith("df-"):
+        return "df-udt" if "t" in s else "df-ud"
+    if s == "df":
+        return "df-udt"
+    if s.startswith("liae-udt"):
+        return "liae-udt"
+    if s.startswith("liae-ud") or s == "liae-u":
+        return "liae-ud"
+    if s.startswith("liae"):
+        return "liae-udt" if "t" in s else "liae-ud"
+    return None
+
+
+def _normalize_dfl_face_type(raw: Any) -> Literal["wf", "f", "head"] | None:
+    if not raw:
+        return None
+    s = str(raw).strip().lower()
+    if s in {"wf", "whole_face", "wholeface", "whole-face"}:
+        return "wf"
+    if s in {"f", "full_face", "fullface", "full-face", "full"}:
+        return "f"
+    if s == "head":
+        return "head"
+    return None
+
+
+def _parse_int_opt(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        cleaned = str(raw).replace(",", "").replace("_", "").strip()
+        return int(cleaned)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_bool_opt(raw: Any) -> bool | None:
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if s in {"true", "1", "yes", "y"}:
+        return True
+    if s in {"false", "0", "no", "n"}:
+        return False
+    return None
+
+
+def _find_dfl_metadata_files(model_dir: Path, suffix: str) -> list[Path]:
+    """Find DFL metadata files at root or 1-level nested subfolders (e.g. `model/`)."""
+    hits: list[Path] = []
+    if not model_dir.is_dir():
+        return hits
+    suf_low = suffix.lower()
+    for p in sorted(model_dir.iterdir()):
+        if p.is_file() and p.name.lower().endswith(suf_low):
+            hits.append(p)
+        elif p.is_dir() and not p.name.startswith("."):
+            for child in sorted(p.iterdir()):
+                if child.is_file() and child.name.lower().endswith(suf_low):
+                    hits.append(child)
+    return hits
+
+
+def inspect_dfl_pretrained_dir(model_dir: Path) -> dict[str, Any]:
+    """Introspect a DFL SAEHD pretrained directory via `*_SAEHD_data.dat` -> `*_SAEHD_summary.txt` -> `.npy` names."""
+    resolution: Literal[192, 224, 256, 320, 384] | None = None
+    archi: Literal["liae-ud", "liae-udt", "df-ud", "df-udt"] | None = None
+    face_type: Literal["wf", "f", "head"] | None = None
+    ae_dims: int | None = None
+    e_dims: int | None = None
+    d_dims: int | None = None
+    d_mask_dims: int | None = None
+    iterations: int | None = None
+    adabelief: bool | None = None
+
+    # 1. Primary: Read pickled `*_SAEHD_data.dat` (or `*data.dat`)
+    dat_files = _find_dfl_metadata_files(model_dir, "_saehd_data.dat") or _find_dfl_metadata_files(
+        model_dir, "data.dat"
+    )
+    for dat_path in dat_files:
+        try:
+            with open(dat_path, "rb") as fh:
+                payload = pickle.load(fh)
+        except Exception as exc:  # noqa: BLE001 — Corrupt/incompatible pickle falls through to summary.txt/.npy
+            logger.debug("Skipping unreadable DFL metadata file %s (%s)", dat_path, exc)
+            continue
+        if not isinstance(payload, dict):
+            continue
+        opts = payload.get("options") if isinstance(payload.get("options"), dict) else payload
+        if resolution is None:
+            resolution = _normalize_dfl_resolution(opts.get("resolution"))
+        if archi is None:
+            archi = _normalize_dfl_archi(opts.get("archi"))
+        if face_type is None:
+            face_type = _normalize_dfl_face_type(opts.get("face_type"))
+        if ae_dims is None:
+            ae_dims = _parse_int_opt(opts.get("ae_dims"))
+        if e_dims is None:
+            e_dims = _parse_int_opt(opts.get("e_dims"))
+        if d_dims is None:
+            d_dims = _parse_int_opt(opts.get("d_dims"))
+        if d_mask_dims is None:
+            d_mask_dims = _parse_int_opt(opts.get("d_mask_dims"))
+        if adabelief is None:
+            adabelief = _parse_bool_opt(opts.get("adabelief"))
+        if iterations is None:
+            iterations = _parse_int_opt(payload.get("iter"))
+        break
+
+    # 2. Secondary fallback: Parse `*_SAEHD_summary.txt` (or `*summary.txt`)
+    summary_files = _find_dfl_metadata_files(model_dir, "_saehd_summary.txt") or _find_dfl_metadata_files(
+        model_dir, "summary.txt"
+    )
+    for sum_path in summary_files:
+        try:
+            text = sum_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if resolution is None:
+            m = re.search(r"(?im)^\s*[\|=*\s]*resolution\s*:\s*(\d+)", text)
+            if m:
+                resolution = _normalize_dfl_resolution(m.group(1))
+        if archi is None:
+            m = re.search(r"(?im)^\s*[\|=*\s]*archi\s*:\s*([A-Za-z0-9_-]+)", text)
+            if m:
+                archi = _normalize_dfl_archi(m.group(1))
+        if face_type is None:
+            m = re.search(r"(?im)^\s*[\|=*\s]*face_type\s*:\s*([A-Za-z_-]+)", text)
+            if m:
+                face_type = _normalize_dfl_face_type(m.group(1))
+        if ae_dims is None:
+            m = re.search(r"(?im)^\s*[\|=*\s]*ae_dims\s*:\s*(\d+)", text)
+            if m:
+                ae_dims = _parse_int_opt(m.group(1))
+        if e_dims is None:
+            m = re.search(r"(?im)^\s*[\|=*\s]*e_dims\s*:\s*(\d+)", text)
+            if m:
+                e_dims = _parse_int_opt(m.group(1))
+        if d_dims is None:
+            m = re.search(r"(?im)^\s*[\|=*\s]*d_dims\s*:\s*(\d+)", text)
+            if m:
+                d_dims = _parse_int_opt(m.group(1))
+        if d_mask_dims is None:
+            m = re.search(r"(?im)^\s*[\|=*\s]*d_mask_dims\s*:\s*(\d+)", text)
+            if m:
+                d_mask_dims = _parse_int_opt(m.group(1))
+        if adabelief is None:
+            m = re.search(r"(?im)^\s*[\|=*\s]*adabelief\s*:\s*(True|False)", text)
+            if m:
+                adabelief = _parse_bool_opt(m.group(1))
+        if iterations is None:
+            m = re.search(r"(?im)Current\s+iteration\s*:\s*([0-9,_]+)", text)
+            if m:
+                iterations = _parse_int_opt(m.group(1))
+
+    # 3. Tertiary fallback: Infer architecture from `.npy` tensor filenames & folder name hints
+    if archi is None and model_dir.is_dir():
+        npy_names = [p.name.lower() for p in model_dir.rglob("*.npy") if p.is_file()]
+        has_dec_src = any("decoder_src" in n for n in npy_names)
+        has_dec_dst = any("decoder_dst" in n for n in npy_names)
+        has_inter_ab = any("inter_ab" in n or "inter_b" in n for n in npy_names)
+        if has_dec_src and has_dec_dst:
+            archi = "df-udt"
+        elif has_inter_ab:
+            archi = "liae-udt"
+
+    folder_low = model_dir.name.lower()
+    if archi is None:
+        if "df-udt" in folder_low or "df_udt" in folder_low or "dfudt" in folder_low:
+            archi = "df-udt"
+        elif "df-ud" in folder_low or "df_ud" in folder_low:
+            archi = "df-ud"
+        elif "liae-udt" in folder_low or "liae_udt" in folder_low:
+            archi = "liae-udt"
+        elif "liae-ud" in folder_low or "liae_ud" in folder_low:
+            archi = "liae-ud"
+    if resolution is None:
+        for res_cand in (384, 320, 256, 224, 192):
+            if str(res_cand) in folder_low:
+                resolution = res_cand  # type: ignore[assignment]
+                break
+    if face_type is None:
+        if re.search(r"(?:^|[_\-\s])wf(?:$|[_\-\s])|whole", folder_low):
+            face_type = "wf"
+        elif re.search(r"(?:^|[_\-\s])head(?:$|[_\-\s])", folder_low):
+            face_type = "head"
+        elif re.search(r"(?:\d+f(?:$|[_\-\s])|(?:^|[_\-\s])full(?:$|[_\-\s_]))", folder_low):
+            face_type = "f"
+
+    eff_res: Literal[192, 224, 256, 320, 384] = resolution or 256
+    eff_archi: Literal["liae-ud", "liae-udt", "df-ud", "df-udt"] = archi or "liae-udt"
+    eff_ft: Literal["wf", "f", "head"] = face_type or "wf"
+
+    if eff_res <= 224:
+        default_bs, rec_vram, default_steps = 16, 12, 35_000
+    elif eff_res <= 256:
+        default_bs, rec_vram, default_steps = 12, 16, 50_000
+    elif eff_res <= 320:
+        default_bs, rec_vram, default_steps = 8, 24, 65_000
+    else:
+        default_bs, rec_vram, default_steps = 4, 24, 80_000
+
+    size_mb = (
+        round(sum(f.stat().st_size for f in model_dir.rglob("*") if f.is_file()) / (1024 * 1024))
+        if model_dir.is_dir()
+        else 0
+    )
+
+    return {
+        "resolution": eff_res,
+        "archi": eff_archi,
+        "face_type": eff_ft,
+        "ae_dims": ae_dims,
+        "e_dims": e_dims,
+        "d_dims": d_dims,
+        "d_mask_dims": d_mask_dims,
+        "iterations": iterations,
+        "adabelief": adabelief,
+        "recommended_vram_gb": rec_vram,
+        "default_batch_size": default_bs,
+        "default_steps": default_steps,
+        "size_mb_approx": size_mb,
+    }
+
+
+def _slugify_dfl_key(name: str) -> str:
+    """Turn a user-friendly model label into a safe directory key under `dfl_pretrained/`."""
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", (name or "").strip().lower())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
+    if not cleaned:
+        cleaned = "custom_dfl_model"
+    if cleaned in {"scratch", "finetune"} or cleaned in DFL_PRETRAINED_SPECS:
+        cleaned = f"custom_{cleaned}"
+    return cleaned[:64]
+
+
+def _unwrap_single_subdir(root: Path) -> Path:
+    """Descend through up to 3 single-directory wrapper layers (e.g. `DF-UDT320/model/`)."""
+    cur = root
+    for _ in range(3):
+        entries = [p for p in cur.iterdir() if p.name != "__MACOSX" and not p.name.startswith(".")]
+        if len(entries) == 1 and entries[0].is_dir():
+            cur = entries[0]
+        else:
+            break
+    return cur
+
+
 def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
-    """Extract a zip archive safely (zip-slip guarded) and flatten a single top-level folder if present."""
+    """Extract a zip archive safely (zip-slip guarded) and flatten single wrapper subfolders if present."""
     tmp_extract = dest_dir.parent / f".{dest_dir.name}.extracting"
     if tmp_extract.exists():
         shutil.rmtree(tmp_extract, ignore_errors=True)
@@ -307,13 +622,18 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
         with zipfile.ZipFile(zip_path, "r") as zf:
             for member in zf.infolist():
                 target = (tmp_extract / member.filename).resolve()
-                if not str(target).startswith(str(base_resolved)):
-                    raise ValueError(f"Blocked unsafe zip path: {member.filename}")
+                try:
+                    target.relative_to(base_resolved)
+                except ValueError as exc:
+                    raise ValueError(f"Blocked unsafe zip path: {member.filename}") from exc
                 zf.extract(member, tmp_extract)
 
-        # If archive wraps all files inside a single root folder, unwrap it cleanly
-        entries = [p for p in tmp_extract.iterdir() if p.name != "__MACOSX"]
-        src_root = entries[0] if (len(entries) == 1 and entries[0].is_dir()) else tmp_extract
+        # Unwrap single wrapper folder(s) like `DF-UDT320/model/` cleanly
+        src_root = _unwrap_single_subdir(tmp_extract)
+        if not _has_dfl_weight_files(src_root):
+            raise ValueError(
+                "Archive did not contain any DeepFaceLab SAEHD weight files (.npy, .dat, or .dfm)."
+            )
 
         if dest_dir.exists():
             shutil.rmtree(dest_dir, ignore_errors=True)
@@ -357,13 +677,61 @@ class ModelRegistry:
         pack_dir = self.insightface_root / "models" / pack_name
         return pack_dir.is_dir() and any(pack_dir.glob("*.onnx"))
 
+    def _build_custom_dfl_item(self, child: Path) -> dict[str, Any]:
+        meta = inspect_dfl_pretrained_dir(child)
+        custom_label: str | None = None
+        meta_file = child / _IMPORT_META_FILENAME
+        if meta_file.is_file():
+            try:
+                raw_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                if isinstance(raw_meta, dict) and isinstance(raw_meta.get("label"), str):
+                    custom_label = raw_meta["label"].strip() or None
+            except (OSError, ValueError):
+                custom_label = None
+
+        archi_upper = str(meta["archi"]).upper()
+        ft_upper = str(meta["face_type"]).upper()
+        dims_parts = []
+        if meta["ae_dims"] is not None:
+            dims_parts.append(f"ae{meta['ae_dims']}")
+        if meta["e_dims"] is not None:
+            dims_parts.append(f"e{meta['e_dims']}")
+        if meta["d_dims"] is not None:
+            dims_parts.append(f"d{meta['d_dims']}")
+        dims_str = "/".join(dims_parts)
+        iters_str = f"{round(meta['iterations'] / 1000)}k iters" if meta["iterations"] else ""
+        summary_bits = [b for b in [archi_upper, f"{meta['resolution']}px", ft_upper, iters_str, dims_str] if b]
+
+        return {
+            "key": child.name,
+            "label": custom_label or f"{child.name} ({archi_upper} {meta['resolution']}px {ft_upper})",
+            "resolution": meta["resolution"],
+            "archi": meta["archi"],
+            "face_type": meta["face_type"],
+            "ae_dims": meta["ae_dims"],
+            "e_dims": meta["e_dims"],
+            "d_dims": meta["d_dims"],
+            "d_mask_dims": meta["d_mask_dims"],
+            "iterations": meta["iterations"],
+            "adabelief": meta["adabelief"],
+            "description": f"Imported pretrained DeepFaceLab checkpoint ({' · '.join(summary_bits)}) in models_cache/dfl_pretrained/{child.name}",
+            "size_mb_approx": meta["size_mb_approx"],
+            "recommended_vram_gb": meta["recommended_vram_gb"],
+            "default_batch_size": meta["default_batch_size"],
+            "default_steps": meta["default_steps"],
+            "source": "custom",
+            "installed": True,
+            "path": str(child),
+        }
+
     def list_dfl_pretrained(self) -> list[dict]:
-        """List catalog pretrained DFL Whole-Face models plus any custom folders dropped in `dfl_pretrained/`."""
+        """List catalog pretrained DFL models plus introspected custom folders in `dfl_pretrained/`."""
         items: list[dict] = []
         seen: set[str] = set()
         for spec in DFL_PRETRAINED_SPECS.values():
             p = self.dfl_pretrained_path(spec.key)
             installed = _has_dfl_weight_files(p)
+            inspected = inspect_dfl_pretrained_dir(p) if installed else {}
             seen.add(spec.key)
             items.append(
                 {
@@ -372,6 +740,12 @@ class ModelRegistry:
                     "resolution": spec.resolution,
                     "archi": spec.archi,
                     "face_type": spec.face_type,
+                    "ae_dims": spec.ae_dims if spec.ae_dims is not None else inspected.get("ae_dims"),
+                    "e_dims": spec.e_dims if spec.e_dims is not None else inspected.get("e_dims"),
+                    "d_dims": spec.d_dims if spec.d_dims is not None else inspected.get("d_dims"),
+                    "d_mask_dims": spec.d_mask_dims if spec.d_mask_dims is not None else inspected.get("d_mask_dims"),
+                    "iterations": spec.iterations if spec.iterations is not None else inspected.get("iterations"),
+                    "adabelief": spec.adabelief if spec.adabelief is not None else inspected.get("adabelief"),
                     "description": spec.description,
                     "size_mb_approx": spec.size_mb_approx,
                     "recommended_vram_gb": spec.recommended_vram_gb,
@@ -383,32 +757,93 @@ class ModelRegistry:
                 }
             )
 
-        # Discover custom user-dropped pretrained DFL model folders in Drive `models_cache/dfl_pretrained/`
+        # Discover & introspect custom user-imported pretrained DFL folders in `models_cache/dfl_pretrained/`
         if self.dfl_pretrained_dir.is_dir():
             for child in sorted(self.dfl_pretrained_dir.iterdir()):
                 if child.name.startswith(".") or child.name in seen:
                     continue
                 if child.is_dir() and _has_dfl_weight_files(child):
-                    items.append(
-                        {
-                            "key": child.name,
-                            "label": f"Custom Drive Model: {child.name}",
-                            "resolution": 256,
-                            "archi": "liae-udt",
-                            "face_type": "wf",
-                            "description": f"User-supplied pretrained DeepFaceLab model in models_cache/dfl_pretrained/{child.name}",
-                            "size_mb_approx": round(
-                                sum(f.stat().st_size for f in child.rglob("*") if f.is_file()) / (1024 * 1024)
-                            ),
-                            "recommended_vram_gb": 16,
-                            "default_batch_size": 8,
-                            "default_steps": 50_000,
-                            "source": "custom",
-                            "installed": True,
-                            "path": str(child),
-                        }
-                    )
+                    items.append(self._build_custom_dfl_item(child))
         return items
+
+    def import_dfl_pretrained_archive(self, zip_path: Path | str, name: str = "") -> dict[str, Any]:
+        """Unpack a `.zip` DeepFaceLab SAEHD pretrained checkpoint safely into `models_cache/dfl_pretrained/<key>/`."""
+        src_zip = Path(zip_path).expanduser().resolve()
+        if not src_zip.is_file():
+            raise FileNotFoundError(f"ZIP archive not found: {src_zip}")
+        if not zipfile.is_zipfile(src_zip):
+            raise ValueError(f"File is not a valid ZIP archive: {src_zip.name}")
+
+        display_name = (name or "").strip() or src_zip.stem
+        key = _slugify_dfl_key(display_name)
+        dest_dir = self.dfl_pretrained_path(key)
+        _safe_extract_zip(src_zip, dest_dir)
+        (dest_dir / _IMPORT_META_FILENAME).write_text(
+            json.dumps({"label": display_name}, indent=2),
+            encoding="utf-8",
+        )
+        return self._build_custom_dfl_item(dest_dir)
+
+    def import_dfl_pretrained_local_path(self, src_path: Path | str, name: str = "") -> dict[str, Any]:
+        """Import a local `.zip` archive or unpacked DeepFaceLab checkpoint directory instantly."""
+        raw = str(src_path).strip().strip('"').strip("'")
+        if not raw:
+            raise ValueError("Source path cannot be empty.")
+        src = Path(raw).expanduser().resolve()
+        if not src.exists():
+            raise FileNotFoundError(f"Local path not found: {src}")
+
+        if src.is_file():
+            if src.suffix.lower() == ".zip" or zipfile.is_zipfile(src):
+                return self.import_dfl_pretrained_archive(src, name=name or src.stem)
+            raise ValueError(
+                f"Expected a .zip archive or unpacked DFL model folder, got file: {src.name}"
+            )
+
+        if not src.is_dir():
+            raise ValueError(f"Unsupported path type: {src}")
+
+        unwrapped = _unwrap_single_subdir(src)
+        if not _has_dfl_weight_files(unwrapped):
+            raise ValueError(
+                f"Folder '{src}' contains no DeepFaceLab SAEHD weight files (.npy, .dat, or .dfm)."
+            )
+
+        display_name = (name or "").strip() or src.name
+        key = _slugify_dfl_key(display_name)
+        dest_dir = self.dfl_pretrained_path(key)
+
+        if unwrapped.resolve() != dest_dir.resolve():
+            staging = dest_dir.parent / f".{dest_dir.name}.importing"
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            try:
+                shutil.copytree(unwrapped, staging)
+                if dest_dir.exists():
+                    shutil.rmtree(dest_dir, ignore_errors=True)
+                shutil.move(str(staging), str(dest_dir))
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+
+        (dest_dir / _IMPORT_META_FILENAME).write_text(
+            json.dumps({"label": display_name}, indent=2),
+            encoding="utf-8",
+        )
+        return self._build_custom_dfl_item(dest_dir)
+
+    def delete_custom_dfl_pretrained(self, key: str) -> bool:
+        """Delete a user-imported custom pretrained DFL base; built-in catalog keys are protected."""
+        raw = (key or "").strip()
+        if not raw or Path(raw).name != raw or raw in {".", ".."} or "/" in raw or "\\" in raw:
+            raise ValueError(f"Invalid DFL pretrained model key: {key}")
+        if raw in DFL_PRETRAINED_SPECS:
+            raise ValueError(f"Cannot delete built-in catalog pretrained base '{raw}'.")
+        target = self.dfl_pretrained_path(raw)
+        if not target.is_dir():
+            return False
+        shutil.rmtree(target)
+        return True
 
     def ensure_dfl_pretrained(
         self,

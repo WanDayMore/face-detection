@@ -6,11 +6,14 @@ import type {
   AWSSessionState,
   DFLPretrainedItem,
   DownloadRunArtifactsResponse,
+  FaceCompatibilityReport,
   FacesetExportConfig,
+  FinetuneMode,
   FrameWindowResponse,
   JobSpec,
   JobTarget,
   JobType,
+  LibraryModelEntry,
   MergePreviewItem,
   ProjectDetailResponse,
   ProjectManifest,
@@ -29,6 +32,13 @@ import type {
   TrainingRunMeta,
   TrimWindow,
   VFXBlendConfig,
+  VideoAudioAnalysis,
+  VoiceConvertConfig,
+  VoiceEngineName,
+  VoiceModelMeta,
+  VoiceRecordingMeta,
+  VoiceTakeMeta,
+  VoiceTrainConfig,
   WorkerHeartbeat,
   WorkspaceInfo,
 } from "../types";
@@ -83,6 +93,32 @@ export const api = {
     requestJson<{ key: string; status: string }>(
       `/api/workspace/dfl-pretrained/${encodeURIComponent(key)}/download`,
       { method: "POST" },
+    ),
+
+  importDflPretrainedUpload: (file: File, name?: string) => {
+    const form = new FormData();
+    form.append("file", file);
+    if (name?.trim()) form.append("name", name.trim());
+    return requestJson<{ model: DFLPretrainedItem; models: DFLPretrainedItem[] }>(
+      "/api/workspace/dfl-pretrained/import-upload",
+      { method: "POST", body: form },
+    );
+  },
+
+  importDflPretrainedPath: (sourcePath: string, name?: string) =>
+    requestJson<{ model: DFLPretrainedItem; models: DFLPretrainedItem[] }>(
+      "/api/workspace/dfl-pretrained/import-path",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source_path: sourcePath, name: name?.trim() ?? "" }),
+      },
+    ),
+
+  deleteDflPretrained: (key: string) =>
+    requestJson<{ deleted: boolean; key: string; models: DFLPretrainedItem[] }>(
+      `/api/workspace/dfl-pretrained/${encodeURIComponent(key)}`,
+      { method: "DELETE" },
     ),
 
   // --- Projects ---
@@ -165,7 +201,7 @@ export const api = {
     ),
 
   // --- Media URLs ---
-  videoUrl: (projectId: string, kind: "source" | "qa" | "swapped", cacheBust?: string | number) => {
+  videoUrl: (projectId: string, kind: "source" | "qa" | "swapped" | "dubbed", cacheBust?: string | number) => {
     const base = `/api/projects/${encodeURIComponent(projectId)}/media/video/${kind}`;
     return cacheBust !== undefined ? `${base}?v=${cacheBust}` : base;
   },
@@ -307,10 +343,10 @@ export const api = {
     projectId: string,
     payload: {
       track_id: number;
-      source_dataset_id: string;
+      source_dataset_id?: string | null;
       preset: TrainingPresetName;
       pretrained_model?: string;
-      face_type?: "wf" | "head";
+      face_type?: "wf" | "f" | "head";
       archi?: "liae-ud" | "liae-udt" | "df-ud" | "df-udt";
       total_steps?: number;
       batch_size?: number;
@@ -323,6 +359,10 @@ export const api = {
       trim_window?: TrimWindow | null;
       target: JobTarget;
       auto_run_local?: boolean;
+      base_run_project_id?: string | null;
+      base_run_id?: string | null;
+      inherit_base_src_aligned?: boolean;
+      finetune_mode?: FinetuneMode;
     },
   ) =>
     requestJson<{ run: TrainingRunMeta; job: JobSpec }>(
@@ -388,6 +428,263 @@ export const api = {
     requestJson<JobSpec>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
       method: "POST",
     }),
+
+  // --- V4.4 Shared Model Library & Cross-Project Reuse ---
+  listModelLibrary: () =>
+    requestJson<{ models: LibraryModelEntry[] }>("/api/model-library"),
+
+  uploadDfmToLibrary: (file: File, name: string, notes = "") => {
+    const form = new FormData();
+    form.append("file", file);
+    form.append("name", name);
+    form.append("notes", notes);
+    return requestJson<LibraryModelEntry>("/api/model-library/upload-dfm", {
+      method: "POST",
+      body: form,
+    });
+  },
+
+  saveRunToLibrary: (payload: {
+    project_id: string;
+    run_id: string;
+    name: string;
+    notes?: string;
+  }) =>
+    requestJson<LibraryModelEntry>("/api/model-library/save-from-run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteLibraryModel: (modelId: string) =>
+    requestJson<{ deleted: boolean; model_id: string }>(
+      `/api/model-library/${encodeURIComponent(modelId)}`,
+      { method: "DELETE" },
+    ),
+
+  libraryPreviewUrl: (modelId: string) =>
+    `/api/model-library/${encodeURIComponent(modelId)}/preview`,
+
+  // --- V5 Voice Trainer, Shared Voice Library & Approval Studio ---
+  listVoiceLibrary: () =>
+    requestJson<{ voices: VoiceModelMeta[] }>("/api/voice-library"),
+
+  createVoiceProfile: (payload: {
+    name: string;
+    engine: VoiceEngineName;
+    notes?: string;
+    files?: File[];
+    importProjectId?: string;
+    importSourceDatasetId?: string;
+  }) => {
+    const form = new FormData();
+    form.append("name", payload.name);
+    form.append("engine", payload.engine);
+    if (payload.notes) form.append("notes", payload.notes);
+    if (payload.importProjectId) form.append("import_project_id", payload.importProjectId);
+    if (payload.importSourceDatasetId) form.append("import_source_dataset_id", payload.importSourceDatasetId);
+    for (const f of payload.files ?? []) {
+      form.append("files", f);
+    }
+    return requestJson<VoiceModelMeta>("/api/voice-library", {
+      method: "POST",
+      body: form,
+    });
+  },
+
+  trainVoiceProfile: (
+    voiceId: string,
+    payload: Partial<VoiceTrainConfig> & { target: JobTarget; auto_run_local?: boolean },
+  ) =>
+    requestJson<{ voice: VoiceModelMeta; job: JobSpec }>(
+      `/api/voice-library/${encodeURIComponent(voiceId)}/train`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  deleteVoiceProfile: (voiceId: string) =>
+    requestJson<{ deleted: boolean; voice_id: string }>(
+      `/api/voice-library/${encodeURIComponent(voiceId)}`,
+      { method: "DELETE" },
+    ),
+
+  voiceLibraryAudioUrl: (voiceId: string, kind: "reference" | "preview") =>
+    `/api/voice-library/${encodeURIComponent(voiceId)}/audio/${kind}`,
+
+  getProjectVoiceStems: (projectId: string) =>
+    requestJson<{ stems: VideoAudioAnalysis | null }>(
+      `/api/projects/${encodeURIComponent(projectId)}/voice/stems`,
+    ),
+
+  prepareProjectVoiceStems: (
+    projectId: string,
+    payload: { target: JobTarget; sync?: boolean; auto_run_local?: boolean },
+  ) =>
+    requestJson<{ mode: "sync" | "queued"; stems?: VideoAudioAnalysis; job?: JobSpec }>(
+      `/api/projects/${encodeURIComponent(projectId)}/voice/stems/prepare`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  listVoiceRecordings: (projectId: string) =>
+    requestJson<{ recordings: VoiceRecordingMeta[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/voice/recordings`,
+    ),
+
+  uploadVoiceRecording: (
+    projectId: string,
+    file: File | Blob,
+    name: string,
+    sourceKind: "upload" | "mic",
+    filename = "recording.webm",
+  ) => {
+    const form = new FormData();
+    form.append("file", file, file instanceof File ? file.name : filename);
+    form.append("name", name);
+    form.append("source_kind", sourceKind);
+    return requestJson<VoiceRecordingMeta>(
+      `/api/projects/${encodeURIComponent(projectId)}/voice/recordings`,
+      { method: "POST", body: form },
+    );
+  },
+
+  listVoiceTakes: (projectId: string) =>
+    requestJson<{ takes: VoiceTakeMeta[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/voice/takes`,
+    ),
+
+  createVoiceTake: (
+    projectId: string,
+    payload: { config: VoiceConvertConfig; target: JobTarget; sync?: boolean; auto_run_local?: boolean },
+  ) =>
+    requestJson<{ mode: "sync" | "queued"; take: VoiceTakeMeta; job?: JobSpec }>(
+      `/api/projects/${encodeURIComponent(projectId)}/voice/takes`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  remixVoiceTake: (
+    projectId: string,
+    takeId: string,
+    payload: {
+      vocal_gain_db: number;
+      bgm_gain_db: number;
+      preserve_bgm: boolean;
+      loudness_match: boolean;
+      recording_offset_sec?: number;
+    },
+  ) =>
+    requestJson<VoiceTakeMeta>(
+      `/api/projects/${encodeURIComponent(projectId)}/voice/takes/${encodeURIComponent(takeId)}/remix`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  setVoiceTakeApproval: (
+    projectId: string,
+    takeId: string,
+    decision: "approved" | "rejected",
+  ) =>
+    requestJson<{ take: VoiceTakeMeta; project: ProjectManifest }>(
+      `/api/projects/${encodeURIComponent(projectId)}/voice/takes/${encodeURIComponent(takeId)}/approval`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision }),
+      },
+    ),
+
+  muxApprovedVoiceTake: (
+    projectId: string,
+    takeId: string,
+    targetVideo: "swapped" | "source" = "swapped",
+  ) =>
+    requestJson<{ ok: boolean; take_id: string; dubbed_output_rel_path: string; project: ProjectManifest }>(
+      `/api/projects/${encodeURIComponent(projectId)}/voice/takes/${encodeURIComponent(takeId)}/mux`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_video: targetVideo }),
+      },
+    ),
+
+  // --- V5.1 Local CPU Face Compatibility Analyzer & Candidate Screener ---
+
+  listCompatibilityReports: (projectId: string) =>
+    requestJson<{ reports: FaceCompatibilityReport[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/compatibility`,
+    ),
+
+  evaluateDatasetCompatibility: (
+    projectId: string,
+    payload: { source_dataset_id: string; track_id: number },
+  ) =>
+    requestJson<FaceCompatibilityReport>(
+      `/api/projects/${encodeURIComponent(projectId)}/compatibility/evaluate-dataset`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  screenCandidateCompatibility: (
+    projectId: string,
+    payload: {
+      candidate_name: string;
+      track_id?: number | null;
+      candidate_photos: File[];
+      target_photos?: File[];
+    },
+  ) => {
+    const form = new FormData();
+    form.append("candidate_name", payload.candidate_name);
+    if (payload.track_id !== undefined && payload.track_id !== null) {
+      form.append("track_id", String(payload.track_id));
+    }
+    for (const f of payload.candidate_photos) {
+      form.append("candidate_photos", f);
+    }
+    for (const f of payload.target_photos ?? []) {
+      form.append("target_photos", f);
+    }
+    return requestJson<FaceCompatibilityReport>(
+      `/api/projects/${encodeURIComponent(projectId)}/compatibility/screen-candidate`,
+      { method: "POST", body: form },
+    );
+  },
+
+  deleteCompatibilityReport: (projectId: string, reportId: string) =>
+    requestJson<{ deleted: boolean; report_id: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/compatibility/${encodeURIComponent(reportId)}`,
+      { method: "DELETE" },
+    ),
+
+  applyCompatibilityVfxMitigation: (projectId: string, reportId: string) =>
+    requestJson<{
+      ok: boolean;
+      project_id: string;
+      report_id: string;
+      recommended_vfx_config: VFXBlendConfig;
+    }>(
+      `/api/projects/${encodeURIComponent(projectId)}/compatibility/${encodeURIComponent(reportId)}/apply-vfx-mitigation`,
+      { method: "POST" },
+    ),
+
+  compatibilityOverlayUrl: (projectId: string, reportId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/compatibility/${encodeURIComponent(reportId)}/overlay`,
 
   // --- V4 AWS EC2 Cloud Compute Control Plane ---
   getAwsConfig: () => requestJson<AWSConfigResponse>("/api/aws/config"),

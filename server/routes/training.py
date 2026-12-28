@@ -19,10 +19,12 @@ from face_pipeline.dense.dataset_builder import (
     validate_v2_duration_or_trim,
 )
 from face_pipeline.dense.landmarker import DenseFaceLandmarker
+from face_pipeline.dfl.presets import FINETUNE_PRESETS, dfl_stage_for_step
 from face_pipeline.models.registry import DFL_PRETRAINED_SPECS
 from face_pipeline.stage2.pipeline import Stage2Runner
 from face_pipeline.stage2.reference_fusion import IMAGE_EXTENSIONS
 from face_pipeline.storage.schemas import (
+    FinetuneMode,
     JobTarget,
     JobType,
     ProjectManifest,
@@ -42,10 +44,10 @@ router = APIRouter(prefix="/api/projects/{project_id}", tags=["v2-training"])
 
 class CreateTrainingRunRequest(BaseModel):
     track_id: int = Field(ge=1)
-    source_dataset_id: str = Field(min_length=1)
+    source_dataset_id: str | None = None
     preset: TrainingPresetName = Field(default="dfl_wf_256_rtm")
     pretrained_model: str | None = None
-    face_type: Literal["wf", "head"] | None = None
+    face_type: Literal["wf", "f", "head"] | None = None
     archi: Literal["liae-ud", "liae-udt", "df-ud", "df-udt"] | None = None
     total_steps: int | None = Field(default=None, ge=1, le=500_000)
     batch_size: int | None = Field(default=None, ge=2, le=64)
@@ -60,6 +62,11 @@ class CreateTrainingRunRequest(BaseModel):
     trim_window: TrimWindow | None = None
     target: JobTarget = JobTarget.COLAB
     auto_run_local: bool = True
+    # V4.4 Fast Cross-Video SAEHD Transfer / Fine-Tuning
+    base_run_project_id: str | None = None
+    base_run_id: str | None = None
+    inherit_base_src_aligned: bool = False
+    finetune_mode: FinetuneMode = "none"
 
 
 class ExtendTrainingRunRequest(BaseModel):
@@ -396,19 +403,45 @@ def create_training_run(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # Verify source dataset exists
-    try:
-        state.ws.load_source_dataset(project_id, body.source_dataset_id)
-    except FileNotFoundError as exc:
+    # Verify source dataset exists if supplied (optional only during V4.4 Fast Fine-Tune with inherited data_src)
+    is_finetune = bool(body.base_run_project_id and body.base_run_id)
+    src_ds_id = (body.source_dataset_id or "").strip() or None
+    if src_ds_id:
+        try:
+            state.ws.load_source_dataset(project_id, src_ds_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Source dataset not found: {src_ds_id}",
+            ) from exc
+    elif not (is_finetune and body.inherit_base_src_aligned):
         raise HTTPException(
-            status_code=404,
-            detail=f"Source dataset not found: {body.source_dataset_id}",
-        ) from exc
+            status_code=400,
+            detail="source_dataset_id is required unless fine-tuning with inherit_base_src_aligned=True.",
+        )
+
+    base_meta: TrainingRunMeta | None = None
+    if is_finetune:
+        try:
+            base_meta = state.ws.load_training_run(body.base_run_project_id or "", body.base_run_id or "")
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Base training run not found: {body.base_run_project_id}/{body.base_run_id}",
+            ) from exc
 
     spec = DFL_PRETRAINED_SPECS.get(body.preset)
+    pretrained_by_key = {item["key"]: item for item in state.registry.list_dfl_pretrained()}
+    eff_pretrained_req = (body.pretrained_model or body.preset).strip()
+    pt_item = (
+        pretrained_by_key.get(eff_pretrained_req)
+        if (base_meta is None and eff_pretrained_req and eff_pretrained_req != "scratch")
+        else None
+    )
+
     cfg_kwargs: dict[str, object] = {
         "preset": body.preset,
-        "pretrained_model": body.pretrained_model or body.preset,
+        "pretrained_model": eff_pretrained_req or body.preset,
     }
     if spec is not None:
         cfg_kwargs.update(
@@ -420,20 +453,66 @@ def create_training_run(
                 "total_steps": spec.default_steps,
             }
         )
-    for field_name in (
-        "face_type",
-        "archi",
-        "total_steps",
-        "batch_size",
-        "eyes_mouth_prio",
-        "uniform_yaw",
-        "true_face_power",
-        "gan_power",
-        "ct_mode",
-        "use_xseg",
-        "preview_interval",
-        "checkpoint_interval",
-    ):
+
+    if base_meta is None and pt_item is not None:
+        pt_archi = str(pt_item.get("archi") or "liae-udt").lower()
+        if body.archi is not None:
+            req_archi = body.archi.lower()
+            if req_archi.startswith("df") and not pt_archi.startswith("df"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Architecture '{req_archi}' cannot load LIAE pretrained base '{eff_pretrained_req}' "
+                        f"({pt_archi}). Choose 'scratch' or a DF-UDT pretrained base (e.g., 'dfl_df_256_f' or "
+                        "an imported DF-UDT folder under models_cache/dfl_pretrained/)."
+                    ),
+                )
+            if req_archi.startswith("liae") and pt_archi.startswith("df"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Architecture '{req_archi}' cannot load DF pretrained base '{eff_pretrained_req}' "
+                        f"({pt_archi}). Choose 'scratch' or a LIAE pretrained base."
+                    ),
+                )
+        # Auto-lock immutable structural dimensions to the selected catalog or custom pretrained checkpoint
+        cfg_kwargs.update(
+            {
+                "resolution": pt_item["resolution"],
+                "archi": pt_item["archi"],
+                "face_type": pt_item["face_type"],
+                "batch_size": pt_item["default_batch_size"],
+                "total_steps": pt_item["default_steps"],
+            }
+        )
+
+    if base_meta is not None:
+        eff_ft_mode: FinetuneMode = (
+            body.finetune_mode if body.finetune_mode != "none" else "same_target_new_scene"
+        )
+        cfg_kwargs.update(
+            {
+                "preset": base_meta.config.preset,
+                "pretrained_model": f"finetune:{base_meta.project_id}/{base_meta.run_id}",
+                "resolution": base_meta.config.resolution,
+                "archi": base_meta.config.archi,
+                "face_type": base_meta.config.face_type,
+                "batch_size": base_meta.config.batch_size,
+                "base_run_project_id": base_meta.project_id,
+                "base_run_id": base_meta.run_id,
+                "inherit_base_src_aligned": body.inherit_base_src_aligned,
+                "finetune_mode": eff_ft_mode,
+                **FINETUNE_PRESETS[eff_ft_mode],
+            }
+        )
+
+    structural_locked = base_meta is not None or pt_item is not None
+    override_fields = (
+        ("total_steps", "batch_size", "eyes_mouth_prio", "uniform_yaw", "true_face_power", "gan_power", "ct_mode", "use_xseg", "preview_interval", "checkpoint_interval")
+        if structural_locked
+        else ("face_type", "archi", "total_steps", "batch_size", "eyes_mouth_prio", "uniform_yaw", "true_face_power", "gan_power", "ct_mode", "use_xseg", "preview_interval", "checkpoint_interval")
+    )
+    for field_name in override_fields:
         val = getattr(body, field_name)
         if val is not None:
             cfg_kwargs[field_name] = val
@@ -444,14 +523,16 @@ def create_training_run(
         run_id=run_id,
         project_id=project_id,
         track_id=body.track_id,
-        source_dataset_id=body.source_dataset_id,
+        source_dataset_id=src_ds_id or "",
         pretrained_model=cfg.pretrained_model,
         status="queued",
         current_step=0,
         target_steps=cfg.total_steps,
-        current_stage="A",
+        current_stage=dfl_stage_for_step(0, cfg.total_steps, cfg),
         config=cfg,
         trim_window=body.trim_window,
+        base_run_project_id=cfg.base_run_project_id,
+        base_run_id=cfg.base_run_id,
     )
     state.ws.save_training_run(meta)
 
@@ -461,7 +542,7 @@ def create_training_run(
         target=body.target,
         training_config=cfg,
         training_run_id=run_id,
-        source_dataset_id=body.source_dataset_id,
+        source_dataset_id=src_ds_id,
         track_id=body.track_id,
         trim_window=body.trim_window,
     )

@@ -2,9 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  BookmarkPlus,
   Cpu,
   Download,
+  FastForward,
+  Lock,
   Play,
+  Plus,
   RefreshCw,
   RotateCw,
   Scissors,
@@ -13,7 +17,10 @@ import {
 import { api } from "../api/client";
 import type {
   DFLPretrainedItem,
+  FaceCompatibilityReport,
+  FinetuneMode,
   JobTarget,
+  LibraryModelEntry,
   ProjectManifest,
   SourceDiversityReport,
   TracksIndex,
@@ -23,9 +30,18 @@ import type {
   TrimWindow,
 } from "../types";
 import {
+  describeCompatibilityGrade,
+  findActiveDatasetReport,
+  findMatchingPretrainedForArchi,
+  formatDflPretrainedMetaBadge,
+  type TrainingMitigationPatch,
+} from "../utils/compatibility";
+import { DFLPretrainedImportModal } from "./DFLPretrainedImportModal";
+import {
   buildLossSparklinePoints,
   clampTrimWindow,
   computeStageProgress,
+  FINETUNE_PRESET_CARDS,
   formatDurationMMSS,
   MAX_V2_DURATION_SEC,
   TRAINING_PRESETS,
@@ -34,9 +50,11 @@ import {
 
 export interface StartDFLTrainingPayload {
   track_id: number;
-  source_dataset_id: string;
+  source_dataset_id?: string | null;
   preset: TrainingPresetName;
   pretrained_model?: string;
+  face_type?: "wf" | "f" | "head";
+  archi?: "liae-ud" | "liae-udt" | "df-ud" | "df-udt";
   total_steps?: number;
   eyes_mouth_prio?: boolean;
   uniform_yaw?: boolean;
@@ -46,6 +64,10 @@ export interface StartDFLTrainingPayload {
   use_xseg?: boolean;
   trim_window?: TrimWindow | null;
   target: JobTarget;
+  base_run_project_id?: string | null;
+  base_run_id?: string | null;
+  inherit_base_src_aligned?: boolean;
+  finetune_mode?: FinetuneMode;
 }
 
 export interface ExtendDFLTrainingPayload {
@@ -66,11 +88,16 @@ interface TrainingStudioPanelProps {
   dflPretrained: DFLPretrainedItem[];
   trimWindow: TrimWindow | null;
   awsOnline: boolean;
+  compatibilityReports?: FaceCompatibilityReport[];
+  appliedMitigation?: { patch: TrainingMitigationPatch; nonce: number } | null;
+  onApplyCompatibilityReport?: (report: FaceCompatibilityReport) => Promise<void>;
+  onSelectTrackId?: (trackId: number) => void;
   onSelectRun: (runId: string) => void;
   onChangeTrimWindow: (trim: TrimWindow | null) => void;
   onStartTraining: (payload: StartDFLTrainingPayload) => Promise<void>;
   onExtendTraining: (runId: string, payload: ExtendDFLTrainingPayload) => Promise<void>;
   onRefreshRuns: () => Promise<void>;
+  onWorkspaceMutated?: () => void | Promise<void>;
 }
 
 export function TrainingStudioPanel({
@@ -83,20 +110,33 @@ export function TrainingStudioPanel({
   dflPretrained,
   trimWindow,
   awsOnline,
+  compatibilityReports = [],
+  appliedMitigation = null,
+  onApplyCompatibilityReport,
+  onSelectTrackId,
   onSelectRun,
   onChangeTrimWindow,
   onStartTraining,
   onExtendTraining,
   onRefreshRuns,
+  onWorkspaceMutated,
 }: TrainingStudioPanelProps) {
   const activeTracks = useMemo(
     () => (index?.tracks ?? []).filter((t) => !t.ignored),
     [index],
   );
   const [trackId, setTrackId] = useState<number>(activeTracks[0]?.track_id ?? 1);
+  const [trainingMode, setTrainingMode] = useState<"fresh" | "finetune">("fresh");
+  const [libraryModels, setLibraryModels] = useState<LibraryModelEntry[]>([]);
+  const [selectedBaseModelId, setSelectedBaseModelId] = useState<string>("");
+  const [finetuneMode, setFinetuneMode] = useState<Exclude<FinetuneMode, "none">>("same_target_new_scene");
+  const [inheritBaseSrc, setInheritBaseSrc] = useState<boolean>(true);
+  const [appendExtraSrc, setAppendExtraSrc] = useState<boolean>(false);
   const [preset, setPreset] = useState<TrainingPresetName>("dfl_wf_256_rtm");
+  const [archi, setArchi] = useState<"liae-ud" | "liae-udt" | "df-ud" | "df-udt">("liae-udt");
   const [pretrainedModel, setPretrainedModel] = useState<string>("dfl_wf_256_rtm");
   const [customSteps, setCustomSteps] = useState<string>("");
+  const [mitigationAppliedNote, setMitigationAppliedNote] = useState<string | null>(null);
   const [trueFacePower, setTrueFacePower] = useState<number>(0.01);
   const [ganPower, setGanPower] = useState<number>(0.1);
   const [eyesMouthPrio, setEyesMouthPrio] = useState<boolean>(true);
@@ -105,6 +145,8 @@ export function TrainingStudioPanel({
   const [ctMode, setCtMode] = useState<"lct" | "rct" | "sot" | "mkl" | "none">("lct");
   const [target, setTarget] = useState<JobTarget>(awsOnline ? "aws" : "local");
   const [submitting, setSubmitting] = useState(false);
+  const [savingToLib, setSavingToLib] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Live run monitor state
@@ -121,6 +163,40 @@ export function TrainingStudioPanel({
       setTrackId(activeTracks[0].track_id);
     }
   }, [activeTracks, trackId]);
+
+  const loadLibrary = async () => {
+    try {
+      const res = await api.listModelLibrary();
+      setLibraryModels(res.models);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  useEffect(() => {
+    loadLibrary();
+  }, [project.project_id]);
+
+  const finetunableModels = useMemo(
+    () => libraryModels.filter((m) => m.can_finetune && m.base_project_id && m.base_run_id),
+    [libraryModels],
+  );
+  const inferenceOnlyModels = useMemo(
+    () => libraryModels.filter((m) => !m.can_finetune && m.has_dfm),
+    [libraryModels],
+  );
+
+  useEffect(() => {
+    if (
+      finetunableModels.length > 0 &&
+      !finetunableModels.some((m) => m.model_id === selectedBaseModelId)
+    ) {
+      setSelectedBaseModelId(finetunableModels[0].model_id);
+    }
+  }, [finetunableModels, selectedBaseModelId]);
+
+  const selectedBaseModel =
+    finetunableModels.find((m) => m.model_id === selectedBaseModelId) ?? null;
 
   const activeRunId = selectedRunId ?? runs[0]?.run_id ?? null;
 
@@ -159,47 +235,195 @@ export function TrainingStudioPanel({
     onChangeTrimWindow(clampTrimWindow(videoDur, 0, Math.min(videoDur, MAX_V2_DURATION_SEC)));
   };
 
+  const selectedPretrainedItem = useMemo(
+    () =>
+      pretrainedModel && pretrainedModel !== "scratch"
+        ? (dflPretrained.find((m) => m.key === pretrainedModel) ?? null)
+        : null,
+    [dflPretrained, pretrainedModel],
+  );
+
   const handleSelectPreset = (nextPreset: TrainingPresetName) => {
     setPreset(nextPreset);
-    // Keep pretrained model aligned with chosen preset unless user picked a custom Drive drop-in
-    const isCustom = dflPretrained.some((m) => m.key === pretrainedModel && m.source === "custom");
-    if (!isCustom) {
-      setPretrainedModel(nextPreset);
+    const presetMeta = TRAINING_PRESETS.find((p) => p.id === nextPreset);
+    const nextArchi = (presetMeta?.archi ?? "liae-udt") as "liae-ud" | "liae-udt";
+    setArchi(nextArchi);
+    setPretrainedModel(nextPreset);
+  };
+
+  const handleSelectArchi = (nextArchi: "liae-ud" | "liae-udt" | "df-ud" | "df-udt") => {
+    setArchi(nextArchi);
+    const matched = findMatchingPretrainedForArchi(nextArchi, dflPretrained, preset);
+    setPretrainedModel(matched);
+    if (nextArchi.startsWith("df")) {
+      if (trueFacePower <= 0) setTrueFacePower(0.01);
+      if (matched === "scratch" && !customSteps.trim()) setCustomSteps("80000");
     }
   };
 
-  const handleStart = async () => {
-    if (!effectiveDatasetId) {
-      setError("Upload or select a Source Identity dataset above first.");
-      return;
+  const handleSelectPretrained = (nextKey: string) => {
+    setPretrainedModel(nextKey);
+    if (nextKey === "scratch") return;
+    const picked = dflPretrained.find((m) => m.key === nextKey);
+    if (!picked) return;
+    const normArchi = picked.archi.toLowerCase();
+    if (
+      normArchi === "liae-ud" ||
+      normArchi === "liae-udt" ||
+      normArchi === "df-ud" ||
+      normArchi === "df-udt"
+    ) {
+      setArchi(normArchi);
+      if (normArchi.startsWith("df") && trueFacePower <= 0) {
+        setTrueFacePower(0.01);
+      }
     }
+  };
+
+  const handleImportedPretrained = async (imported: DFLPretrainedItem) => {
+    await onWorkspaceMutated?.();
+    const normArchi = imported.archi.toLowerCase();
+    if (
+      normArchi === "liae-ud" ||
+      normArchi === "liae-udt" ||
+      normArchi === "df-ud" ||
+      normArchi === "df-udt"
+    ) {
+      setArchi(normArchi);
+      if (normArchi.startsWith("df") && trueFacePower <= 0) {
+        setTrueFacePower(0.01);
+      }
+    }
+    setPretrainedModel(imported.key);
+    setImportModalOpen(false);
+  };
+
+  useEffect(() => {
+    if (!appliedMitigation) return;
+    const p = appliedMitigation.patch;
+    setTrainingMode("fresh");
+    setArchi(p.archi);
+    setPretrainedModel(p.pretrainedModel);
+    setTrueFacePower(p.trueFacePower);
+    setCtMode(p.ctMode);
+    if (p.customSteps) setCustomSteps(p.customSteps);
+    setMitigationAppliedNote(p.summary);
+  }, [appliedMitigation]);
+
+  const activeCompatReport = useMemo(
+    () => findActiveDatasetReport(compatibilityReports, effectiveDatasetId, trackId),
+    [compatibilityReports, effectiveDatasetId, trackId],
+  );
+
+  const canStartTraining =
+    trimCheck.valid &&
+    (trainingMode === "fresh"
+      ? Boolean(effectiveDatasetId)
+      : Boolean(
+          selectedBaseModel &&
+            ((inheritBaseSrc && selectedBaseModel.has_inherited_src_aligned) || effectiveDatasetId),
+        ));
+
+  const handleStart = async () => {
     if (!trimCheck.valid) {
       setError(trimCheck.error ?? "Invalid trim window.");
       return;
+    }
+    if (trainingMode === "fresh") {
+      if (!effectiveDatasetId) {
+        setError("Upload or select a Source Identity dataset above first.");
+        return;
+      }
+    } else {
+      if (!selectedBaseModel || !selectedBaseModel.base_project_id || !selectedBaseModel.base_run_id) {
+        setError("Select a fine-tunable base model (with SAEHD checkpoint) first.");
+        return;
+      }
+      if (!inheritBaseSrc && !effectiveDatasetId) {
+        setError("Enable 'Inherit source faces' or select a Source Identity dataset above.");
+        return;
+      }
     }
     setSubmitting(true);
     setError(null);
     try {
       const parsedSteps = customSteps.trim() ? Number(customSteps) : undefined;
-      await onStartTraining({
-        track_id: trackId,
-        source_dataset_id: effectiveDatasetId,
-        preset,
-        pretrained_model: pretrainedModel,
-        total_steps: parsedSteps && Number.isFinite(parsedSteps) && parsedSteps > 0 ? parsedSteps : undefined,
-        eyes_mouth_prio: eyesMouthPrio,
-        uniform_yaw: uniformYaw,
-        true_face_power: trueFacePower,
-        gan_power: ganPower,
-        ct_mode: ctMode,
-        use_xseg: useXseg,
-        trim_window: trimWindow,
-        target,
-      });
+      const validSteps =
+        parsedSteps && Number.isFinite(parsedSteps) && parsedSteps > 0 ? parsedSteps : undefined;
+      if (trainingMode === "finetune" && selectedBaseModel) {
+        const sendDatasetId =
+          !inheritBaseSrc || appendExtraSrc ? effectiveDatasetId : null;
+        await onStartTraining({
+          track_id: trackId,
+          source_dataset_id: sendDatasetId,
+          preset,
+          total_steps: validSteps,
+          eyes_mouth_prio: eyesMouthPrio,
+          uniform_yaw: uniformYaw,
+          true_face_power: trueFacePower,
+          gan_power: ganPower,
+          ct_mode: ctMode,
+          use_xseg: useXseg,
+          trim_window: trimWindow,
+          target,
+          base_run_project_id: selectedBaseModel.base_project_id,
+          base_run_id: selectedBaseModel.base_run_id,
+          inherit_base_src_aligned: inheritBaseSrc,
+          finetune_mode: finetuneMode,
+        });
+      } else {
+        const effFaceType =
+          selectedPretrainedItem &&
+          (selectedPretrainedItem.face_type === "wf" ||
+            selectedPretrainedItem.face_type === "f" ||
+            selectedPretrainedItem.face_type === "head")
+            ? selectedPretrainedItem.face_type
+            : "wf";
+        await onStartTraining({
+          track_id: trackId,
+          source_dataset_id: effectiveDatasetId!,
+          preset,
+          pretrained_model: pretrainedModel,
+          face_type: effFaceType,
+          archi,
+          total_steps: validSteps,
+          eyes_mouth_prio: eyesMouthPrio,
+          uniform_yaw: uniformYaw,
+          true_face_power: trueFacePower,
+          gan_power: ganPower,
+          ct_mode: ctMode,
+          use_xseg: useXseg,
+          trim_window: trimWindow,
+          target,
+        });
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleSaveRunToLibrary = async () => {
+    if (!runDetail) return;
+    const defaultName = `${project.name} · ${runDetail.config.preset}`;
+    const chosen = window.prompt("Save this trained model to the Shared Model Library as:", defaultName);
+    if (!chosen || !chosen.trim()) return;
+    setSavingToLib(true);
+    setDownloadNote(null);
+    setError(null);
+    try {
+      const saved = await api.saveRunToLibrary({
+        project_id: project.project_id,
+        run_id: runDetail.run_id,
+        name: chosen.trim(),
+      });
+      await loadLibrary();
+      setDownloadNote(`Saved "${saved.name}" to Shared Model Library for reuse on other videos.`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingToLib(false);
     }
   };
 
@@ -289,11 +513,42 @@ export function TrainingStudioPanel({
         </div>
         <button
           type="button"
-          onClick={onRefreshRuns}
-          title="Refresh training runs"
+          onClick={() => {
+            onRefreshRuns();
+            loadLibrary();
+          }}
+          title="Refresh training runs & model library"
           className="p-1 rounded bg-studio-bg hover:bg-slate-800 border border-studio-border text-slate-300"
         >
           <RefreshCw className="w-3 h-3" />
+        </button>
+      </div>
+
+      {/* V4.4 Training Mode Toggle: New Training vs Fast Cross-Video Fine-Tune */}
+      <div className="inline-flex w-full rounded-lg bg-studio-bg p-0.5 border border-studio-border text-[11px]">
+        <button
+          type="button"
+          onClick={() => setTrainingMode("fresh")}
+          className={`flex-1 py-1.5 px-2 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
+            trainingMode === "fresh"
+              ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+              : "text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <Sparkles className="w-3 h-3" />
+          New Training (Pretrained)
+        </button>
+        <button
+          type="button"
+          onClick={() => setTrainingMode("finetune")}
+          className={`flex-1 py-1.5 px-2 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
+            trainingMode === "finetune"
+              ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+              : "text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <FastForward className="w-3 h-3" />
+          Fast Fine-Tune ({finetunableModels.length})
         </button>
       </div>
 
@@ -380,7 +635,11 @@ export function TrainingStudioPanel({
         <label className="text-[11px] text-slate-400 block">Target Face Track to Replace</label>
         <select
           value={trackId}
-          onChange={(e) => setTrackId(Number(e.target.value))}
+          onChange={(e) => {
+            const nextId = Number(e.target.value);
+            setTrackId(nextId);
+            onSelectTrackId?.(nextId);
+          }}
           className="w-full bg-studio-bg border border-studio-border rounded-md px-2.5 py-1.5 text-xs text-slate-100"
         >
           {activeTracks.length > 0 ? (
@@ -394,54 +653,247 @@ export function TrainingStudioPanel({
           )}
         </select>
 
-        <div className="grid grid-cols-3 gap-1.5">
-          {TRAINING_PRESETS.map((card) => {
-            const active = preset === card.id;
-            return (
-              <button
-                key={card.id}
-                type="button"
-                onClick={() => handleSelectPreset(card.id)}
-                className={`text-left p-2 rounded-lg border transition ${
-                  active
-                    ? "bg-emerald-500/15 border-emerald-400 text-white"
-                    : "bg-studio-bg border-studio-border text-slate-300 hover:border-slate-600"
-                }`}
-              >
-                <div className="text-xs font-semibold">{card.label}</div>
-                <div className="text-[10px] text-slate-400 mt-0.5">
-                  {card.archi.toUpperCase()} · {card.defaultSteps.toLocaleString()} total
-                </div>
-                <div className="text-[9px] text-slate-500 mt-0.5">{card.stageBreakdown}</div>
-                <div className="text-[10px] text-emerald-300/90 mt-0.5">{card.estimatedTime}</div>
-              </button>
-            );
-          })}
-        </div>
+        {trainingMode === "fresh" ? (
+          <>
+            <div className="grid grid-cols-3 gap-1.5">
+              {TRAINING_PRESETS.map((card) => {
+                const active = preset === card.id;
+                return (
+                  <button
+                    key={card.id}
+                    type="button"
+                    onClick={() => handleSelectPreset(card.id)}
+                    className={`text-left p-2 rounded-lg border transition ${
+                      active
+                        ? "bg-emerald-500/15 border-emerald-400 text-white"
+                        : "bg-studio-bg border-studio-border text-slate-300 hover:border-slate-600"
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">{card.label}</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">
+                      {card.archi.toUpperCase()} · {card.defaultSteps.toLocaleString()} total
+                    </div>
+                    <div className="text-[9px] text-slate-500 mt-0.5">{card.stageBreakdown}</div>
+                    <div className="text-[10px] text-emerald-300/90 mt-0.5">{card.estimatedTime}</div>
+                  </button>
+                );
+              })}
+            </div>
 
-        {/* Pretrained Whole-Face Base Model (Catalog + Custom Drive Drop-Ins) */}
-        <label className="text-[11px] text-slate-400 block space-y-1">
-          <span>Pretrained Whole-Face Base Model (Auto-Cached or Drive Drop-In)</span>
-          <select
-            value={pretrainedModel}
-            onChange={(e) => setPretrainedModel(e.target.value)}
-            className="w-full bg-studio-bg border border-studio-border rounded-md px-2.5 py-1.5 text-xs text-slate-100"
-          >
-            {dflPretrained.length > 0 ? (
-              dflPretrained.map((m) => (
-                <option key={m.key} value={m.key}>
-                  {m.label} ({m.source === "custom" ? "Custom Drive" : m.installed ? "Cached" : `~${m.size_mb_approx}MB`})
-                </option>
-              ))
-            ) : (
-              <>
-                <option value="dfl_wf_224_fast">DFL WF 224 Fast (LIAE-UD)</option>
-                <option value="dfl_wf_256_rtm">DFL WF 256 RTM (LIAE-UDT)</option>
-                <option value="dfl_wf_320_cinema">DFL WF 320 Cinema (LIAE-UDT)</option>
-              </>
+            {/* Architecture Override (LIAE-UDT vs DF-UDT) & Pretrained Base Model */}
+            <div className="grid grid-cols-2 gap-2">
+              <label className="text-[11px] text-slate-400 block space-y-1">
+                <span>Architecture</span>
+                <select
+                  value={archi}
+                  onChange={(e) => handleSelectArchi(e.target.value as typeof archi)}
+                  className="w-full bg-studio-bg border border-studio-border rounded-md px-2 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="liae-udt">LIAE-UDT (Seamless · Default)</option>
+                  <option value="liae-ud">LIAE-UD (Fast · 224)</option>
+                  <option value="df-udt">DF-UDT (Preserves Ref Eye/Bone Ratios)</option>
+                  <option value="df-ud">DF-UD (Lighter DF)</option>
+                </select>
+              </label>
+
+              <div className="text-[11px] text-slate-400 space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span>Pretrained Base</span>
+                  <button
+                    type="button"
+                    onClick={() => setImportModalOpen(true)}
+                    className="inline-flex items-center gap-0.5 text-[10px] font-medium text-indigo-300 hover:text-indigo-200"
+                  >
+                    <Plus className="w-3 h-3" />
+                    Import .zip / Folder
+                  </button>
+                </div>
+                <select
+                  value={pretrainedModel}
+                  onChange={(e) => handleSelectPretrained(e.target.value)}
+                  className="w-full bg-studio-bg border border-studio-border rounded-md px-2 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="scratch">From Scratch (No Pretrained · ~80k steps)</option>
+                  {dflPretrained.length > 0 ? (
+                    <>
+                      <optgroup label={`Matching ${archi.toUpperCase()} Bases`}>
+                        {dflPretrained
+                          .filter((m) =>
+                            archi.startsWith("df")
+                              ? m.archi.toLowerCase().startsWith("df")
+                              : !m.archi.toLowerCase().startsWith("df"),
+                          )
+                          .map((m) => (
+                            <option key={m.key} value={m.key}>
+                              {m.label} ({m.resolution}px {m.face_type.toUpperCase()} ·{" "}
+                              {m.source === "custom"
+                                ? "Imported"
+                                : m.installed
+                                  ? "Cached"
+                                  : `~${m.size_mb_approx}MB`}
+                              )
+                            </option>
+                          ))}
+                      </optgroup>
+                      {dflPretrained.some((m) =>
+                        archi.startsWith("df")
+                          ? !m.archi.toLowerCase().startsWith("df")
+                          : m.archi.toLowerCase().startsWith("df"),
+                      ) && (
+                        <optgroup label="Other Architecture (Auto-Switches)">
+                          {dflPretrained
+                            .filter((m) =>
+                              archi.startsWith("df")
+                                ? !m.archi.toLowerCase().startsWith("df")
+                                : m.archi.toLowerCase().startsWith("df"),
+                            )
+                            .map((m) => (
+                              <option key={m.key} value={m.key}>
+                                {m.label} ({m.archi.toUpperCase()} · {m.resolution}px{" "}
+                                {m.face_type.toUpperCase()})
+                              </option>
+                            ))}
+                        </optgroup>
+                      )}
+                    </>
+                  ) : (
+                    !archi.startsWith("df") && (
+                      <>
+                        <option value="dfl_wf_224_fast">DFL WF 224 Fast (LIAE-UD)</option>
+                        <option value="dfl_wf_256_rtm">DFL WF 256 RTM (LIAE-UDT)</option>
+                        <option value="dfl_wf_320_cinema">DFL WF 320 Cinema (LIAE-UDT)</option>
+                      </>
+                    )
+                  )}
+                </select>
+              </div>
+            </div>
+
+            {selectedPretrainedItem && (
+              <div className="flex flex-wrap items-center justify-between gap-1.5 px-2 py-1.5 rounded-md bg-slate-900/80 border border-slate-700/80 text-[10px]">
+                <span className="inline-flex items-center gap-1 text-slate-200 font-mono">
+                  <Lock className="w-3 h-3 text-indigo-400 shrink-0" />
+                  Locked to Pretrained: {formatDflPretrainedMetaBadge(selectedPretrainedItem)}
+                </span>
+                {selectedPretrainedItem.face_type === "f" && (
+                  <span className="text-amber-300">
+                    Full-Face (brows→chin) · import WF 320/224 for forehead
+                  </span>
+                )}
+              </div>
             )}
-          </select>
-        </label>
+
+            {archi.startsWith("df") && (
+              <div className="p-2 rounded-md bg-indigo-500/10 border border-indigo-500/35 text-[10px] text-indigo-200 leading-snug">
+                <strong>DF-UDT active:</strong> Uses separate SRC/DST decoders + <code>true_face_power</code> to preserve the reference&apos;s real eye size and skull ratios.{" "}
+                {pretrainedModel === "scratch" ? (
+                  <span>
+                    Training from scratch (~80,000 steps) — select <strong>DF-UDT 256 Full-Face</strong> or click{" "}
+                    <strong>+ Import .zip / Folder</strong> to load a DeepfakeVFX WF 320 / 224 base.
+                  </span>
+                ) : selectedPretrainedItem?.source === "custom" ? (
+                  <span>Custom imported base will auto-sync to S3 at ₱0 before EC2 starts.</span>
+                ) : null}
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="bg-sky-950/20 border border-sky-500/35 rounded-lg p-2.5 space-y-2.5 text-xs">
+            <label className="text-[11px] text-sky-200 block space-y-1">
+              <span>Warm-Start From Existing Trained Model (SAEHD Checkpoint)</span>
+              <select
+                value={selectedBaseModelId}
+                onChange={(e) => setSelectedBaseModelId(e.target.value)}
+                className="w-full bg-studio-bg border border-studio-border rounded-md px-2.5 py-1.5 text-xs text-slate-100"
+              >
+                {finetunableModels.length === 0 ? (
+                  <option value="">No fine-tunable SAEHD checkpoints found yet</option>
+                ) : (
+                  <optgroup label="Fine-Tunable Models (SAEHD Checkpoint Available)">
+                    {finetunableModels.map((m) => (
+                      <option key={m.model_id} value={m.model_id}>
+                        {m.name} ({m.resolution ?? 256}px · {(m.archi ?? "liae-udt").toUpperCase()} · {m.steps_trained.toLocaleString()} steps)
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {inferenceOnlyModels.length > 0 && (
+                  <optgroup label="Inference-Only .dfm (Use directly in Step 3 Merge)">
+                    {inferenceOnlyModels.map((m) => (
+                      <option key={m.model_id} value={m.model_id} disabled>
+                        {m.name} — Inference-only .dfm (cannot fine-tune)
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+            </label>
+
+            {selectedBaseModel && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-200 font-mono">
+                  Locked: {selectedBaseModel.resolution ?? 256}px · {(selectedBaseModel.archi ?? "liae-udt").toUpperCase()} · {(selectedBaseModel.face_type ?? "wf").toUpperCase()}
+                </span>
+                {selectedBaseModel.has_inherited_src_aligned && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
+                    data_src/aligned ready in S3/local
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Two Smart Adaptation Presets */}
+            <div className="grid grid-cols-2 gap-1.5">
+              {FINETUNE_PRESET_CARDS.map((card) => {
+                const active = finetuneMode === card.id;
+                return (
+                  <button
+                    key={card.id}
+                    type="button"
+                    onClick={() => setFinetuneMode(card.id)}
+                    className={`text-left p-2 rounded-lg border transition ${
+                      active
+                        ? "bg-sky-500/20 border-sky-400 text-white"
+                        : "bg-studio-bg border-studio-border text-slate-300 hover:border-slate-600"
+                    }`}
+                  >
+                    <div className="text-[11px] font-semibold">{card.label}</div>
+                    <div className="text-[10px] text-sky-300 mt-0.5">
+                      {card.steps.toLocaleString()} steps ({card.stageBreakdown})
+                    </div>
+                    <div className="text-[9px] text-slate-400 mt-0.5">{card.estimatedTime}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="space-y-1.5 text-[11px] text-slate-200">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={inheritBaseSrc}
+                  onChange={(e) => setInheritBaseSrc(e.target.checked)}
+                  className="accent-sky-400"
+                />
+                <span>Inherit source faces (<code>data_src/aligned</code>) from base model — skip source re-upload</span>
+              </label>
+              {inheritBaseSrc && datasets.length > 0 && (
+                <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-300 pl-4 block">
+                  <input
+                    type="checkbox"
+                    checked={appendExtraSrc}
+                    onChange={(e) => setAppendExtraSrc(e.target.checked)}
+                    className="accent-sky-400"
+                  />
+                  <span>Also merge extra source photos/videos from this project&apos;s selected dataset</span>
+                </label>
+              )}
+              <p className="text-[10px] text-slate-400 leading-snug">
+                Copies base SAEHD weights into this project&apos;s isolated workspace (never modifies the original model) and extracts only this new video&apos;s target faces.
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* SAEHD Tuning Controls */}
         <div className="bg-studio-bg border border-studio-border rounded-lg p-2.5 space-y-2 text-[11px]">
@@ -550,14 +1002,69 @@ export function TrainingStudioPanel({
           </div>
         </div>
 
+        {/* Inline Non-Blocking Compatibility Advisory Banner */}
+        {trainingMode === "fresh" &&
+          activeCompatReport &&
+          (activeCompatReport.grade === "moderate" || activeCompatReport.grade === "high_risk") && (
+            <div
+              className={`p-2.5 rounded-lg border text-[11px] space-y-1.5 ${
+                activeCompatReport.grade === "high_risk"
+                  ? "bg-rose-500/10 border-rose-500/45 text-rose-200"
+                  : "bg-amber-500/10 border-amber-500/45 text-amber-200"
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-semibold">
+                      Compatibility {activeCompatReport.overall_score.toFixed(0)}/100 ·{" "}
+                      {describeCompatibilityGrade(activeCompatReport.grade).label}
+                    </div>
+                    <p className="text-[10px] opacity-90 leading-snug mt-0.5">
+                      {activeCompatReport.third_person_risk_summary}
+                    </p>
+                  </div>
+                </div>
+              </div>
+              {onApplyCompatibilityReport && archi !== activeCompatReport.mitigation.recommended_archi && (
+                <button
+                  type="button"
+                  onClick={() => onApplyCompatibilityReport(activeCompatReport)}
+                  className="px-2.5 py-1 rounded bg-indigo-500 hover:bg-indigo-400 text-white font-semibold text-[10px] transition"
+                >
+                  Apply Recommended ({activeCompatReport.mitigation.recommended_archi.toUpperCase()} + Merge VFX)
+                </button>
+              )}
+            </div>
+          )}
+
+        {mitigationAppliedNote && (
+          <div className="px-2.5 py-1.5 rounded-md bg-indigo-500/10 border border-indigo-500/35 text-[10px] text-indigo-200">
+            Applied compatibility tuning: {mitigationAppliedNote}
+          </div>
+        )}
+
         <button
           type="button"
-          disabled={submitting || !effectiveDatasetId || !trimCheck.valid}
+          disabled={submitting || !canStartTraining}
           onClick={handleStart}
-          className="w-full py-2 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-slate-950 font-semibold text-xs inline-flex items-center justify-center gap-1.5 transition"
+          className={`w-full py-2 px-3 rounded-lg disabled:opacity-45 text-slate-950 font-semibold text-xs inline-flex items-center justify-center gap-1.5 transition ${
+            trainingMode === "finetune"
+              ? "bg-sky-400 hover:bg-sky-300"
+              : "bg-emerald-500 hover:bg-emerald-400"
+          }`}
         >
-          <Play className="w-3.5 h-3.5" />
-          {submitting ? "Queuing DFL SAEHD Run..." : "Train Real DeepFaceLab WF Model (.dfm)"}
+          {trainingMode === "finetune" ? (
+            <FastForward className="w-3.5 h-3.5" />
+          ) : (
+            <Play className="w-3.5 h-3.5" />
+          )}
+          {submitting
+            ? "Queuing DFL SAEHD Run..."
+            : trainingMode === "finetune"
+              ? `Start Fast Fine-Tune (${finetuneMode === "same_target_new_scene" ? "8k" : "15k"} Steps)`
+              : "Train Real DeepFaceLab WF Model (.dfm)"}
         </button>
 
         {error && <p className="text-xs text-rose-400">{error}</p>}
@@ -653,19 +1160,32 @@ export function TrainingStudioPanel({
                 </div>
               )}
 
-              {/* On-Demand S3 Artifact Pull (Aligned JPEGs + SAEHD Checkpoints) */}
-              <div className="space-y-1">
-                <button
-                  type="button"
-                  disabled={downloadingArtifacts}
-                  onClick={handleDownloadArtifacts}
-                  className="w-full py-1.5 px-2.5 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-studio-border text-slate-200 text-[11px] font-medium inline-flex items-center justify-center gap-1.5"
-                >
-                  <Download className="w-3.5 h-3.5 text-sky-400" />
-                  {downloadingArtifacts
-                    ? "Downloading Aligned Faces & Checkpoints from S3..."
-                    : "Download Aligned & Checkpoint to Local"}
-                </button>
+              {/* On-Demand S3 Artifact Pull & Save to Shared Model Library */}
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={downloadingArtifacts}
+                    onClick={handleDownloadArtifacts}
+                    className="py-1.5 px-2 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-studio-border text-slate-200 text-[11px] font-medium inline-flex items-center justify-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span className="truncate">
+                      {downloadingArtifacts ? "Syncing S3..." : "Pull S3 Ckpt"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingToLib || (!runDetail.dfm_rel_path && runDetail.current_step === 0)}
+                    onClick={handleSaveRunToLibrary}
+                    className="py-1.5 px-2 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 border border-emerald-500/35 text-emerald-200 text-[11px] font-medium inline-flex items-center justify-center gap-1"
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span className="truncate">
+                      {savingToLib ? "Saving..." : "Save to Library"}
+                    </span>
+                  </button>
+                </div>
                 {downloadNote && <p className="text-[10px] text-emerald-300">{downloadNote}</p>}
               </div>
 
@@ -770,6 +1290,12 @@ export function TrainingStudioPanel({
           )}
         </div>
       )}
+
+      <DFLPretrainedImportModal
+        open={importModalOpen}
+        onClose={() => setImportModalOpen(false)}
+        onImported={handleImportedPretrained}
+      />
     </section>
   );
 }

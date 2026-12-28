@@ -7,6 +7,7 @@ import {
   buildRenameOp,
   buildSplitOp,
   estimateJobEtaSec,
+  resolveMergeTarget,
 } from "./editBuilders";
 
 describe("editBuilders utilities", () => {
@@ -53,5 +54,26 @@ describe("editBuilders utilities", () => {
     } as JobSpec;
     expect(estimateJobEtaSec(running)).toBe(40);
     expect(estimateJobEtaSec({ ...running, status: "pending" })).toBeNull();
+  });
+
+  it("never lets an unchecked, ignored, or stale selectedTrackId hijack a merge target", () => {
+    const tracks = [
+      { track_id: 1, frame_count: 500, ignored: false },
+      { track_id: 2, frame_count: 1200, ignored: false },
+      { track_id: 3, frame_count: 80, ignored: false },
+      { track_id: 7, frame_count: 90, ignored: true },
+    ] as TrackSummary[];
+
+    // Unchecked selectedTrackId (7) MUST NOT hijack merge of [1, 2, 3]; picks highest frame_count (2)
+    expect(resolveMergeTarget([1, 2, 3], null, 7, tracks)).toBe(2);
+
+    // Ignored selectedTrackId (7) even when checked prefers non-ignored checked track (2) unless explicitly chosen
+    expect(resolveMergeTarget([2, 7], null, 7, tracks)).toBe(2);
+
+    // Explicit user dropdown choice is always respected when checked
+    expect(resolveMergeTarget([1, 2, 3], 3, 1, tracks)).toBe(3);
+
+    // Stale/deleted selectedTrackId (99) is ignored
+    expect(resolveMergeTarget([1, 3], null, 99, tracks)).toBe(1);
   });
 });

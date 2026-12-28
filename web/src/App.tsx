@@ -128,6 +128,19 @@ export default function App() {
     await refreshAll();
   };
 
+  const handleAwsSessionUpdated = useCallback((aws_session: NonNullable<WorkspaceInfo["aws_session"]>) => {
+    setWorkspace((prev) =>
+      prev
+        ? {
+            ...prev,
+            aws_session,
+            aws_online:
+              aws_session.status === "booting" || aws_session.status === "running",
+          }
+        : prev,
+    );
+  }, []);
+
   const activeProject = projects.find((p) => p.project_id === activeProjectId) ?? null;
 
   return (
@@ -142,6 +155,7 @@ export default function App() {
         }}
         onSwitchWorkspace={handleSwitchWorkspace}
         onDownloadModel={handleDownloadModel}
+        onRefreshWorkspace={refreshAll}
         onOpenJobs={() => setJobsDrawerOpen(true)}
         onOpenAws={() => setAwsDrawerOpen(true)}
       />
@@ -188,18 +202,7 @@ export default function App() {
         session={workspace?.aws_session}
         activeProjectId={activeProjectId}
         onClose={() => setAwsDrawerOpen(false)}
-        onSessionUpdated={(aws_session) =>
-          setWorkspace((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  aws_session,
-                  aws_online:
-                    aws_session.status === "booting" || aws_session.status === "running",
-                }
-              : prev,
-          )
-        }
+        onSessionUpdated={handleAwsSessionUpdated}
       />
     </div>
   );

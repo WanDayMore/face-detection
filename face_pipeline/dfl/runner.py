@@ -40,6 +40,7 @@ from .exporter import (
     discover_dfl_runtime,
     ensure_dfl_python_deps,
     prepare_dfl_workspace,
+    unpack_src_aligned_from_tar,
 )
 from .presets import (
     auto_scale_dfl_batch_size,
@@ -95,11 +96,11 @@ def _stage_window_for_step(
     safe_total = max(1, int(target_steps))
     if cfg.force_stage in ("A", "B", "C"):
         return cfg.force_stage, 0, safe_total
-    a_end = max(1, round(safe_total * cfg.stage_a_frac))
+    a_end = round(safe_total * cfg.stage_a_frac) if cfg.stage_a_frac > 0.0 else 0
     b_end = max(a_end, min(safe_total, round(safe_total * (cfg.stage_a_frac + cfg.stage_b_frac))))
     stage = dfl_stage_for_step(max(0, step_now - 1), safe_total, cfg)
     if stage == "A":
-        return "A", 0, a_end
+        return "A", 0, max(1, a_end)
     if stage == "B":
         return "B", a_end, max(a_end + 1, b_end)
     return "C", b_end, max(b_end + 1, safe_total)
@@ -314,7 +315,7 @@ class DFLTrainerRunner:
         project_id: str,
         run_id: str,
         *,
-        source_dataset_id: str,
+        source_dataset_id: str | None = None,
         track_id: int = 1,
         config: TrainingConfig | None = None,
         trim_window: TrimWindow | None = None,
@@ -357,14 +358,16 @@ class DFLTrainerRunner:
                 run_id=run_id,
                 project_id=project_id,
                 track_id=track_id,
-                source_dataset_id=source_dataset_id,
+                source_dataset_id=source_dataset_id or "",
                 pretrained_model=cfg.pretrained_model,
                 status="running",
                 current_step=0,
                 target_steps=cfg.total_steps,
-                current_stage="A",
+                current_stage=dfl_stage_for_step(0, cfg.total_steps, cfg),
                 config=cfg,
                 trim_window=trim_window,
+                base_run_project_id=cfg.base_run_project_id,
+                base_run_id=cfg.base_run_id,
             )
 
         # Auto-scale DFL batch size using both VRAM and vCPU count (prevents 4-vCPU g6.xlarge starvation)
@@ -493,6 +496,72 @@ class DFLTrainerRunner:
                     except (OSError, ValueError, json.JSONDecodeError):
                         pass
 
+            # 0c. V4.4 Cross-Video Fast Fine-Tune Warm-Start (non-destructive copy from base run)
+            if (
+                cfg.base_run_project_id
+                and cfg.base_run_id
+                and not (model_dir.is_dir() and any(model_dir.glob("*_data.dat")))
+            ):
+                base_pid = cfg.base_run_project_id
+                base_rid = cfg.base_run_id
+                base_run_dir = self.ws.training_run_dir(base_pid, base_rid)
+                base_model_dir = base_run_dir / "dfl_workspace" / "model"
+                base_s3_prefix = f"projects/{base_pid}/training_runs/{base_rid}/dfl_workspace"
+
+                if progress_cb:
+                    progress_cb(
+                        0.05,
+                        start_step,
+                        target_steps,
+                        start_step,
+                        target_steps,
+                        0.0,
+                        f"Warm-starting SAEHD weights from {base_pid}/{base_rid}...",
+                    )
+                if base_model_dir.is_dir() and any(base_model_dir.glob("*_data.dat")):
+                    sync_dir_atomic(base_model_dir, model_dir)
+                elif s3_syncer is not None:
+                    s3_syncer.sync_s3_to_dir(f"{base_s3_prefix}/model", model_dir)
+
+                # CRITICAL: Strip base run's checkpoint_saved.json so new fine-tune starts cleanly at step 0
+                (model_dir / "checkpoint_saved.json").unlink(missing_ok=True)
+                if not any(model_dir.glob("*_data.dat")):
+                    raise RuntimeError(
+                        f"Base SAEHD checkpoint weights (*_data.dat) not found locally or in S3 for "
+                        f"{base_pid}/{base_rid}. External .dfm files are inference-only and cannot be fine-tuned."
+                    )
+
+                # Optionally inherit ONLY `data_src/aligned/` from base run (never copy old video's `data_dst/`)
+                src_aligned_dest = dfl_ws / "data_src" / "aligned"
+                has_local_src = src_aligned_dest.is_dir() and (
+                    any(src_aligned_dest.glob("*.jpg")) or any(src_aligned_dest.glob("*.png"))
+                )
+                if cfg.inherit_base_src_aligned and not has_local_src:
+                    base_src_dir = base_run_dir / "dfl_workspace" / "data_src" / "aligned"
+                    base_tar_local = base_run_dir / "dfl_workspace" / "aligned_cache.tar"
+                    if base_src_dir.is_dir() and (
+                        any(base_src_dir.glob("*.jpg")) or any(base_src_dir.glob("*.png"))
+                    ):
+                        sync_dir_atomic(base_src_dir, src_aligned_dest)
+                    elif base_tar_local.is_file():
+                        unpack_src_aligned_from_tar(base_tar_local, dfl_ws)
+                    elif s3_syncer is not None:
+                        tmp_tar = dfl_ws / ".base_aligned_cache.tar"
+                        try:
+                            remote_base = s3_syncer.list_remote_objects(base_s3_prefix)
+                            tar_k = s3_syncer.s3_key(f"{base_s3_prefix}/aligned_cache.tar")
+                            if tar_k in remote_base:
+                                rsize, retag = remote_base[tar_k]
+                                s3_syncer.download_file(
+                                    f"{base_s3_prefix}/aligned_cache.tar",
+                                    tmp_tar,
+                                    expected_size=rsize,
+                                    expected_etag=retag,
+                                )
+                                unpack_src_aligned_from_tar(tmp_tar, dfl_ws)
+                        finally:
+                            tmp_tar.unlink(missing_ok=True)
+
             # 1. Provision pretrained Whole-Face base model unless training from scratch or resuming existing weights
             pretrained_dir: Path | None = None
             has_existing_ckpt = model_dir.is_dir() and any(model_dir.glob("*_data.dat"))
@@ -590,6 +659,11 @@ class DFLTrainerRunner:
             logger.info("Launching isolated DFL headless trainer: %s", " ".join(cmd))
             t_start = time.perf_counter()
             driver_log_path = dfl_ws / "driver.log"
+            live_log_mirror = self.ws.root / "driver.log"
+            try:
+                live_log_mirror.write_text("", encoding="utf-8")
+            except OSError:
+                pass
             tail_lines: collections.deque[str] = collections.deque(maxlen=60)
             proc = subprocess.Popen(
                 cmd,
@@ -609,11 +683,16 @@ class DFLTrainerRunner:
                 if proc.stdout is None:
                     return
                 try:
-                    with open(driver_log_path, "a", encoding="utf-8", errors="replace") as log_fh:
+                    with (
+                        open(driver_log_path, "a", encoding="utf-8", errors="replace") as log_fh,
+                        open(live_log_mirror, "a", encoding="utf-8", errors="replace") as live_fh,
+                    ):
                         for raw_line in proc.stdout:
                             tail_lines.append(raw_line.rstrip("\r\n"))
                             log_fh.write(raw_line)
                             log_fh.flush()
+                            live_fh.write(raw_line)
+                            live_fh.flush()
                 except OSError:
                     for raw_line in proc.stdout:
                         tail_lines.append(raw_line.rstrip("\r\n"))

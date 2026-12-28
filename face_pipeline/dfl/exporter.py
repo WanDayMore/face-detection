@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -335,15 +336,43 @@ def _mask_non_target_faces(frame_bgr: np.ndarray, rec: FrameRecord, target_track
     return out
 
 
+def unpack_src_aligned_from_tar(tar_path: Path, dfl_ws: Path) -> int:
+    """Safely extract ONLY `data_src/aligned/*` from a base run's `aligned_cache.tar` (ignoring `data_dst/`)."""
+    if not tar_path.is_file():
+        return 0
+    src_aligned_dir = dfl_ws / "data_src" / "aligned"
+    src_aligned_dir.mkdir(parents=True, exist_ok=True)
+    base_resolved = dfl_ws.resolve()
+    extracted = 0
+    with tarfile.open(tar_path, "r") as tf:
+        for member in tf.getmembers():
+            norm = member.name.replace("\\", "/").lstrip("./")
+            if not norm.startswith("data_src/aligned/") or not member.isfile():
+                continue
+            dest = (dfl_ws / norm).resolve()
+            try:
+                dest.relative_to(base_resolved)
+            except ValueError as exc:
+                raise ValueError(f"Blocked unsafe aligned_cache.tar member: {member.name}") from exc
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            src_fh = tf.extractfile(member)
+            if src_fh is None:
+                continue
+            with src_fh:
+                dest.write_bytes(src_fh.read())
+            extracted += 1
+    return extracted
+
+
 def prepare_dfl_workspace(
     workspace: WorkspaceManager,
     project_id: str,
     run_id: str,
-    source_dataset_id: str,
+    source_dataset_id: str | None,
     track_id: int,
     *,
     trim_window: TrimWindow | None = None,
-    face_type: Literal["wf", "head"] = "wf",
+    face_type: Literal["wf", "f", "head"] = "wf",
     use_xseg: bool = True,
     dfl_python: Path | None = None,
     dfl_repo: Path | None = None,
@@ -356,17 +385,13 @@ def prepare_dfl_workspace(
     progress_cb: ProgressCallback | None = None,
     command_runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
-    """Build `dfl_workspace/` with multi-video `data_src/raw` + verified-track `data_dst/raw`, then run DFL WF extract & XSeg."""
+    """Build `dfl_workspace/` with multi-video `data_src/raw` (or inherited `data_src/aligned`) + verified-track `data_dst/raw`."""
     manifest = workspace.load_project(project_id)
     start_frame, end_frame = validate_v2_duration_or_trim(manifest.video, trim_window)
 
     video_path = staged_video_path or workspace.resolve_project_path(project_id, manifest.video.relative_path)
     if not video_path.is_file():
         raise FileNotFoundError(f"Source target video missing: {video_path}")
-
-    src_ds_dir = workspace.source_dataset_dir(project_id, source_dataset_id)
-    if not src_ds_dir.is_dir():
-        raise FileNotFoundError(f"Source dataset directory missing: {src_ds_dir}")
 
     chunk_paths = sorted(workspace.stage1_chunks_dir(project_id).glob("chunk_*.jsonl"))
     if not chunk_paths:
@@ -382,22 +407,37 @@ def prepare_dfl_workspace(
     for d in (src_raw_dir, src_aligned_dir, dst_raw_dir, dst_aligned_dir, model_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    # 1. Populate data_src/raw from ALL uploaded photos + ALL extracted frames from multiple reference videos
-    photo_paths = sorted(
-        p for p in src_ds_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+    # 1. Populate data_src/raw (or reuse already-inherited data_src/aligned from a V4.4 Fine-Tune base run)
+    inherited_src_count = sum(
+        1 for p in src_aligned_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
     )
-    video_paths, vid_frames = ensure_source_video_frames_extracted(src_ds_dir)
-    all_src_images = [*photo_paths, *vid_frames]
-    if not all_src_images:
-        raise ValueError(f"Source dataset '{source_dataset_id}' contains no readable photos or video frames.")
+    photo_paths: list[Path] = []
+    video_paths: list[Path] = []
+    all_src_images: list[Path] = []
 
-    for old in src_raw_dir.glob("*"):
-        if old.is_file():
-            old.unlink(missing_ok=True)
-    for idx, img_path in enumerate(all_src_images):
-        ext = img_path.suffix.lower() if img_path.suffix else ".jpg"
-        dest = src_raw_dir / f"src_{idx:05d}{ext}"
-        shutil.copy2(img_path, dest)
+    if source_dataset_id:
+        src_ds_dir = workspace.source_dataset_dir(project_id, source_dataset_id)
+        if not src_ds_dir.is_dir():
+            raise FileNotFoundError(f"Source dataset directory missing: {src_ds_dir}")
+        photo_paths = sorted(
+            p for p in src_ds_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+        )
+        video_paths, vid_frames = ensure_source_video_frames_extracted(src_ds_dir)
+        all_src_images = [*photo_paths, *vid_frames]
+        if not all_src_images and inherited_src_count == 0:
+            raise ValueError(f"Source dataset '{source_dataset_id}' contains no readable photos or video frames.")
+
+        for old in src_raw_dir.glob("*"):
+            if old.is_file():
+                old.unlink(missing_ok=True)
+        for idx, img_path in enumerate(all_src_images):
+            ext = img_path.suffix.lower() if img_path.suffix else ".jpg"
+            dest = src_raw_dir / f"src_{idx:05d}{ext}"
+            shutil.copy2(img_path, dest)
+    elif inherited_src_count == 0:
+        raise ValueError(
+            "No source_dataset_id provided and no inherited data_src/aligned faces exist in workspace."
+        )
 
     # 2. Resolve verified Stage 1 tracks (applying merges/splits/ignores/reassignments) within [start_frame, end_frame)
     edits = workspace.load_edits(project_id)
@@ -473,13 +513,23 @@ def prepare_dfl_workspace(
         runner = command_runner or _default_command_runner
         if py_bin is not None and repo_dir is not None:
             ensure_dfl_python_deps(py_bin, repo_dir)
-            dfl_face_type = "whole_face" if face_type == "wf" else "head"
+            dfl_face_type_map = {"wf": "whole_face", "f": "full_face", "head": "head"}
+            if face_type not in dfl_face_type_map:
+                raise ValueError(f"Unsupported DFL face_type '{face_type}'. Expected one of: wf, f, head.")
+            dfl_face_type = dfl_face_type_map[face_type]
             main_py = str(repo_dir / "main.py")
             device_flags = ["--force-gpu-idxs", "0"] if use_gpu else ["--cpu-only"]
-            for label, raw_d, aln_d in (
-                ("data_src", src_raw_dir, src_aligned_dir),
-                ("data_dst", dst_raw_dir, dst_aligned_dir),
-            ):
+            extract_targets: list[tuple[str, Path, Path, bool]] = []
+            if all_src_images:
+                if inherited_src_count > 0:
+                    extra_aln_dir = dfl_ws / "data_src" / "_extra_aligned"
+                    extra_aln_dir.mkdir(parents=True, exist_ok=True)
+                    extract_targets.append(("data_src", src_raw_dir, extra_aln_dir, True))
+                else:
+                    extract_targets.append(("data_src", src_raw_dir, src_aligned_dir, False))
+            extract_targets.append(("data_dst", dst_raw_dir, dst_aligned_dir, False))
+
+            for label, raw_d, aln_d, merge_into_src in extract_targets:
                 cmd = [
                     str(py_bin),
                     main_py,
@@ -507,6 +557,11 @@ def prepare_dfl_workspace(
                     raise RuntimeError(
                         f"DeepFaceLab `extract` finished for {label} ({raw_d}) but produced 0 aligned faces in {aln_d}."
                     )
+                if merge_into_src:
+                    for extra_f in sorted(aln_d.iterdir()):
+                        if extra_f.is_file() and extra_f.suffix.lower() in IMAGE_EXTENSIONS:
+                            shutil.copy2(extra_f, src_aligned_dir / f"extra_{extra_f.name}")
+                    shutil.rmtree(aln_d, ignore_errors=True)
                 if progress_cb:
                     progress_cb(0.35 if label == "data_src" else 0.45, 1, 1, dst_written, total_target, 0.0, f"DFL {dfl_face_type} extract complete for {label}")
 
@@ -518,7 +573,12 @@ def prepare_dfl_workspace(
                 ]
                 xseg_model_dir = next((p for p in generic_xseg_candidates if p.is_dir()), None)
                 if xseg_model_dir is not None:
-                    for aln_d in (src_aligned_dir, dst_aligned_dir):
+                    xseg_dirs = (
+                        [dst_aligned_dir]
+                        if (inherited_src_count > 0 and not all_src_images)
+                        else [src_aligned_dir, dst_aligned_dir]
+                    )
+                    for aln_d in xseg_dirs:
                         xcmd = [
                             str(py_bin),
                             main_py,
@@ -535,7 +595,8 @@ def prepare_dfl_workspace(
     export_manifest: dict[str, Any] = {
         "project_id": project_id,
         "run_id": run_id,
-        "source_dataset_id": source_dataset_id,
+        "source_dataset_id": source_dataset_id or "",
+        "inherited_src_aligned_count": inherited_src_count,
         "track_id": track_id,
         "face_type": face_type,
         "start_frame": start_frame,

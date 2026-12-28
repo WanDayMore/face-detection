@@ -375,9 +375,15 @@ def _save_preview_png(
     try:
         img: np.ndarray | None = None
         try:
+            if getattr(model, "sample_for_preview", None) is None and hasattr(model, "update_sample_for_preview"):
+                try:
+                    model.update_sample_for_preview(choose_preview_history=False, force_new=True)
+                except TypeError:
+                    model.update_sample_for_preview(force_new=True)
             previews = model.get_preview_images()
             img = _extract_preview_ndarray(previews)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            print(f"[dfl_headless_driver] get_preview_images failed at step {step}: {exc}", flush=True)
             img = None
         if img is None:
             img = _find_history_preview_fallback(model_dir)
@@ -654,6 +660,14 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
             silent_start=True,
             debug=False,
         )
+        # Always sample fresh src/dst faces from the active dataset so live previews reflect this run
+        if hasattr(model, "update_sample_for_preview"):
+            try:
+                model.update_sample_for_preview(choose_preview_history=False, force_new=True)
+            except TypeError:
+                model.update_sample_for_preview(force_new=True)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[dfl_headless_driver] update_sample_for_preview skipped: {exc}", flush=True)
 
         steps_in_seg = max(0, seg_end_step - int(seg.get("start_step", 0)))
         done_in_seg = 0
@@ -729,15 +743,17 @@ def _run_single_segment(cfg: dict[str, Any], seg: dict[str, Any]) -> None:
         finally:
             model.save()
             if done_in_seg > 0:
-                _save_preview_png(
+                final_prev_name = f"step_{last_step_num:06d}.png"
+                if _save_preview_png(
                     model,
-                    previews_dir / f"step_{last_step_num:06d}.png",
+                    previews_dir / final_prev_name,
                     step=last_step_num,
                     target_steps=target_steps,
                     stage=stage_name,
                     loss_val=last_loss_val,
                     model_dir=model_dir,
-                )
+                ):
+                    drive_sync.sync_file(previews_dir / final_prev_name, f"previews/{final_prev_name}")
             marker_payload = {
                 "step": last_step_num,
                 "stage": stage_name,

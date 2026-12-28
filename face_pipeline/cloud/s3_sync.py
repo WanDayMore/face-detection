@@ -112,9 +112,14 @@ class S3WorkspaceSyncer:
         if remote_index is not None and key in remote_index:
             rsize, retag = remote_index[key]
             # Single-part S3 ETags equal hex MD5; multipart ETags contain '-'.
-            # Never skip fixed-size mutable model weights (.npy/.dat/.h5/.dfm) on multipart size match alone!
+            # Never skip fixed-size mutable training checkpoints (.npy/.dat/.h5/.dfm) on multipart size match alone,
+            # EXCEPT immutable pretrained base weights under `models_cache/dfl_pretrained/`.
             is_multipart = "-" in retag
-            is_mutable_ckpt = local_path.suffix.lower() in MUTABLE_FIXED_SIZE_SUFFIXES
+            norm_rel = rel_key.replace("\\", "/").lstrip("/")
+            is_immutable_pretrained = norm_rel.startswith("models_cache/dfl_pretrained/")
+            is_mutable_ckpt = (
+                local_path.suffix.lower() in MUTABLE_FIXED_SIZE_SUFFIXES and not is_immutable_pretrained
+            )
             if rsize == fsize and (
                 (is_multipart and not is_mutable_ckpt)
                 or (not is_multipart and _md5_file(local_path) == retag)
@@ -300,6 +305,9 @@ class S3WorkspaceSyncer:
         *,
         source_dataset_id: str | None = None,
         include_stage1_chunks: bool = True,
+        extra_workspace_rel_paths: list[str] | None = None,
+        voice_ids: list[str] | None = None,
+        dfl_pretrained_keys: list[str] | None = None,
     ) -> S3SyncStats:
         """Pre-Stage-Before-Boot: Upload source media, edits, and datasets to S3 at ₱0 before EC2 boots."""
         total = S3SyncStats()
@@ -377,7 +385,68 @@ class S3WorkspaceSyncer:
                 else:
                     total.skipped += 1
 
+        # 5. V4.4 Cross-project or Shared Library `.dfm` files referenced by Stage 2 assignments
+        if extra_workspace_rel_paths:
+            for raw_rel in extra_workspace_rel_paths:
+                norm_rel = str(raw_rel).replace("\\", "/").lstrip("/")
+                if not norm_rel:
+                    continue
+                try:
+                    local_extra = ws.resolve_workspace_path(norm_rel)
+                except ValueError:
+                    continue
+                if local_extra.is_file():
+                    did_up, nb = self.upload_file(local_extra, norm_rel)
+                    if did_up:
+                        total.uploaded += 1
+                        total.bytes_transferred += nb
+                    else:
+                        total.skipped += 1
+
+        # 6. V5 Voice Studio stems/recordings/takes & referenced Shared Voice Library profiles
+        voice_proj_dir = ws.project_voice_dir(project_id)
+        if voice_proj_dir.is_dir():
+            _merge(self.sync_dir_to_s3(voice_proj_dir, f"{proj_prefix}/voice"))
+        if voice_ids:
+            for vid in voice_ids:
+                if not vid:
+                    continue
+                try:
+                    vdir = ws.voice_model_dir(vid)
+                except ValueError:
+                    continue
+                if vdir.is_dir():
+                    _merge(self.sync_dir_to_s3(vdir, f"models_cache/voice_library/{vid}"))
+
+        # 7. V5.2 Custom / locally cached DFL pretrained bases referenced by AWS training jobs
+        if dfl_pretrained_keys:
+            for raw_key in dfl_pretrained_keys:
+                clean_key = Path(str(raw_key or "")).name.strip()
+                if not clean_key or clean_key in {".", "..", "scratch"} or clean_key.startswith("finetune:"):
+                    continue
+                local_pt_dir = ws.models_dir / "dfl_pretrained" / clean_key
+                if local_pt_dir.is_dir():
+                    _merge(self.sync_dir_to_s3(local_pt_dir, f"models_cache/dfl_pretrained/{clean_key}"))
+
         return total
+
+    def sync_workspace_file_from_s3(
+        self,
+        ws: WorkspaceManager,
+        workspace_rel_path: str,
+    ) -> bool:
+        """Pull a single workspace-relative file (e.g., cross-project or library `.dfm`) from S3."""
+        norm_rel = str(workspace_rel_path).replace("\\", "/").lstrip("/")
+        if not norm_rel:
+            return False
+        local_dest = ws.resolve_workspace_path(norm_rel)
+        remote = self.list_remote_objects(norm_rel)
+        full_key = self.s3_key(norm_rel)
+        if full_key not in remote:
+            return local_dest.is_file()
+        rsize, retag = remote[full_key]
+        self.download_file(norm_rel, local_dest, expected_size=rsize, expected_etag=retag)
+        return local_dest.is_file()
 
     def pull_lightweight_results(
         self,
@@ -386,6 +455,7 @@ class S3WorkspaceSyncer:
         *,
         training_run_id: str | None = None,
         include_final_videos: bool = True,
+        voice_ids: list[str] | None = None,
     ) -> S3SyncStats:
         """Pull lightweight manifests, tracks, observations, previews & final `.dfm`/MP4 (skips multi-GB DFL ckpts)."""
         total = S3SyncStats()
@@ -483,6 +553,29 @@ class S3WorkspaceSyncer:
                     ws.merge_previews_dir(project_id),
                 )
             )
+
+        # V5 Voice Studio stems, speaker samples & converted audio takes (for local approval & muxing)
+        _merge(
+            self.sync_s3_to_dir(
+                f"{proj_prefix}/voice",
+                ws.project_voice_dir(project_id),
+            )
+        )
+        if voice_ids:
+            for vid in voice_ids:
+                if not vid:
+                    continue
+                try:
+                    vdir = ws.voice_model_dir(vid)
+                except ValueError:
+                    continue
+                _merge(
+                    self.sync_s3_to_dir(
+                        f"models_cache/voice_library/{vid}",
+                        vdir,
+                        exclude_segments=frozenset({"dataset_raw", "dataset_clean"}),
+                    )
+                )
 
         return total
 

@@ -22,6 +22,39 @@ export function buildIgnoreOp(trackId: number, ignored: boolean): NewTrackEditPa
   };
 }
 
+export function resolveMergeTarget(
+  checkedIds: number[],
+  preferredTargetId: number | null,
+  selectedTrackId: number | null,
+  tracks: TrackSummary[],
+): number | null {
+  const validTrackMap = new Map(tracks.map((t) => [t.track_id, t]));
+  const validChecked = Array.from(new Set(checkedIds)).filter((id) => validTrackMap.has(id));
+  if (validChecked.length < 2) return null;
+
+  if (preferredTargetId != null && validChecked.includes(preferredTargetId)) {
+    return preferredTargetId;
+  }
+  if (selectedTrackId != null && validChecked.includes(selectedTrackId)) {
+    const sel = validTrackMap.get(selectedTrackId);
+    if (sel && !sel.ignored) return selectedTrackId;
+  }
+
+  // Prefer non-ignored checked track with the largest frame count so surviving track never vanishes
+  const nonIgnored = validChecked.filter((id) => !validTrackMap.get(id)?.ignored);
+  const pool = nonIgnored.length > 0 ? nonIgnored : validChecked;
+  let best = pool[0];
+  let bestFrames = validTrackMap.get(best)?.frame_count ?? -1;
+  for (const id of pool.slice(1)) {
+    const fc = validTrackMap.get(id)?.frame_count ?? -1;
+    if (fc > bestFrames) {
+      best = id;
+      bestFrames = fc;
+    }
+  }
+  return best;
+}
+
 export function buildMergeOp(
   selectedTrackIds: number[],
   targetTrackId: number,

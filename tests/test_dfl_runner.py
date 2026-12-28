@@ -38,7 +38,12 @@ from tests.test_stage1_pipeline import _StubDetector
 
 
 def test_dfl_presets_stage_scheduler_and_saehd_options():
-    assert set(DFL_PRESETS.keys()) == {"dfl_wf_224_fast", "dfl_wf_256_rtm", "dfl_wf_320_cinema"}
+    assert set(DFL_PRESETS.keys()) == {
+        "dfl_wf_224_fast",
+        "dfl_wf_256_rtm",
+        "dfl_wf_320_cinema",
+        "dfl_df_256_f",
+    }
     cfg = build_dfl_training_config("dfl_wf_256_rtm", total_steps=1000)
     assert cfg.resolution == 256
     assert cfg.archi == "liae-udt"

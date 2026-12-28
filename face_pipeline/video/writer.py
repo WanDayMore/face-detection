@@ -532,3 +532,80 @@ def concat_video_chunks_with_audio(
 
     tmp_path.replace(out_path)
     return out_path
+
+
+def mux_audio_into_video(
+    video_path: Path | str,
+    audio_wav_path: Path | str,
+    output_mp4_path: Path | str,
+    *,
+    audio_bitrate: int = 256_000,
+) -> Path:
+    """Losslessly stream-copy H.264 video packets and mux an approved WAV audio track as AAC (₱0 local, ~1s)."""
+    vpath = Path(video_path)
+    apath = Path(audio_wav_path)
+    out_path = Path(output_mp4_path)
+    if not vpath.is_file():
+        raise FileNotFoundError(f"Video file missing for muxing: {vpath}")
+    if not apath.is_file():
+        raise FileNotFoundError(f"Approved audio file missing for muxing: {apath}")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".dubmux.tmp.mp4")
+
+    try:
+        with (
+            av.open(str(vpath)) as v_in,
+            av.open(str(apath)) as a_in,
+            av.open(str(tmp_path), mode="w", format="mp4") as out_c,
+        ):
+            if not v_in.streams.video:
+                raise ValueError(f"Input video contains no video stream: {vpath}")
+            if not a_in.streams.audio:
+                raise ValueError(f"Input audio contains no audio stream: {apath}")
+
+            in_v = v_in.streams.video[0]
+            out_v = out_c.add_stream_from_template(in_v)
+
+            in_a = a_in.streams.audio[0]
+            target_rate = in_a.rate or 48000
+            layout = "stereo" if (in_a.channels or 1) >= 2 else "mono"
+            out_a = out_c.add_stream("aac", rate=target_rate, layout=layout)
+            out_a.bit_rate = audio_bitrate
+
+            # 1. Stream-copy video packets losslessly (0 re-encoding)
+            v_tb = in_v.time_base
+            ov_tb = out_v.time_base
+            for pkt in v_in.demux(in_v):
+                if pkt.dts is None:
+                    continue
+                if v_tb is not None and ov_tb is not None and v_tb != ov_tb:
+                    scale = float(v_tb / ov_tb)
+                    if pkt.pts is not None:
+                        pkt.pts = round(pkt.pts * scale)
+                    pkt.dts = round(pkt.dts * scale)
+                    if pkt.duration is not None:
+                        pkt.duration = max(1, round(pkt.duration * scale))
+                pkt.stream = out_v
+                out_c.mux(pkt)
+
+            # 2. Encode approved WAV audio cleanly as high-bitrate AAC
+            resampler = av.AudioResampler(format="fltp", layout=layout, rate=target_rate)
+            for frame in a_in.decode(in_a):
+                frame.pts = None
+                for rframe in resampler.resample(frame):
+                    rframe.pts = None
+                    for pkt in out_a.encode(rframe):
+                        out_c.mux(pkt)
+            for rframe in resampler.resample(None):
+                rframe.pts = None
+                for pkt in out_a.encode(rframe):
+                    out_c.mux(pkt)
+            for pkt in out_a.encode():
+                out_c.mux(pkt)
+
+        os.replace(tmp_path, out_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return out_path

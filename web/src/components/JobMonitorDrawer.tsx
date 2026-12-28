@@ -18,6 +18,9 @@ const JOB_LABELS: Record<JobSpec["job_type"], string> = {
   extract_dense_faceset: "V3 · 478-pt Dense Faceset Extraction",
   train_dfl_model: "V3 · Real DFL Whole-Face SAEHD Training",
   render_merge_preview: "V3 · Sample-Frame VFX + LaMa Previews",
+  voice_prepare_stems: "V5 · Voice Stem Separation & Diarization",
+  voice_train_model: "V5 · Applio RVC v2 Voice Training",
+  voice_convert_audio: "V5 · Voice Conversion & Audio Take",
 };
 
 export function JobMonitorDrawer({ open, jobs, onClose, onCancelJob }: JobMonitorDrawerProps) {

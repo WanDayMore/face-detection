@@ -6,6 +6,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -29,7 +30,7 @@ RIGID_SKULL_INDICES: tuple[int, ...] = (
     454,  # Right temple / cheekbone arch
 )
 
-# Canonical 256x256 normalized template matching RIGID_SKULL_INDICES (aligned with standard LIAE-UD framing)
+# Canonical 256x256 normalized template matching RIGID_SKULL_INDICES (aligned with standard Whole-Face `wf` framing)
 RIGID_TEMPLATE_256 = np.array(
     [
         [78.0, 108.0],   # 33:  left eye outer
@@ -45,6 +46,29 @@ RIGID_TEMPLATE_256 = np.array(
     ],
     dtype=np.float32,
 )
+
+# Tighter ~1.22x brows-to-chin template matching DeepFaceLab `full_face` (`f`) framing (e.g., DF-UDT 256 F)
+FULL_FACE_TEMPLATE_256 = np.array(
+    [
+        [67.0, 91.6],    # 33:  left eye outer
+        [103.6, 92.8],   # 133: left eye inner
+        [152.4, 92.8],   # 362: right eye inner
+        [189.0, 91.6],   # 263: right eye outer
+        [128.0, 87.9],   # 168: nasal bridge
+        [128.0, 103.8],  # 6:   mid nose bridge
+        [128.0, 138.0],  # 1:   nose tip
+        [128.0, 28.2],   # 10:  upper forehead (near top edge of full_face crop)
+        [35.3, 113.6],   # 234: left temple
+        [220.7, 113.6],  # 454: right temple
+    ],
+    dtype=np.float32,
+)
+
+# Looser ~0.80x full-head template matching DeepFaceLab `head` framing
+HEAD_TEMPLATE_256 = (
+    np.array([128.0, 128.0], dtype=np.float32)
+    + (RIGID_TEMPLATE_256 - np.array([128.0, 128.0], dtype=np.float32)) * 0.80
+).astype(np.float32)
 
 # Canonical MediaPipe FaceMesh polygon contours for eye/mouth priority loss & fallback face masks
 LEFT_EYE_POLY = (33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246)
@@ -151,7 +175,11 @@ def extract_expression_metrics(
     return mouth_open, smile_score, eye_blink
 
 
-def estimate_rigid_skull_affine(landmarks_px: np.ndarray, image_size: int = 256) -> np.ndarray:
+def estimate_rigid_skull_affine(
+    landmarks_px: np.ndarray,
+    image_size: int = 256,
+    face_type: Literal["wf", "f", "head"] = "wf",
+) -> np.ndarray:
     """Compute 2x3 similarity transform from 478-pt rigid skull anchors (invariant to jaw/mouth motion)."""
     pts = np.asarray(landmarks_px, dtype=np.float32)
     if pts.shape[0] < 468:
@@ -159,7 +187,13 @@ def estimate_rigid_skull_affine(landmarks_px: np.ndarray, image_size: int = 256)
 
     src = pts[list(RIGID_SKULL_INDICES), :2].astype(np.float32)
     scale = float(image_size) / 256.0
-    dst = (RIGID_TEMPLATE_256 * scale).astype(np.float32)
+    if face_type == "f":
+        base_tpl = FULL_FACE_TEMPLATE_256
+    elif face_type == "head":
+        base_tpl = HEAD_TEMPLATE_256
+    else:
+        base_tpl = RIGID_TEMPLATE_256
+    dst = (base_tpl * scale).astype(np.float32)
 
     M, _ = cv2.estimateAffinePartial2D(src, dst, method=cv2.LMEDS)
     if M is None:
@@ -173,9 +207,10 @@ def align_face_rigid_skull(
     frame_bgr: np.ndarray,
     landmarks_px: np.ndarray,
     image_size: int = 256,
+    face_type: Literal["wf", "f", "head"] = "wf",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Warp face via rigid-skull anchors; returns `(aligned_bgr, affine_M, aligned_landmarks_2d)`."""
-    M = estimate_rigid_skull_affine(landmarks_px, image_size=image_size)
+    M = estimate_rigid_skull_affine(landmarks_px, image_size=image_size, face_type=face_type)
     aligned = cv2.warpAffine(
         frame_bgr,
         M,

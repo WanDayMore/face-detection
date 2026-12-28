@@ -1,16 +1,20 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  BookmarkPlus,
   ChevronLeft,
   ChevronRight,
   Eye,
   Film,
   Sliders,
   Sparkles,
+  Upload,
+  Wand2,
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
 import type {
   JobTarget,
+  LibraryModelEntry,
   MergePreviewItem,
   ProjectManifest,
   TracksIndex,
@@ -19,7 +23,7 @@ import type {
   TrimWindow,
   VFXBlendConfig,
 } from "../types";
-import { DEFAULT_VFX_CONFIG, validateTrimWindow } from "../utils/v2Studio";
+import { CROSS_VIDEO_VFX_CONFIG, DEFAULT_VFX_CONFIG, validateTrimWindow } from "../utils/v2Studio";
 
 interface MergeTunerPanelProps {
   project: ProjectManifest;
@@ -54,11 +58,20 @@ export function MergeTunerPanel({
     [index],
   );
 
-  const [selectedRunId, setSelectedRunId] = useState<string>(readyRuns[0]?.run_id ?? "");
+  const [libraryModels, setLibraryModels] = useState<LibraryModelEntry[]>([]);
+  const [selectedModelKey, setSelectedModelKey] = useState<string>(
+    readyRuns[0] ? `local:${readyRuns[0].run_id}` : "",
+  );
   const [trackId, setTrackId] = useState<number>(
     readyRuns[0]?.track_id ?? activeTracks[0]?.track_id ?? 1,
   );
-  const [vfx, setVfx] = useState<VFXBlendConfig>({ ...DEFAULT_VFX_CONFIG });
+  const [uploadingDfm, setUploadingDfm] = useState(false);
+  const [savingToLib, setSavingToLib] = useState(false);
+  const dfmFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [vfx, setVfx] = useState<VFXBlendConfig>(() => ({
+    ...DEFAULT_VFX_CONFIG,
+    ...(project.recommended_vfx_config ?? {}),
+  }));
   const [target, setTarget] = useState<JobTarget>(awsOnline ? "aws" : "local");
   const [previews, setPreviews] = useState<MergePreviewItem[]>([]);
   const [activeIdx, setActiveIdx] = useState(0);
@@ -69,12 +82,62 @@ export function MergeTunerPanel({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (readyRuns.length > 0 && !readyRuns.some((r) => r.run_id === selectedRunId)) {
-      setSelectedRunId(readyRuns[0].run_id);
-      setTrackId(readyRuns[0].track_id);
+  const reusableDfmEntries = useMemo(
+    () =>
+      libraryModels.filter(
+        (m) =>
+          m.has_dfm &&
+          Boolean(m.dfm_workspace_rel_path) &&
+          !(m.source_kind === "project_run" && m.base_project_id === project.project_id),
+      ),
+    [libraryModels, project.project_id],
+  );
+
+  const refreshLibrary = async () => {
+    try {
+      const res = await api.listModelLibrary();
+      setLibraryModels(res.models);
+    } catch {
+      // Non-fatal
     }
-  }, [readyRuns, selectedRunId]);
+  };
+
+  useEffect(() => {
+    refreshLibrary();
+  }, [project.project_id]);
+
+  useEffect(() => {
+    if (project.recommended_vfx_config) {
+      setVfx((prev) => ({ ...prev, ...project.recommended_vfx_config }));
+      setStatusMsg(
+        `Applied compatibility VFX tuning (CT=${project.recommended_vfx_config.color_transfer_mode.toUpperCase()}, LaMa jaw=${project.recommended_vfx_config.jaw_inpaint_dilate_px}px, relight=${Math.round(project.recommended_vfx_config.directional_relight_strength * 100)}%).`,
+      );
+    }
+  }, [project.recommended_vfx_config]);
+
+  useEffect(() => {
+    if (selectedModelKey) {
+      if (selectedModelKey.startsWith("local:")) {
+        const rid = selectedModelKey.slice("local:".length);
+        if (readyRuns.some((r) => r.run_id === rid)) return;
+      } else if (selectedModelKey.startsWith("lib:")) {
+        const mid = selectedModelKey.slice("lib:".length);
+        if (reusableDfmEntries.some((m) => m.model_id === mid)) return;
+      }
+    }
+    if (readyRuns.length > 0) {
+      setSelectedModelKey(`local:${readyRuns[0].run_id}`);
+      setTrackId(readyRuns[0].track_id);
+    } else if (reusableDfmEntries.length > 0) {
+      setSelectedModelKey(`lib:${reusableDfmEntries[0].model_id}`);
+    }
+  }, [readyRuns, reusableDfmEntries, selectedModelKey]);
+
+  useEffect(() => {
+    if (activeTracks.length > 0 && !activeTracks.some((t) => t.track_id === trackId)) {
+      setTrackId(activeTracks[0].track_id);
+    }
+  }, [activeTracks, trackId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -94,9 +157,58 @@ export function MergeTunerPanel({
     };
   }, [project.project_id]);
 
-  const activeRun = readyRuns.find((r) => r.run_id === selectedRunId) ?? null;
-  const activeModelPath = activeRun?.dfm_rel_path ?? activeRun?.inference_rel_path ?? null;
+  const activeLocalRun = selectedModelKey.startsWith("local:")
+    ? readyRuns.find((r) => r.run_id === selectedModelKey.slice("local:".length)) ?? null
+    : null;
+  const activeLibraryModel = selectedModelKey.startsWith("lib:")
+    ? reusableDfmEntries.find((m) => m.model_id === selectedModelKey.slice("lib:".length)) ?? null
+    : null;
+  const activeModelPath = activeLocalRun
+    ? (activeLocalRun.dfm_rel_path ?? activeLocalRun.inference_rel_path ?? null)
+    : (activeLibraryModel?.dfm_workspace_rel_path ?? null);
+  const isCrossVideoModel = Boolean(activeLibraryModel);
+  const hasSelectedModel = Boolean(activeModelPath);
   const trimCheck = validateTrimWindow(project.video.duration_sec, trimWindow);
+
+  const handleUploadDfm = async (file: File) => {
+    setUploadingDfm(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const cleanName = file.name.replace(/\.dfm$/i, "") || "Uploaded DFM";
+      const created = await api.uploadDfmToLibrary(file, cleanName);
+      await refreshLibrary();
+      setSelectedModelKey(`lib:${created.model_id}`);
+      setStatusMsg(`Uploaded "${created.name}" to Shared Model Library — ready for instant Merge.`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingDfm(false);
+    }
+  };
+
+  const handleSaveCurrentRunToLibrary = async () => {
+    if (!activeLocalRun) return;
+    const defaultName = `${project.name} · ${activeLocalRun.config.preset}`;
+    const chosen = window.prompt("Save this trained model to the Shared Model Library as:", defaultName);
+    if (!chosen || !chosen.trim()) return;
+    setSavingToLib(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const saved = await api.saveRunToLibrary({
+        project_id: project.project_id,
+        run_id: activeLocalRun.run_id,
+        name: chosen.trim(),
+      });
+      await refreshLibrary();
+      setStatusMsg(`Saved "${saved.name}" to Shared Model Library for cross-video reuse.`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingToLib(false);
+    }
+  };
 
   const buildAssignments = (): TrackSwapAssignment[] => {
     if (!activeModelPath) return [];
@@ -178,41 +290,125 @@ export function MergeTunerPanel({
 
   return (
     <div className="space-y-3">
-      {/* Exported DFL .dfm Model Selector */}
+      {/* Exported DFL .dfm Model Selector (This Project + Shared Library + Upload) */}
       <section className="bg-studio-card border border-studio-border rounded-lg p-3 space-y-2.5">
-        <div className="flex items-center gap-1.5">
-          <Sparkles className="w-4 h-4 text-emerald-400" />
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-200">
-            Exported DeepFaceLive (.dfm) Model Selection
-          </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Sparkles className="w-4 h-4 text-emerald-400" />
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-200">
+              DeepFaceLive (.dfm) Model Selection
+            </h3>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {activeLocalRun && (
+              <button
+                type="button"
+                disabled={savingToLib}
+                onClick={handleSaveCurrentRunToLibrary}
+                title="Bookmark this trained model for reuse across other videos"
+                className="px-2 py-0.5 rounded bg-studio-bg hover:bg-slate-800 border border-studio-border text-[10px] text-emerald-300 inline-flex items-center gap-1"
+              >
+                <BookmarkPlus className="w-3 h-3" />
+                {savingToLib ? "Saving..." : "Save to Library"}
+              </button>
+            )}
+            <input
+              ref={dfmFileInputRef}
+              type="file"
+              accept=".dfm"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) handleUploadDfm(f);
+                e.target.value = "";
+              }}
+            />
+            <button
+              type="button"
+              disabled={uploadingDfm}
+              onClick={() => dfmFileInputRef.current?.click()}
+              className="px-2 py-0.5 rounded bg-studio-bg hover:bg-slate-800 border border-sky-500/40 text-[10px] text-sky-300 inline-flex items-center gap-1"
+            >
+              <Upload className="w-3 h-3" />
+              {uploadingDfm ? "Uploading..." : "Upload .dfm"}
+            </button>
+          </div>
         </div>
 
-        {readyRuns.length === 0 ? (
+        {readyRuns.length === 0 && reusableDfmEntries.length === 0 ? (
           <p className="text-xs text-amber-300/90 bg-amber-950/30 border border-amber-500/30 rounded-md p-2.5">
-            No exported <code>model.dfm</code> yet. Train a Whole-Face subject in Step 2 (Source &amp; Train),
-            or switch to Fast Draft (<code>inswapper_128</code>) above for instant previews.
+            No exported <code>model.dfm</code> yet. Train a subject in Step 2, click <strong>Upload .dfm</strong> above,
+            or switch to Fast Draft (<code>inswapper_128</code>).
           </p>
         ) : (
           <div className="grid grid-cols-1 gap-2">
             <label className="text-[11px] text-slate-400 space-y-1">
-              <span>Trained DFL .dfm Model</span>
+              <span>Trained DFL .dfm Model (This Project or Shared Library)</span>
               <select
-                value={selectedRunId}
+                value={selectedModelKey}
                 onChange={(e) => {
-                  const rid = e.target.value;
-                  setSelectedRunId(rid);
-                  const found = readyRuns.find((r) => r.run_id === rid);
-                  if (found) setTrackId(found.track_id);
+                  const key = e.target.value;
+                  setSelectedModelKey(key);
+                  if (key.startsWith("local:")) {
+                    const found = readyRuns.find((r) => r.run_id === key.slice("local:".length));
+                    if (found) setTrackId(found.track_id);
+                  }
                 }}
                 className="w-full bg-studio-bg border border-studio-border rounded px-2.5 py-1.5 text-xs text-slate-100"
               >
-                {readyRuns.map((r) => (
-                  <option key={r.run_id} value={r.run_id}>
-                    {r.run_id} — {r.config.preset} ({r.current_step.toLocaleString()} steps · Track #{r.track_id})
-                  </option>
-                ))}
+                {readyRuns.length > 0 && (
+                  <optgroup label="This Project's .dfm Models">
+                    {readyRuns.map((r) => (
+                      <option key={`local:${r.run_id}`} value={`local:${r.run_id}`}>
+                        {r.run_id} — {r.config.preset} ({r.current_step.toLocaleString()} steps · Track #{r.track_id})
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {reusableDfmEntries.length > 0 && (
+                  <optgroup label="Shared Model Library & Other Projects (.dfm)">
+                    {reusableDfmEntries.map((m) => (
+                      <option key={`lib:${m.model_id}`} value={`lib:${m.model_id}`}>
+                        {m.name}
+                        {m.resolution ? ` (${m.resolution}px)` : ""}
+                        {m.source_kind === "library_uploaded"
+                          ? " [External .dfm]"
+                          : m.can_finetune
+                            ? ` [${m.steps_trained.toLocaleString()} steps]`
+                            : " [.dfm]"}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
             </label>
+
+            {isCrossVideoModel && (
+              <div className="space-y-2 rounded-md bg-sky-950/25 border border-sky-500/35 p-2 text-[11px]">
+                <label className="block space-y-1 text-slate-300">
+                  <span>Apply Cross-Video .dfm to Track</span>
+                  <select
+                    value={trackId}
+                    onChange={(e) => setTrackId(Number(e.target.value))}
+                    className="w-full bg-studio-bg border border-studio-border rounded px-2 py-1 text-xs text-slate-100"
+                  >
+                    {activeTracks.length > 0 ? (
+                      activeTracks.map((t) => (
+                        <option key={t.track_id} value={t.track_id}>
+                          Track #{t.track_id} — {t.label} ({t.frame_count} frames)
+                        </option>
+                      ))
+                    ) : (
+                      <option value={trackId}>Track #{trackId}</option>
+                    )}
+                  </select>
+                </label>
+                <p className="text-[10px] text-sky-200/90 leading-snug">
+                  Reusing a <code>.dfm</code> trained on another video (₱0 training). Click{" "}
+                  <strong>Cross-Video Compensation</strong> below to boost SOT color transfer, directional relighting &amp; jaw inpainting — or run a 15-min <strong>Fast Fine-Tune</strong> in Step 2 if angles/expressions differ.
+                </p>
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -311,7 +507,7 @@ export function MergeTunerPanel({
         <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
-            disabled={previewBusy || !activeRun}
+            disabled={previewBusy || !hasSelectedModel}
             onClick={() => handleRenderSamples(false)}
             className="py-1.5 px-2.5 rounded-md bg-sky-500 hover:bg-sky-400 disabled:opacity-45 text-slate-950 font-semibold text-xs inline-flex items-center justify-center gap-1"
           >
@@ -320,7 +516,7 @@ export function MergeTunerPanel({
           </button>
           <button
             type="button"
-            disabled={previewBusy || !activeRun}
+            disabled={previewBusy || !hasSelectedModel}
             onClick={() => handleRenderSamples(true)}
             className="py-1.5 px-2.5 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-45 border border-studio-border text-slate-100 font-medium text-xs inline-flex items-center justify-center gap-1"
           >
@@ -332,20 +528,33 @@ export function MergeTunerPanel({
 
       {/* VFX Relighting, LaMa Jaw Inpainting & Temporal Stabilization Tuner */}
       <section className="bg-studio-card border border-studio-border rounded-lg p-3 space-y-2.5">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <Sliders className="w-4 h-4 text-emerald-400" />
             <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-200">
               V3 VFX, LaMa Jaw Shape &amp; Temporal Tuner
             </h3>
           </div>
-          <button
-            type="button"
-            onClick={() => setVfx({ ...DEFAULT_VFX_CONFIG })}
-            className="text-[11px] text-slate-400 hover:text-slate-200"
-          >
-            Reset Defaults
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setVfx({ ...CROSS_VIDEO_VFX_CONFIG });
+                setStatusMsg("Applied Cross-Video Compensation preset (SOT + 75% Relight + LaMa Jaw + XSeg v3 + 15% CodeFormer).");
+              }}
+              className="px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/40 text-[10px] font-medium text-sky-200 inline-flex items-center gap-1"
+            >
+              <Wand2 className="w-3 h-3" />
+              Cross-Video Compensation
+            </button>
+            <button
+              type="button"
+              onClick={() => setVfx({ ...DEFAULT_VFX_CONFIG })}
+              className="text-[11px] text-slate-400 hover:text-slate-200"
+            >
+              Reset Defaults
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-2 gap-2 text-xs">
@@ -666,7 +875,7 @@ export function MergeTunerPanel({
           </select>
           <button
             type="button"
-            disabled={renderBusy || !activeRun || !trimCheck.valid}
+            disabled={renderBusy || !hasSelectedModel || !trimCheck.valid}
             onClick={handleFinalRender}
             className="flex-1 py-2 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-slate-950 font-semibold text-xs inline-flex items-center justify-center gap-1.5 transition"
           >

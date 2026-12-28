@@ -311,6 +311,7 @@ class TrackSwapAssignment(BaseModel):
     ref_set_id: str | None = None
     trained_backend: str | None = None
     trained_model_path: str | None = None
+    face_type: Literal["wf", "f", "head"] | None = None
 
 
 class ProjectManifest(BaseModel):
@@ -325,7 +326,10 @@ class ProjectManifest(BaseModel):
     stage2_status: Literal["not_started", "queued", "running", "completed", "failed"] = "not_started"
     annotated_qa_rel_path: str | None = None
     swapped_output_rel_path: str | None = None
+    dubbed_output_rel_path: str | None = None
+    approved_voice_take_id: str | None = None
     swap_assignments: list[TrackSwapAssignment] = Field(default_factory=list)
+    recommended_vfx_config: VFXBlendConfig | None = None
     notes: str = ""
 
 
@@ -349,6 +353,10 @@ class JobType(str, Enum):
     EXTRACT_DENSE_FACESET = "extract_dense_faceset"
     TRAIN_DFL_MODEL = "train_dfl_model"
     RENDER_MERGE_PREVIEW = "render_merge_preview"
+    # V5 Voice Studio job types
+    VOICE_PREPARE_STEMS = "voice_prepare_stems"
+    VOICE_TRAIN_MODEL = "voice_train_model"
+    VOICE_CONVERT_AUDIO = "voice_convert_audio"
 
 
 class TrimWindow(BaseModel):
@@ -425,15 +433,19 @@ class VFXBlendConfig(BaseModel):
     occluder_edge_blur_px: int = Field(default=2, ge=0, le=5)
 
 
-TrainingPresetName = Literal["dfl_wf_224_fast", "dfl_wf_256_rtm", "dfl_wf_320_cinema"]
+ProjectManifest.model_rebuild()
+
+
+TrainingPresetName = Literal["dfl_wf_224_fast", "dfl_wf_256_rtm", "dfl_wf_320_cinema", "dfl_df_256_f"]
+FinetuneMode = Literal["none", "same_target_new_scene", "new_target_person"]
 
 
 class TrainingConfig(BaseModel):
-    """Real DeepFaceLab (DFL) SAEHD Whole-Face 3-stage training & retraining configuration."""
+    """Real DeepFaceLab (DFL) SAEHD Whole-Face / Full-Face 3-stage training & retraining configuration."""
 
     preset: TrainingPresetName = Field(default="dfl_wf_256_rtm")
     pretrained_model: str = Field(default="dfl_wf_256_rtm")
-    face_type: Literal["wf", "head"] = Field(default="wf")
+    face_type: Literal["wf", "f", "head"] = Field(default="wf")
     archi: Literal["liae-ud", "liae-udt", "df-ud", "df-udt"] = Field(default="liae-udt")
     resolution: Literal[192, 224, 256, 320, 384] = Field(default=256)
     total_steps: int = Field(default=50_000, ge=1, le=500_000)
@@ -451,6 +463,11 @@ class TrainingConfig(BaseModel):
     checkpoint_interval: int = Field(default=1000, ge=1)
     extend_steps: int = Field(default=0, ge=0, le=200_000)
     force_stage: Literal["auto", "A", "B", "C"] = Field(default="auto")
+    # V4.4 Fast Cross-Video SAEHD Transfer / Fine-Tuning
+    base_run_project_id: str | None = None
+    base_run_id: str | None = None
+    inherit_base_src_aligned: bool = Field(default=False)
+    finetune_mode: FinetuneMode = Field(default="none")
 
 
 class SourceSampleReport(BaseModel):
@@ -496,7 +513,7 @@ class TrainingRunMeta(BaseModel):
     run_id: str
     project_id: str
     track_id: int
-    source_dataset_id: str
+    source_dataset_id: str = ""
     pretrained_model: str = "dfl_wf_256_rtm"
     status: Literal["queued", "running", "completed", "failed", "paused"] = "queued"
     current_step: int = 0
@@ -509,6 +526,160 @@ class TrainingRunMeta(BaseModel):
     preview_rel_paths: list[str] = Field(default_factory=list)
     checkpoint_rel_path: str | None = None
     dfm_rel_path: str | None = None
+    base_run_project_id: str | None = None
+    base_run_id: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class LibraryModelEntry(BaseModel):
+    """V4.4 Reusable `.dfm` / SAEHD model entry from the Shared Model Library or cross-project runs."""
+
+    model_id: str
+    name: str
+    notes: str = ""
+    source_kind: Literal["library_saved", "library_uploaded", "project_run"] = "library_saved"
+    dfm_workspace_rel_path: str | None = None
+    has_dfm: bool = False
+    can_finetune: bool = False
+    has_inherited_src_aligned: bool = False
+    base_project_id: str | None = None
+    base_project_name: str | None = None
+    base_run_id: str | None = None
+    resolution: int | None = None
+    archi: str | None = None
+    face_type: str | None = None
+    steps_trained: int = 0
+    preview_workspace_rel_path: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+# --- V5 Frontier Open-Source Voice Trainer, Multi-Speaker Mimicry & Approval Studio ---
+
+VoiceEngineName = Literal["rvc_v2", "seed_vc_v2"]
+VoiceConvertMode = Literal["video_mimic", "custom_recording"]
+VoiceApprovalStatus = Literal["pending_review", "approved", "rejected"]
+
+
+class VoiceTrainConfig(BaseModel):
+    """Training configuration for a reusable V5 Shared Voice Library model (Applio RVC v2 or Seed-VC v2)."""
+
+    engine: VoiceEngineName = Field(default="rvc_v2")
+    sample_rate: Literal[32000, 40000, 48000] = Field(default=48000)
+    total_epochs: int = Field(default=200, ge=10, le=1000)
+    save_every_epoch: int = Field(default=25, ge=5, le=200)
+    batch_size: int = Field(default=8, ge=2, le=32)
+    f0_method: Literal["rmvpe", "fcpe", "crepe"] = Field(default="rmvpe")
+    separate_vocals_first: bool = Field(default=True)
+    dereverb_dataset: bool = Field(default=True)
+
+
+class VoiceConvertConfig(BaseModel):
+    """Voice-to-voice conversion & local mixing parameters for Video Mimicry or Custom Recording Imitation."""
+
+    engine: VoiceEngineName = Field(default="rvc_v2")
+    mode: VoiceConvertMode = Field(default="video_mimic")
+    voice_id: str = Field(min_length=1)
+    recording_id: str | None = None
+    recording_offset_sec: float = Field(default=0.0, ge=0.0, le=3600.0)
+    selected_speaker_ids: list[str] = Field(default_factory=list)
+    time_ranges: list[list[float]] = Field(default_factory=list)
+    f0_up_key: int = Field(default=0, ge=-24, le=24)
+    f0_method: Literal["rmvpe", "fcpe", "crepe"] = Field(default="rmvpe")
+    index_rate: float = Field(default=0.75, ge=0.0, le=1.0)
+    protect: float = Field(default=0.33, ge=0.0, le=0.5)
+    rms_mix_rate: float = Field(default=0.25, ge=0.0, le=1.0)
+    seed_vc_diffusion_steps: int = Field(default=25, ge=5, le=60)
+    vocal_gain_db: float = Field(default=0.0, ge=-24.0, le=18.0)
+    bgm_gain_db: float = Field(default=0.0, ge=-36.0, le=12.0)
+    preserve_bgm: bool = Field(default=True)
+    loudness_match: bool = Field(default=True)
+
+
+class VoiceModelMeta(BaseModel):
+    """Persisted metadata for a reusable speaker voice in `models_cache/voice_library/<voice_id>/`."""
+
+    voice_id: str
+    name: str
+    notes: str = ""
+    engine: VoiceEngineName = "rvc_v2"
+    status: Literal["draft", "queued", "training", "ready", "failed"] = "draft"
+    sample_rate: int = 48000
+    current_epoch: int = 0
+    total_epochs: int = 200
+    dataset_clip_count: int = 0
+    dataset_duration_sec: float = 0.0
+    pth_rel_path: str | None = None
+    index_rel_path: str | None = None
+    reference_clip_rel_path: str | None = None
+    sample_preview_rel_path: str | None = None
+    train_config: VoiceTrainConfig = Field(default_factory=VoiceTrainConfig)
+    error: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class SpeakerSegment(BaseModel):
+    speaker_id: str
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(ge=0.0)
+
+
+class SpeakerClusterSummary(BaseModel):
+    speaker_id: str
+    label: str
+    total_sec: float = 0.0
+    segment_count: int = 0
+    sample_rel_path: str | None = None
+    segments: list[SpeakerSegment] = Field(default_factory=list)
+
+
+class VideoAudioAnalysis(BaseModel):
+    """BS-RoFormer separated stems & Silero VAD + ECAPA speaker clusters for a project's video audio."""
+
+    project_id: str
+    duration_sec: float = 0.0
+    sample_rate: int = 48000
+    original_audio_rel_path: str | None = None
+    vocals_rel_path: str | None = None
+    instrumental_rel_path: str | None = None
+    speakers: list[SpeakerClusterSummary] = Field(default_factory=list)
+    waveform_peaks: list[float] = Field(default_factory=list)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class VoiceRecordingMeta(BaseModel):
+    """Uploaded or browser-mic-recorded speech clip for Custom Recording Imitation."""
+
+    recording_id: str
+    project_id: str
+    name: str
+    source_kind: Literal["upload", "mic"] = "upload"
+    wav_rel_path: str
+    duration_sec: float = 0.0
+    waveform_peaks: list[float] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class VoiceTakeMeta(BaseModel):
+    """Versioned converted audio take subject to mandatory human-in-the-loop approval before video mux."""
+
+    take_id: str
+    project_id: str
+    voice_id: str
+    voice_name: str = ""
+    mode: VoiceConvertMode = "video_mimic"
+    engine: VoiceEngineName = "rvc_v2"
+    config: VoiceConvertConfig
+    status: Literal["queued", "running", "completed", "failed"] = "queued"
+    approval_status: VoiceApprovalStatus = "pending_review"
+    approved_at: str | None = None
+    dry_vocal_rel_path: str | None = None
+    mixed_audio_rel_path: str | None = None
+    duration_sec: float = 0.0
+    waveform_peaks: list[float] = Field(default_factory=list)
+    error: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 
@@ -565,6 +736,11 @@ class JobSpec(BaseModel):
     track_id: int | None = None
     trim_window: TrimWindow | None = None
     vfx_config: VFXBlendConfig | None = None
+    # V5 Voice Studio job payload fields
+    voice_id: str | None = None
+    voice_take_id: str | None = None
+    voice_train_config: VoiceTrainConfig | None = None
+    voice_convert_config: VoiceConvertConfig | None = None
 
 
 class WorkerHeartbeat(BaseModel):
@@ -666,3 +842,74 @@ class AWSConfigFile(BaseModel):
     version: int = 1
     config: AWSConfig = Field(default_factory=AWSConfig)
     updated_at: str = Field(default_factory=utc_now_iso)
+
+
+# --- V5.1 Local CPU Face Compatibility Analyzer & Multi-Candidate Screener ---
+
+CompatibilityGrade = Literal["excellent", "good", "moderate", "high_risk"]
+CompatibilityDirection = Literal[
+    "match",
+    "ref_smaller",
+    "ref_larger",
+    "ref_narrower",
+    "ref_wider",
+    "ref_shorter",
+    "ref_longer",
+    "tone_shift",
+]
+
+
+class CompatibilityCriterionScore(BaseModel):
+    """Single anthropometric or visual criterion comparing Reference vs. Target facial geometry."""
+
+    key: str
+    label: str
+    weight: float = Field(ge=0.0, le=1.0)
+    score: float = Field(ge=0.0, le=100.0)
+    status: Literal["good", "warn", "risk"] = "good"
+    ref_value_summary: str = ""
+    target_value_summary: str = ""
+    delta_pct: float = 0.0
+    direction: CompatibilityDirection = "match"
+    explanation: str = ""
+
+
+class CompatibilityMitigation(BaseModel):
+    """Actionable 1-click DFL architecture & Stage 2 VFX tuning recommendation."""
+
+    recommended_archi: Literal["liae-udt", "df-udt"] = "liae-udt"
+    recommended_pretrained_model: str = "dfl_wf_256_rtm"
+    recommended_true_face_power: float = Field(default=0.0, ge=0.0, le=0.5)
+    recommended_total_steps: int = Field(default=50_000, ge=1_000, le=500_000)
+    recommended_ct_mode: Literal["lct", "rct", "sot", "mkl", "none"] = "lct"
+    recommended_jaw_inpaint_dilate_px: int = Field(default=10, ge=0, le=32)
+    recommended_relight_strength: float = Field(default=0.65, ge=0.0, le=1.0)
+    uses_scratch_df: bool = False
+    summary: str = ""
+    rationale: list[str] = Field(default_factory=list)
+
+
+class FaceCompatibilityReport(BaseModel):
+    """₱0 local CPU facial ratio & blending compatibility report between a Reference and Target face."""
+
+    report_id: str
+    project_id: str
+    mode: Literal["source_dataset", "quick_candidate"] = "source_dataset"
+    candidate_name: str = "Reference Candidate"
+    source_dataset_id: str | None = None
+    target_source: Literal["track", "target_photos"] = "track"
+    track_id: int | None = None
+    ref_samples_used: int = 0
+    ref_neutral_used: int = 0
+    target_samples_used: int = 0
+    target_neutral_used: int = 0
+    overall_score: float = Field(ge=0.0, le=100.0)
+    grade: CompatibilityGrade = "good"
+    third_person_risk_summary: str = ""
+    criteria: list[CompatibilityCriterionScore] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    mitigation: CompatibilityMitigation = Field(default_factory=CompatibilityMitigation)
+    overlay_rel_path: str | None = None
+    ref_thumb_rel_path: str | None = None
+    target_thumb_rel_path: str | None = None
+    created_at: str = Field(default_factory=utc_now_iso)

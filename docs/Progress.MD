@@ -666,3 +666,92 @@
 - [x] Cleaned Stage 1 occluder chrome from `types.ts`, `client.ts`, `v2Studio.ts`, `MultiTrackTimeline.tsx`, `VideoCanvasPlayer.tsx`, and `ReviewStudio.tsx` while preserving `[BRIDGED]` / `[±deg]` steep-angle indicators
 - [x] Added **Sharp Occlusion & Skin-Interaction Masking (V4.3)** controls (`XSeg v3/v2/v1`, `Occluder Edge Blur 0–5px`, `Hand / Occluder Margin -12..+12px`, `Occluder Cutout Threshold`) and **Compare | Mask Debug** preview toggle in `MergeTunerPanel.tsx`
 - [x] Added `tests/test_v4_3_dual_edge_masking.py` verifying BGR channel order, zero 31px blur, bit-exact post-Laplacian & post-deflicker occlusion clamping, zero temporal smear on moving hands, BiSeNet hair/glasses exclusion, and Mask Debug rendering
+
+---
+
+# V4.4 Milestones: Cross-Video Model Reuse, Shared Model Library & Fast SAEHD Fine-Tuning
+
+## Phase 32: Shared Model Library, Cross-Project `.dfm` Reuse & Fast Fine-Tuning (`face_pipeline/`, `server/`, `web/`)
+- [x] Added `LibraryModelEntry` + transfer-learning fields (`base_run_project_id`, `base_run_id`, `inherit_base_src_aligned`, `finetune_mode`) in `schemas.py` and workspace-relative path resolution + `discover_reusable_models()` + library CRUD in `workspace.py`
+- [x] Wired cross-project & library `.dfm` resolution into `Stage2Runner._resolve_model_path()`, S3 pre-staging (`extra_workspace_rel_paths`), `AWSBatchWorker.sync_job_external_models_from_s3()`, and `AppState`
+- [x] Added `FINETUNE_PRESETS` (`same_target_new_scene` 8k B→C & `new_target_person` 15k A→B→C) in `presets.py`, `unpack_src_aligned_from_tar()` + optional `source_dataset_id` skip/append in `exporter.py`, and non-destructive SAEHD warm-start seeding (stripping `checkpoint_saved.json`) in `runner.py`
+- [x] Created `/api/model-library` (`server/routes/models_library.py`) and updated `POST /api/projects/{id}/training/runs` to lock base architecture and allow inherited `data_src/aligned` without re-uploading source media
+- [x] Upgraded `MergeTunerPanel.tsx` (grouped project + Shared Library selector, inline **Upload `.dfm`**, **Save to Library**, 1-click **Cross-Video Compensation** VFX preset) and `TrainingStudioPanel.tsx` (**New Training** vs **Fast Fine-Tune** toggle, 8k/15k adaptation presets, `Inherit data_src/aligned` checkbox, inference-only `.dfm` badges, **Save to Library**)
+- [x] Added `tests/test_v4_4_cross_video_reuse.py` covering Model Library CRUD, cross-project/library `.dfm` resolution, path-traversal guard, `FINETUNE_PRESETS`, `unpack_src_aligned_from_tar()`, non-destructive warm-start, and API architecture locking
+
+---
+
+# V5 Milestones: Voice Studio — Frontier Open-Source Cloning, Video Mimicry, Custom Recording & Mandatory Approval Gate
+
+## Phase 33: V5 Voice Schemas, Shared Library Storage, PyAV/NumPy DSP & Lossless Mux (`face_pipeline/storage/`, `video/`, `voice/`)
+- [x] Added `JobType.{VOICE_PREPARE_STEMS, VOICE_TRAIN_MODEL, VOICE_CONVERT_AUDIO}`, `ProjectManifest.{dubbed_output_rel_path, approved_voice_take_id}`, and V5 Pydantic models (`VoiceTrainConfig`, `VoiceConvertConfig`, `VoiceModelMeta`, `SpeakerSegment`, `SpeakerClusterSummary`, `VideoAudioAnalysis`, `VoiceRecordingMeta`, `VoiceTakeMeta`) in `face_pipeline/storage/schemas.py`
+- [x] Added `voice_library_dir` (`models_cache/voice_library/`) + Voice Library & per-project voice stem/recording/take CRUD helpers in `face_pipeline/storage/workspace.py`
+- [x] Added lossless H.264 stream-copy + 256k AAC `mux_audio_into_video()` in `face_pipeline/video/writer.py`
+- [x] Built `face_pipeline/voice/audio_io.py` (PyAV + NumPy `extract_audio_to_wav`, `read_wav_float`, `write_wav_float`, `probe_audio_duration_sec`, `compute_waveform_peaks`, cosine-crossfaded `build_speaker_mask_audio`, RMS loudness-matched + `-1 dBFS` soft-limited `mix_converted_audio`)
+
+## Phase 34: Isolated EC2 `voice` Runtime, BS-RoFormer Separator & Zero-Token ECAPA-TDNN Diarizer (`face_pipeline/voice/`, `infra/aws/`)
+- [x] Built `face_pipeline/voice/runtime.py` (isolated Micromamba `voice` env discovery & lazy EC2 GPU bootstrapper)
+- [x] Built `face_pipeline/voice/separator.py` (BS-RoFormer `model_bs_roformer_ep_317_sdr_12.9755.ckpt` + optional UVR de-reverb subprocess driver with clean offline/CPU fallback)
+- [x] Built `face_pipeline/voice/diarizer.py` (Silero VAD + SpeechBrain ECAPA-TDNN zero-HF-token speaker clustering, 6s speaker audition clips, deterministic energy-VAD fallback)
+- [x] Updated `infra/aws/build_golden_ami.sh` with Step `[5b/7]` provisioning `/opt/face-pipeline/micromamba/envs/voice` (`torch==2.3.1+cu121`, `audio-separator[gpu]`, `speechbrain`, `faiss-cpu`, `IAHispano/Applio`, `Plachtaa/seed-vc`)
+
+## Phase 35: Pluggable Voice Engines (Applio RVC v2 + Seed-VC v2), Pipeline Runner & AWS/S3 Worker Wiring (`face_pipeline/voice/`, `cloud/`, `worker.py`)
+- [x] Built `face_pipeline/voice/base.py` (`BaseVoiceEngine` + `VoiceEngineRegistry` ready for V5.1 Expressive TTS)
+- [x] Built `face_pipeline/voice/rvc_engine.py` (`ApplioRVCEngine`: `preprocess` → `extract rmvpe` → `train` → `index` & `infer`) and `face_pipeline/voice/seed_vc_engine.py` (`SeedVCv2Engine`: 5–30s reference clip prep & zero-shot conversion)
+- [x] Built `face_pipeline/voice/pipeline.py` (`VoicePipelineRunner`: `prepare_video_stems`, `train_voice`, `convert_take`, instant local ₱0 `remix_take_local`)
+- [x] Wired V5 jobs, S3 pre-stage/pull (`models_cache/voice_library/<vid>/` + `projects/<id>/voice/`), sentinel `__voice_library__` handling, and `voice_runner_factory` across `s3_sync.py`, `worker.py`, and `server/state.py`
+
+## Phase 36: FastAPI `/api/voice-library` & `/api/projects/{id}/voice` Routes + Mandatory Approval Gate (`server/`)
+- [x] Built `server/routes/voice.py` exposing Shared Voice Library CRUD, 1-click import from project `source_dataset` videos, RVC v2 training dispatch, video stem separation, recording upload, take conversion, instant local ₱0 `/remix`, explicit `/approve` & `/reject`, and strictly gated `/mux` (`HTTP 400` if `approval_status != "approved"`)
+- [x] Added `kind="dubbed"` HTTP 206 Byte-Range streaming in `server/routes/media.py` and mounted voice routers in `server/app.py`
+
+## Phase 37: React Voice Studio UI, Synced A/B Waveform Deck & Dubbed MP4 Player (`web/src/`)
+- [x] Added V5 TypeScript contracts (`types.ts`, `api/client.ts`), helpers & unit tests (`utils/voiceStudio.ts`, `utils/__tests__/voiceStudio.test.ts`), and V5 job labels in `JobMonitorDrawer.tsx`
+- [x] Built `AudioWaveformDeck.tsx` (synced playhead-preserving A/B waveform player across `Final Mix` | `Converted Dry` | `Isolated Vocals` | `Original`) and `VoiceStudioPanel.tsx` (Voice Library, 1-click source-dataset import, RVC v2 training, BS-RoFormer speaker picker, in-browser `MediaRecorder` microphone capture, local ₱0 mixer, Approve/Reject gate, gated lossless mux)
+- [x] Added `4. Voice` workflow tab in `ReviewStudio.tsx` and **Dubbed MP4** playback button in `VideoCanvasPlayer.tsx`
+
+## Phase 38: Full V5 Verification, Secret Audit & Docs Update (`tests/`, `docs/`)
+- [x] Added `tests/test_v5_voice_core.py` (3 tests: PyAV/NumPy DSP + lossless mux, Applio RVC v2 & Seed-VC v2 engine drivers, full `VoicePipelineRunner` + local remix) and `tests/test_v5_voice_e2e.py` (full FastAPI E2E verifying Voice Library → 1-click source import → Train → Stems → Mimic & Custom Recording → local ₱0 remix → strict `HTTP 400` unapproved mux rejection → Approve → Lossless Dubbed MP4 + HTTP 206 streaming)
+- [x] Verified full regression suite: `ruff check .` (**0 errors**), `pytest -q` (**143 passed, 0 failed**), `tsc --noEmit` (**0 errors**), `vitest run` (**27 passed, 0 failed**), `npm run build` (**clean `web/dist/`**), and `audit_secrets.py` (**0 findings**)
+
+---
+
+# V5.1 Milestones: ₱0 Local CPU Face Compatibility Analyzer, Quick Candidate Screener & `DF-UDT` Architecture Mitigation
+
+## Phase 39: Compatibility Schemas, Workspace Storage & Pure-CPU 478-pt Anthropometric Engine (`face_pipeline/`)
+- [x] Added `CompatibilityCriterionScore`, `CompatibilityMitigation`, `FaceCompatibilityReport`, and `ProjectManifest.recommended_vfx_config` in `face_pipeline/storage/schemas.py`
+- [x] Added per-project compatibility leaderboard CRUD (`compatibility_dir`, `save/load/list/delete_compatibility_report`) in `face_pipeline/storage/workspace.py`
+- [x] Built `face_pipeline/dense/compatibility.py` (`extract_facial_profile`, 8-criterion `score_compatibility_profiles` with neutral filtering, asymmetric jaw risk & critical-bottleneck damping, `render_compatibility_wireframe_png` 512×512 Target-Cyan vs Reference-Emerald overlay, `sample_target_track_profiles`, `sample_media_profiles`, and `evaluate_face_compatibility`)
+
+## Phase 40: FastAPI Compatibility Endpoints & `DF-UDT` Pretrained Safety Guard (`server/`)
+- [x] Created `server/routes/compatibility.py` exposing `GET /compatibility`, `POST /compatibility/evaluate-dataset`, `POST /compatibility/screen-candidate` (1–5 candidate photos + `track_id` or 1–3 target override photos), `GET /compatibility/{id}/overlay`, `POST /compatibility/{id}/apply-vfx-mitigation`, and `DELETE /compatibility/{id}`
+- [x] Wired `compatibility_router` and injectable `landmarker_factory` in `server/app.py` and `server/state.py`
+- [x] Added `HTTP 400` pretrained-architecture safety guard in `server/routes/training.py` preventing LIAE pretrained checkpoints from being paired with `df-ud` / `df-udt`
+
+## Phase 41: React `FaceCompatibilityPanel`, Ranked Leaderboard, `DF-UDT` Override & Full Verification (`web/`, `tests/`, `docs/`)
+- [x] Added V5.1 TypeScript types, API client methods, helper utilities (`web/src/utils/compatibility.ts`), and Vitest unit tests (`web/src/utils/__tests__/compatibility.test.ts` — 3/3 passing)
+- [x] Built `web/src/components/FaceCompatibilityPanel.tsx` (Active Dataset check, 1–5 photo Quick Candidate Screener with Target Photo override, ranked leaderboard, canonical wireframe overlay viewer, 8-criterion ratio bars, and 1-Click Apply Recommended Training & Merge Settings)
+- [x] Upgraded `TrainingStudioPanel.tsx` (`LIAE-UDT` vs. `DF-UDT` architecture selector + non-blocking Compatibility Advisory Banner), `MergeTunerPanel.tsx` (`recommended_vfx_config` pre-tuning), and `ReviewStudio.tsx`
+- [x] Added `tests/test_v5_1_face_compatibility.py` (4/4 passing: identical geometry, big-eye target vs small-eye reference DF-UDT trigger, asymmetric jaw + neutral filter, full FastAPI E2E + DF-UDT pretrained guard)
+- [x] Verified full regression suite: `ruff check .` (**0 errors**), `pytest -q` (**147 passed, 0 failed**), `tsc --noEmit` (**0 errors**), `vitest run` (**30 passed, 0 failed**), `npm run build` (**clean `web/dist/`**), and `audit_secrets.py` (**0 findings**)
+
+---
+
+# V5.2 Milestones: `DF-UDT` Pretrained Base Manager, Real Checkpoint Introspection, `.zip`/Local Importer & Full-Face (`f`) Alignment
+
+## Phase 42: Real Checkpoint Introspection, `dfl_df_256_f` Catalog, Safe Importers, Full-Face (`f`) Pipeline & S3 Pre-Staging (`face_pipeline/`)
+- [x] Expanded `TrainingConfig.face_type`, `TrackSwapAssignment.face_type`, and `TrainingPresetName` (`"dfl_df_256_f"`) in `face_pipeline/storage/schemas.py`, and refined 384px 24 GB VRAM batch capping in `face_pipeline/dfl/presets.py`
+- [x] Implemented `inspect_dfl_pretrained_dir()` (`*_SAEHD_data.dat` → `*_SAEHD_summary.txt` → `.npy` filename fallback), registered zero-login HuggingFace `dfl_df_256_f` (`256px`, `df-udt`, `f`, 447k iters), and added `import_dfl_pretrained_archive()`, `import_dfl_pretrained_local_path()`, and `delete_custom_dfl_pretrained()` in `face_pipeline/models/registry.py`
+- [x] Added end-to-end `full_face` (`f`) support across `exporter.py` (`--face-type full_face`), `landmarker.py` (`FULL_FACE_TEMPLATE_256`, `HEAD_TEMPLATE_256`), `dfm_swapper.py`, and `stage2/pipeline.py` (`_infer_dfm_face_type` reading `run.json`/`meta.json`)
+- [x] Upgraded `compatibility.py:_pick_df_pretrained_key()` to prioritize installed `WF` `DF-UDT` custom bases > installed `f` `DF-UDT` > downloadable catalog `dfl_df_256_f` > `"scratch"`
+- [x] Wired automatic S3 pre-staging (`models_cache/dfl_pretrained/<key>/`, ETag-skipped) and EC2 worker pull across `s3_sync.py`, `server/state.py`, and `face_pipeline/worker.py`
+
+## Phase 43: FastAPI Pretrained Import / Delete Routes & Backend Structural Auto-Locking (`server/`)
+- [x] Added `POST /api/workspace/dfl-pretrained/import-upload` (4 MB streaming chunks), `POST /api/workspace/dfl-pretrained/import-path`, and `DELETE /api/workspace/dfl-pretrained/{key}` (`HTTP 400` on built-in catalog keys) in `server/routes/workspace.py`
+- [x] Upgraded `POST /api/projects/{id}/training/runs` in `server/routes/training.py` to resolve both catalog and custom introspected checkpoints, auto-lock `resolution`/`archi`/`face_type`, and reject cross-family `DF`↔`LIAE` mismatches (`HTTP 400`)
+
+## Phase 44: React Pretrained Importer Modal, Model Cache Drawer, Auto-Lock UI & Full Verification (`web/`, `tests/`, `docs/`)
+- [x] Extended `web/src/types.ts`, `web/src/api/client.ts`, and `web/src/utils/compatibility.ts` (`formatDflPretrainedMetaBadge` + WF `DF-UDT` priority ranking) + Vitest assertions in `compatibility.test.ts`
+- [x] Built `web/src/components/DFLPretrainedImportModal.tsx` (Local Path + Upload `.zip` modes + DeepfakeVFX WF 320/224/384 reference guide) and integrated it into both the top-bar **Shared Model Cache** drawer (`WorkspaceHeader.tsx`) and **`2. Train (DFL)`** (`TrainingStudioPanel.tsx` with inline `+ Import .zip / Folder`, `Locked to Pretrained` badge, and grouped architecture selector)
+- [x] Added `tests/test_v5_2_df_udt_pretrained.py` (4/4 passing: pickled `.dat` introspection + fallbacks, `dfl_df_256_f` + `full_face` template/exporter, `.zip`/folder importers + zip-slip guard + S3 pre-stage, FastAPI E2E auto-lock/guard/compatibility/delete)
+- [x] Verified full regression suite: `ruff check .` (**0 errors**), `pytest -q` (**151 passed, 0 failed**), `tsc --noEmit` (**0 errors**), `vitest run` (**30 passed, 0 failed**), `npm run build` (**clean `web/dist/`**), and `audit_secrets.py` (**0 findings** across 63 files)

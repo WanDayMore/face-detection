@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -62,28 +62,46 @@ export function AWSComputeDrawer({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [fallbackModal, setFallbackModal] = useState<AWSFallbackConfirmationPayload | null>(null);
+  const onSessionUpdatedRef = useRef(onSessionUpdated);
+  onSessionUpdatedRef.current = onSessionUpdated;
+  const statusInFlightRef = useRef(false);
 
   const loadConfigAndStatus = useCallback(async () => {
+    if (statusInFlightRef.current) return;
+    statusInFlightRef.current = true;
     try {
       const [cfgRes, statRes] = await Promise.all([api.getAwsConfig(), api.getAwsStatus()]);
       setConfig(cfgRes.config);
-      onSessionUpdated(statRes);
+      onSessionUpdatedRef.current(statRes);
     } catch (err: unknown) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      statusInFlightRef.current = false;
     }
-  }, [onSessionUpdated]);
+  }, []);
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     loadConfigAndStatus();
     const timer = window.setInterval(() => {
+      if (statusInFlightRef.current) return;
+      statusInFlightRef.current = true;
       api
         .getAwsStatus()
-        .then(onSessionUpdated)
-        .catch(() => {});
-    }, 4000);
-    return () => window.clearInterval(timer);
-  }, [open, loadConfigAndStatus, onSessionUpdated]);
+        .then((statRes) => {
+          if (!cancelled) onSessionUpdatedRef.current(statRes);
+        })
+        .catch(() => {})
+        .finally(() => {
+          statusInFlightRef.current = false;
+        });
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [open, loadConfigAndStatus]);
 
   const isRunning =
     session?.status === "booting" ||

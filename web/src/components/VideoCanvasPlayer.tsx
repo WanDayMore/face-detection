@@ -10,6 +10,7 @@ import {
   RotateCcw,
   RotateCw,
   Sparkles,
+  Volume2,
 } from "lucide-react";
 import { api } from "../api/client";
 import type { FrameRecord, ProjectManifest } from "../types";
@@ -32,7 +33,7 @@ const HAND_SKELETON_EDGES: Array<[number, number]> = [
   [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
 ];
 
-export type VideoViewMode = "live_overlay" | "qa_video" | "swapped" | "side_by_side";
+export type VideoViewMode = "live_overlay" | "qa_video" | "swapped" | "dubbed" | "side_by_side";
 
 interface VideoCanvasPlayerProps {
   project: ProjectManifest;
@@ -75,6 +76,7 @@ export function VideoCanvasPlayer({
   const totalFrames = Math.max(1, project.video.frame_count);
   const hasQa = Boolean(project.annotated_qa_rel_path);
   const hasSwapped = Boolean(project.swapped_output_rel_path);
+  const hasDubbed = Boolean(project.dubbed_output_rel_path);
 
   // Sync external seeks (e.g. timeline click / warning jump) to the video element
   const lastReportedFrameRef = useRef<number>(currentFrame);
@@ -446,9 +448,11 @@ export function VideoCanvasPlayer({
   const primaryVideoSrc =
     viewMode === "qa_video" && hasQa
       ? api.videoUrl(project.project_id, "qa", project.updated_at)
-      : viewMode === "swapped" && hasSwapped
-        ? api.videoUrl(project.project_id, "swapped", project.updated_at)
-        : api.videoUrl(project.project_id, "source");
+      : viewMode === "dubbed" && hasDubbed
+        ? api.videoUrl(project.project_id, "dubbed", project.updated_at)
+        : viewMode === "swapped" && hasSwapped
+          ? api.videoUrl(project.project_id, "swapped", project.updated_at)
+          : api.videoUrl(project.project_id, "source");
 
   return (
     <section className="bg-studio-panel border border-studio-border rounded-xl overflow-hidden flex flex-col">
@@ -490,6 +494,19 @@ export function VideoCanvasPlayer({
           >
             <Sparkles className="w-3 h-3" />
             Swapped MP4
+          </button>
+          <button
+            type="button"
+            disabled={!hasDubbed}
+            onClick={() => setViewMode("dubbed")}
+            className={`px-2.5 py-1 rounded-md font-medium inline-flex items-center gap-1 transition disabled:opacity-40 ${
+              viewMode === "dubbed"
+                ? "bg-violet-400 text-slate-950"
+                : "text-slate-300 hover:text-white"
+            }`}
+          >
+            <Volume2 className="w-3 h-3" />
+            Dubbed MP4
           </button>
           <button
             type="button"

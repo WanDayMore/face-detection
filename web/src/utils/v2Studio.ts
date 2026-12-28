@@ -1,4 +1,5 @@
 import type {
+  FinetuneMode,
   SourceDiversityReport,
   TrainingConfig,
   TrainingMetricPoint,
@@ -94,7 +95,7 @@ export function computeStageProgress(
     };
   }
 
-  const stageAEnd = Math.max(1, Math.round(safeTotal * aFrac));
+  const stageAEnd = aFrac > 0 ? Math.max(1, Math.round(safeTotal * aFrac)) : 0;
   const stageBEnd = Math.max(stageAEnd, Math.min(safeTotal, Math.round(safeTotal * (aFrac + bFrac))));
   const stageATotal = stageAEnd;
   const stageBTotal = Math.max(1, stageBEnd - stageAEnd);
@@ -148,6 +149,55 @@ export const DEFAULT_VFX_CONFIG: VFXBlendConfig = {
   temporal_color_stabilize: 0.45,
   codeformer_strength: 0.0,
 };
+
+export const CROSS_VIDEO_VFX_CONFIG: VFXBlendConfig = {
+  blend_mode: "laplacian",
+  color_transfer_mode: "sot",
+  directional_relight_strength: 0.75,
+  mask_erode_px: 0,
+  mask_blur_px: 13,
+  use_bisenet_parsing: true,
+  use_xseg_occluder: true,
+  xseg_model: "xseg_3",
+  occluder_threshold: 0.5,
+  occluder_erode_px: 0,
+  occluder_edge_blur_px: 2,
+  jaw_inpaint_enabled: true,
+  jaw_inpaint_dilate_px: 12,
+  grain_match_strength: 0.4,
+  temporal_mask_smoothing: 0.35,
+  temporal_deflicker_strength: 0.45,
+  temporal_color_stabilize: 0.55,
+  codeformer_strength: 0.15,
+};
+
+export interface FinetunePresetCardInfo {
+  id: Exclude<FinetuneMode, "none">;
+  label: string;
+  steps: number;
+  stageBreakdown: string;
+  estimatedTime: string;
+  summary: string;
+}
+
+export const FINETUNE_PRESET_CARDS: FinetunePresetCardInfo[] = [
+  {
+    id: "same_target_new_scene",
+    label: "Same Target · New Scene",
+    steps: 8000,
+    stageBreakdown: "5k Stage B · 3k Stage C",
+    estimatedTime: "~15–20 min (g6.2xl / g5.2xl)",
+    summary: "Skips warp; adapts existing model to new lighting, camera & expressions while preserving sharp detail.",
+  },
+  {
+    id: "new_target_person",
+    label: "New Target Person",
+    steps: 15000,
+    stageBreakdown: "4k Stage A · 7k B · 4k C",
+    estimatedTime: "~30–40 min (g6.2xl / g5.2xl)",
+    summary: "Short Stage A warp aligns new target face geometry, then sharpens & polishes in Stages B & C.",
+  },
+];
 
 export function formatDurationMMSS(sec: number): string {
   const safe = Math.max(0, Math.round(sec));

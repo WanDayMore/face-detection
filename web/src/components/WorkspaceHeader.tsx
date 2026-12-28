@@ -9,11 +9,16 @@ import {
   HardDrive,
   Layers,
   Loader2,
+  Plus,
+  Trash2,
   X,
 } from "lucide-react";
+import { api } from "../api/client";
 import type { JobSpec, WorkspaceInfo } from "../types";
+import { formatDflPretrainedMetaBadge } from "../utils/compatibility";
 import { computeModelReadiness, formatBytes } from "../utils/studioState";
 import { AWSComputeBar } from "./AWSComputeBar";
+import { DFLPretrainedImportModal } from "./DFLPretrainedImportModal";
 
 interface WorkspaceHeaderProps {
   workspace: WorkspaceInfo | null;
@@ -22,6 +27,7 @@ interface WorkspaceHeaderProps {
   onBackToDashboard?: () => void;
   onSwitchWorkspace: (newRoot: string) => Promise<void>;
   onDownloadModel: (key: string) => Promise<void>;
+  onRefreshWorkspace?: () => Promise<void>;
   onOpenJobs?: () => void;
   onOpenAws?: () => void;
 }
@@ -33,15 +39,19 @@ export function WorkspaceHeader({
   onBackToDashboard,
   onSwitchWorkspace,
   onDownloadModel,
+  onRefreshWorkspace,
   onOpenJobs,
   onOpenAws,
 }: WorkspaceHeaderProps) {
   const [wsModalOpen, setWsModalOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [importDflOpen, setImportDflOpen] = useState(false);
   const [rootInput, setRootInput] = useState("");
   const [switching, setSwitching] = useState(false);
   const [wsError, setWsError] = useState<string | null>(null);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
+  const [deletingDflKey, setDeletingDflKey] = useState<string | null>(null);
+  const [dflActionError, setDflActionError] = useState<string | null>(null);
 
   const modelReadiness = computeModelReadiness(workspace?.models ?? []);
   const activeJobsCount = jobs.filter((j) => j.status === "running" || j.status === "pending").length;
@@ -73,6 +83,35 @@ export function WorkspaceHeader({
       await onDownloadModel(key);
     } finally {
       setDownloadingKey(null);
+    }
+  };
+
+  const handleDflDownload = async (key: string) => {
+    setDownloadingKey(`dfl:${key}`);
+    setDflActionError(null);
+    try {
+      await api.downloadDflPretrained(key);
+      await onRefreshWorkspace?.();
+    } catch (err: unknown) {
+      setDflActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDownloadingKey(null);
+    }
+  };
+
+  const handleDflDelete = async (key: string, label: string) => {
+    if (!window.confirm(`Delete custom pretrained base "${label}" from models_cache/dfl_pretrained/?`)) {
+      return;
+    }
+    setDeletingDflKey(key);
+    setDflActionError(null);
+    try {
+      await api.deleteDflPretrained(key);
+      await onRefreshWorkspace?.();
+    } catch (err: unknown) {
+      setDflActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingDflKey(null);
     }
   };
 
@@ -234,8 +273,126 @@ export function WorkspaceHeader({
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-4 space-y-3">
-              {(workspace?.models ?? []).map((m) => {
+            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              {/* V5.2 DeepFaceLab Pretrained Bases (LIAE-UDT & DF-UDT) */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-indigo-300 uppercase tracking-wide">
+                      DeepFaceLab Pretrained Bases
+                    </h3>
+                    <p className="text-[10px] text-slate-400">
+                      LIAE-UDT &amp; DF-UDT weights · auto-synced to S3 before EC2 boots
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setImportDflOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 border border-indigo-400/40 shrink-0"
+                  >
+                    <Plus className="w-3 h-3" />
+                    Import .zip / Folder
+                  </button>
+                </div>
+
+                {dflActionError && (
+                  <p className="text-[11px] text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+                    {dflActionError}
+                  </p>
+                )}
+
+                {(workspace?.dfl_pretrained ?? []).map((pt) => {
+                  const dlKey = `dfl:${pt.key}`;
+                  const dl = workspace?.downloads?.[dlKey];
+                  const isDownloading = dl?.status === "downloading" || downloadingKey === dlKey;
+                  const isDf = pt.archi.toLowerCase().startsWith("df");
+                  return (
+                    <div
+                      key={pt.key}
+                      className="p-3 rounded-xl bg-studio-card border border-studio-border space-y-1.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-semibold text-slate-100 truncate">
+                              {pt.label}
+                            </span>
+                            <span
+                              className={`text-[9px] uppercase px-1.5 py-0.5 rounded font-medium ${
+                                pt.source === "custom"
+                                  ? "bg-indigo-500/20 text-indigo-200 border border-indigo-400/40"
+                                  : "bg-slate-800 text-slate-300"
+                              }`}
+                            >
+                              {pt.source}
+                            </span>
+                          </div>
+                          <div
+                            className={`inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                              isDf
+                                ? "bg-indigo-500/15 text-indigo-200 border border-indigo-500/30"
+                                : "bg-slate-800/90 text-slate-300 border border-slate-700"
+                            }`}
+                          >
+                            {formatDflPretrainedMetaBadge(pt)}
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-1">{pt.description}</p>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {pt.installed ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Cached
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isDownloading}
+                              onClick={() => handleDflDownload(pt.key)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 disabled:opacity-50"
+                            >
+                              {isDownloading ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Download className="w-3 h-3" />
+                              )}
+                              {isDownloading ? "Downloading" : `Get (~${pt.size_mb_approx}MB)`}
+                            </button>
+                          )}
+                          {pt.source === "custom" && (
+                            <button
+                              type="button"
+                              disabled={deletingDflKey === pt.key}
+                              onClick={() => handleDflDelete(pt.key, pt.label)}
+                              title="Delete custom pretrained base"
+                              className="p-1 rounded-md text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+                            >
+                              {deletingDflKey === pt.key ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] text-slate-500">
+                        <span className="font-mono">{pt.key}</span>
+                        <span>~{pt.size_mb_approx} MB</span>
+                      </div>
+                      {dl?.error && <p className="text-[11px] text-rose-400">{dl.error}</p>}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* ONNX & MediaPipe Shared Pipeline Weights */}
+              <div className="space-y-2.5 pt-2 border-t border-studio-border">
+                <h3 className="text-xs font-semibold text-sky-300 uppercase tracking-wide">
+                  ONNX &amp; MediaPipe Pipeline Weights
+                </h3>
+                {(workspace?.models ?? []).map((m) => {
                 const dl = workspace?.downloads?.[m.key];
                 const isDownloading = dl?.status === "downloading" || downloadingKey === m.key;
                 return (
@@ -293,10 +450,19 @@ export function WorkspaceHeader({
                   </div>
                 );
               })}
+              </div>
             </div>
           </div>
         </div>
       )}
+
+      <DFLPretrainedImportModal
+        open={importDflOpen}
+        onClose={() => setImportDflOpen(false)}
+        onImported={async () => {
+          await onRefreshWorkspace?.();
+        }}
+      />
     </>
   );
 }

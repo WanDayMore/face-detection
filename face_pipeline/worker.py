@@ -34,6 +34,7 @@ from face_pipeline.storage import (
     TrainingConfig,
     WorkspaceManager,
 )
+from face_pipeline.voice.pipeline import VoicePipelineRunner
 
 console = Console()
 ProgressCallback = Callable[[float, int, int, int, int, float, str], None]
@@ -74,6 +75,7 @@ def execute_pipeline_job(
     custom_detector: Any | None = None,
     custom_swapper: Any | None = None,
     custom_dfl_trainer: DFLTrainerRunner | None = None,
+    custom_voice_runner: VoicePipelineRunner | None = None,
     s3_syncer: S3WorkspaceSyncer | None = None,
     on_dfl_trainer_created: Callable[[DFLTrainerRunner], None] | None = None,
 ) -> JobSpec:
@@ -146,8 +148,14 @@ def execute_pipeline_job(
         return queue.complete_job(job, message=f"Extracted dense facesets ({', '.join(parts)})")
 
     if job.job_type == JobType.TRAIN_DFL_MODEL:
-        if not job.source_dataset_id:
-            raise ValueError("TRAIN_DFL_MODEL requires source_dataset_id.")
+        tcfg = job.training_config
+        inherits_src = bool(
+            tcfg and tcfg.base_run_project_id and tcfg.base_run_id and tcfg.inherit_base_src_aligned
+        )
+        if not job.source_dataset_id and not inherits_src:
+            raise ValueError(
+                "TRAIN_DFL_MODEL requires source_dataset_id (or a fine-tune base run with inherit_base_src_aligned=True)."
+            )
         run_id = job.training_run_id or f"run_{job.job_id}"
         trainer = custom_dfl_trainer or DFLTrainerRunner(ws, device=device, s3_syncer=s3_syncer)
         if on_dfl_trainer_created is not None:
@@ -155,7 +163,7 @@ def execute_pipeline_job(
         meta = trainer.train(
             project_id=job.project_id,
             run_id=run_id,
-            source_dataset_id=job.source_dataset_id,
+            source_dataset_id=job.source_dataset_id or None,
             track_id=job.track_id or 1,
             config=job.training_config,
             trim_window=job.trim_window,
@@ -208,6 +216,43 @@ def execute_pipeline_job(
         )
         return queue.complete_job(job, message=f"Swapped video ready: {out_mp4.name}")
 
+    if job.job_type == JobType.VOICE_PREPARE_STEMS:
+        vrunner = custom_voice_runner or VoicePipelineRunner(ws, device=device)
+        analysis = vrunner.prepare_video_stems(job.project_id, progress_cb=on_progress)
+        return queue.complete_job(
+            job,
+            message=f"Separated vocals/BGM & detected {len(analysis.speakers)} speaker(s)",
+        )
+
+    if job.job_type == JobType.VOICE_TRAIN_MODEL:
+        if not job.voice_id:
+            raise ValueError("VOICE_TRAIN_MODEL requires voice_id.")
+        vrunner = custom_voice_runner or VoicePipelineRunner(ws, device=device)
+        vmeta = vrunner.train_voice(
+            job.voice_id,
+            config=job.voice_train_config,
+            progress_cb=on_progress,
+        )
+        return queue.complete_job(
+            job,
+            message=f"Voice '{vmeta.name}' ({vmeta.engine}) ready ({vmeta.current_epoch} epochs)",
+        )
+
+    if job.job_type == JobType.VOICE_CONVERT_AUDIO:
+        if not job.voice_take_id:
+            raise ValueError("VOICE_CONVERT_AUDIO requires voice_take_id.")
+        vrunner = custom_voice_runner or VoicePipelineRunner(ws, device=device)
+        take = vrunner.convert_take(
+            job.project_id,
+            job.voice_take_id,
+            config=job.voice_convert_config,
+            progress_cb=on_progress,
+        )
+        return queue.complete_job(
+            job,
+            message=f"Voice take '{take.take_id}' ready for user approval ({take.duration_sec:.1f}s)",
+        )
+
     raise ValueError(f"Unsupported job type: {job.job_type}")
 
 
@@ -226,6 +271,7 @@ class PipelineWorker:
         detector: Any | None = None,
         custom_swapper: Any | None = None,
         custom_dfl_trainer: DFLTrainerRunner | None = None,
+        custom_voice_runner: VoicePipelineRunner | None = None,
     ) -> None:
         self.ws = WorkspaceManager(workspace_root)
         self.queue = JobQueue(self.ws)
@@ -239,6 +285,7 @@ class PipelineWorker:
         self._custom_detector = detector
         self._custom_swapper = custom_swapper
         self._custom_dfl_trainer = custom_dfl_trainer
+        self._custom_voice_runner = custom_voice_runner
 
     def _beat(self, status: str = "idle", current_job_id: str | None = None) -> None:
         self.queue.write_heartbeat(
@@ -284,6 +331,7 @@ class PipelineWorker:
                 custom_detector=self._custom_detector,
                 custom_swapper=self._custom_swapper,
                 custom_dfl_trainer=self._custom_dfl_trainer,
+                custom_voice_runner=self._custom_voice_runner,
             )
         except Exception:  # noqa: BLE001 — Top-level worker isolation boundary
             err = traceback.format_exc()
@@ -331,6 +379,9 @@ _BATCH_JOB_PRIORITY: dict[JobType, int] = {
     JobType.TRAIN_DFL_MODEL: 30,
     JobType.RENDER_MERGE_PREVIEW: 40,
     JobType.STAGE2_SWAP: 50,
+    JobType.VOICE_PREPARE_STEMS: 55,
+    JobType.VOICE_TRAIN_MODEL: 60,
+    JobType.VOICE_CONVERT_AUDIO: 65,
 }
 
 
@@ -427,6 +478,37 @@ class AWSBatchWorker(PipelineWorker):
             )
             self._synced_projects.add(project_id)
 
+    def sync_job_external_models_from_s3(self, job: JobSpec) -> None:
+        """Pull any cross-project `.dfm`, Shared Library `.dfm`, or Shared Voice Library model referenced by `job`."""
+        for assign in job.swap_assignments or []:
+            mp = (assign.trained_model_path or "").replace("\\", "/").lstrip("/")
+            if not mp:
+                continue
+            if mp.startswith(("models_cache/dfm_library/", "projects/")):
+                try:
+                    local_p = self.ws.resolve_workspace_path(mp)
+                except ValueError:
+                    continue
+                if not local_p.is_file():
+                    self.s3_syncer.sync_workspace_file_from_s3(self.ws, mp)
+
+        vid = job.voice_id or (job.voice_convert_config.voice_id if job.voice_convert_config else None)
+        if vid:
+            try:
+                vdir = self.ws.voice_model_dir(vid)
+                self.s3_syncer.sync_s3_to_dir(f"models_cache/voice_library/{vid}", vdir)
+            except ValueError:
+                pass
+
+        # V5.2: Sync referenced custom/cached DFL pretrained base from S3 even if initial models_cache sync already ran
+        if job.training_config and job.training_config.pretrained_model:
+            pt_key = job.training_config.pretrained_model.strip()
+            if pt_key and pt_key != "scratch" and not pt_key.startswith("finetune:"):
+                clean_key = Path(pt_key).name
+                if clean_key and clean_key not in {".", ".."}:
+                    pt_dir = self.ws.models_dir / "dfl_pretrained" / clean_key
+                    self.s3_syncer.sync_s3_to_dir(f"models_cache/dfl_pretrained/{clean_key}", pt_dir)
+
     def push_state_to_s3(
         self,
         project_id: str | None = None,
@@ -482,6 +564,7 @@ class AWSBatchWorker(PipelineWorker):
                 status="running",
                 active_job_id=job.job_id,
                 message=f"Starting {job.job_type.value}",
+                log_path=self.ws.root / "driver.log",
             )
 
         last_s3_prog_ts = 0.0
@@ -508,11 +591,24 @@ class AWSBatchWorker(PipelineWorker):
             )
             self._beat(status="busy", current_job_id=job.job_id)
             if self.tailscale_agent is not None:
+                latest_preview: Path | None = None
+                if job.training_run_id:
+                    pdir = (
+                        self.ws.project_dir(job.project_id)
+                        / "training_runs"
+                        / job.training_run_id
+                        / "previews"
+                    )
+                    if pdir.is_dir():
+                        step_pngs = sorted(pdir.glob("step_*.png"))
+                        if step_pngs:
+                            latest_preview = step_pngs[-1]
                 self.tailscale_agent.update_state(
                     active_job_id=job.job_id,
                     current_step=processed,
                     fps=fps,
                     message=msg,
+                    preview_path=latest_preview,
                 )
             now_mono = time.monotonic()
             if now_mono - last_s3_prog_ts >= 8.0:
@@ -541,7 +637,12 @@ class AWSBatchWorker(PipelineWorker):
             if running_f.is_file():
                 self.s3_syncer.upload_file(running_f, f"jobs/running/{job.job_id}.json")
                 self.s3_syncer.delete_key(f"jobs/pending/{job.job_id}.json")
-            self.sync_project_inputs_from_s3(job.project_id)
+            if job.project_id and job.project_id != "__voice_library__":
+                self.sync_project_inputs_from_s3(job.project_id)
+            elif not self._models_synced:
+                self.s3_syncer.sync_s3_to_dir("models_cache", self.ws.models_dir)
+                self._models_synced = True
+            self.sync_job_external_models_from_s3(job)
 
             def _bind_trainer(tr: DFLTrainerRunner) -> None:
                 self._active_dfl_trainer = tr
@@ -555,15 +656,21 @@ class AWSBatchWorker(PipelineWorker):
                 custom_detector=self._custom_detector,
                 custom_swapper=self._custom_swapper,
                 custom_dfl_trainer=self._custom_dfl_trainer,
+                custom_voice_runner=self._custom_voice_runner,
                 s3_syncer=self.s3_syncer,
                 on_dfl_trainer_created=_bind_trainer,
             )
+            if job.job_type == JobType.VOICE_TRAIN_MODEL and job.voice_id:
+                vdir = self.ws.voice_model_dir(job.voice_id)
+                if vdir.is_dir():
+                    self.s3_syncer.sync_dir_to_s3(vdir, f"models_cache/voice_library/{job.voice_id}")
+            push_pid = job.project_id if (job.project_id and job.project_id != "__voice_library__") else None
             if result.status.value == "pending":
                 # Paused for Spot/budget resume: keep pending in S3 and delete stale running key
-                self.push_state_to_s3(job.project_id)
+                self.push_state_to_s3(push_pid)
                 self.s3_syncer.delete_key(f"jobs/running/{job.job_id}.json")
             else:
-                self.push_state_to_s3(job.project_id, finished_job_id=job.job_id)
+                self.push_state_to_s3(push_pid, finished_job_id=job.job_id)
             return result
         except Exception:  # noqa: BLE001 — Top-level AWS worker isolation boundary
             err = traceback.format_exc()

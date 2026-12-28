@@ -500,7 +500,7 @@ class EC2ComputeManager:
         if verify_sg and resolved_sg_id:
             self.verify_zero_inbound_security_group(resolved_sg_id)
 
-        sid = session_id or f"sess_{uuid.uuid4().hex[:8]}"
+        sid = session_id or f"sess-{uuid.uuid4().hex[:8]}"
         ts_hostname = f"fp-gpu-{sid}"
 
         # Resolve Golden AMI or dynamic non-deprecated SSM DLAMI

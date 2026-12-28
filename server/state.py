@@ -62,16 +62,20 @@ class AppState:
         self,
         workspace_root: Path | str | None = None,
         detector_factory: Callable[[ModelRegistry], Any] | None = None,
+        landmarker_factory: Callable[[ModelRegistry], Any] | None = None,
         swapper_factory: Callable[[], Any] | None = None,
         dfl_trainer_factory: Callable[[WorkspaceManager], Any] | None = None,
+        voice_runner_factory: Callable[[WorkspaceManager], Any] | None = None,
         ec2_manager_factory: Callable[[AWSConfig], EC2ComputeManager] | None = None,
         s3_syncer_factory: Callable[[AWSConfig], S3WorkspaceSyncer] | None = None,
         tailscale_client_factory: Callable[[AWSSessionState, AWSConfig], TailscaleWorkerClient] | None = None,
         preflight_fn: Callable[[AWSConfig], AWSPreflightReport] | None = None,
     ) -> None:
         self._detector_factory = detector_factory
+        self._landmarker_factory = landmarker_factory
         self._swapper_factory = swapper_factory
         self._dfl_trainer_factory = dfl_trainer_factory
+        self._voice_runner_factory = voice_runner_factory
         self._ec2_manager_factory = ec2_manager_factory
         self._s3_syncer_factory = s3_syncer_factory
         self._tailscale_client_factory = tailscale_client_factory
@@ -160,6 +164,9 @@ class AppState:
         *,
         project_id: str | None = None,
         source_dataset_id: str | None = None,
+        extra_workspace_rel_paths: list[str] | None = None,
+        voice_ids: list[str] | None = None,
+        dfl_pretrained_keys: list[str] | None = None,
         instance_type_override: str | None = None,
         market_type_override: Literal["spot", "on_demand"] | None = None,
         allow_silent_fallback: bool | None = None,
@@ -185,10 +192,29 @@ class AppState:
             )
             try:
                 syncer = self.get_s3_syncer()
-                if project_id:
+                eff_pt_keys = list(dfl_pretrained_keys or [])
+                for k in self._collect_dfl_pretrained_keys_from_pending(project_id):
+                    if k not in eff_pt_keys:
+                        eff_pt_keys.append(k)
+                if project_id and project_id != "__voice_library__":
                     syncer.prestage_project_for_aws(
-                        self.ws, project_id, source_dataset_id=source_dataset_id
+                        self.ws,
+                        project_id,
+                        source_dataset_id=source_dataset_id,
+                        extra_workspace_rel_paths=extra_workspace_rel_paths,
+                        voice_ids=voice_ids,
+                        dfl_pretrained_keys=eff_pt_keys,
                     )
+                else:
+                    if voice_ids:
+                        for vid in voice_ids:
+                            vdir = self.ws.voice_model_dir(vid)
+                            if vdir.is_dir():
+                                syncer.sync_dir_to_s3(vdir, f"models_cache/voice_library/{vid}")
+                    for pt_key in eff_pt_keys:
+                        pt_dir = self.ws.models_dir / "dfl_pretrained" / Path(pt_key).name
+                        if pt_dir.is_dir():
+                            syncer.sync_dir_to_s3(pt_dir, f"models_cache/dfl_pretrained/{Path(pt_key).name}")
                 if self.ws.jobs_dir.is_dir():
                     syncer.sync_dir_to_s3(self.ws.jobs_dir, "jobs")
 
@@ -313,6 +339,45 @@ class AppState:
             "model_file_count": len(model_files),
         }
 
+    @staticmethod
+    def _collect_extra_workspace_files_for_job(job: JobSpec) -> list[str]:
+        extras: list[str] = []
+        for assign in job.swap_assignments or []:
+            mp = (assign.trained_model_path or "").replace("\\", "/").lstrip("/")
+            if mp.startswith(("models_cache/dfm_library/", "projects/")) and mp not in extras:
+                extras.append(mp)
+        return extras
+
+    @staticmethod
+    def _collect_voice_ids_for_job(job: JobSpec) -> list[str]:
+        vids: list[str] = []
+        if job.voice_id:
+            vids.append(job.voice_id)
+        if job.voice_convert_config and job.voice_convert_config.voice_id not in vids:
+            vids.append(job.voice_convert_config.voice_id)
+        return vids
+
+    @staticmethod
+    def _collect_dfl_pretrained_keys_for_job(job: JobSpec) -> list[str]:
+        keys: list[str] = []
+        if job.training_config and job.training_config.pretrained_model:
+            pt = job.training_config.pretrained_model.strip()
+            if pt and pt != "scratch" and not pt.startswith("finetune:"):
+                keys.append(pt)
+        return keys
+
+    def _collect_dfl_pretrained_keys_from_pending(self, project_id: str | None) -> list[str]:
+        keys: list[str] = []
+        for j in self.queue.list_jobs():
+            if j.status.value != "pending" or j.target != JobTarget.AWS:
+                continue
+            if project_id and j.project_id != project_id:
+                continue
+            for k in self._collect_dfl_pretrained_keys_for_job(j):
+                if k not in keys:
+                    keys.append(k)
+        return keys
+
     def dispatch_or_sync_aws_job(self, job: JobSpec) -> None:
         """Sync newly queued AWS job/inputs to S3 and auto-launch EC2 Spot if configured."""
         if (
@@ -321,11 +386,25 @@ class AppState:
             or not self.aws_config.s3_bucket.strip()
         ):
             return
+        extra_files = self._collect_extra_workspace_files_for_job(job)
+        voice_ids = self._collect_voice_ids_for_job(job)
+        dfl_pt_keys = self._collect_dfl_pretrained_keys_for_job(job)
         if self.aws_session.status in {"booting", "running"} and self.aws_session.instance_id:
             syncer = self.get_s3_syncer()
-            syncer.prestage_project_for_aws(
-                self.ws, job.project_id, source_dataset_id=job.source_dataset_id
-            )
+            if job.project_id and job.project_id != "__voice_library__":
+                syncer.prestage_project_for_aws(
+                    self.ws,
+                    job.project_id,
+                    source_dataset_id=job.source_dataset_id,
+                    extra_workspace_rel_paths=extra_files,
+                    voice_ids=voice_ids,
+                    dfl_pretrained_keys=dfl_pt_keys,
+                )
+            elif voice_ids:
+                for vid in voice_ids:
+                    vdir = self.ws.voice_model_dir(vid)
+                    if vdir.is_dir():
+                        syncer.sync_dir_to_s3(vdir, f"models_cache/voice_library/{vid}")
             pending_f = self.ws.jobs_dir / "pending" / f"{job.job_id}.json"
             if pending_f.is_file():
                 syncer.upload_file(pending_f, f"jobs/pending/{job.job_id}.json")
@@ -334,13 +413,27 @@ class AppState:
             self.prestage_and_launch_aws(
                 project_id=job.project_id,
                 source_dataset_id=job.source_dataset_id,
+                extra_workspace_rel_paths=extra_files,
+                voice_ids=voice_ids,
+                dfl_pretrained_keys=dfl_pt_keys,
             )
             return
         # Even when auto_launch_ec2 is off, sync the pending job + inputs to S3 so any active worker sees it
         syncer = self.get_s3_syncer()
-        syncer.prestage_project_for_aws(
-            self.ws, job.project_id, source_dataset_id=job.source_dataset_id
-        )
+        if job.project_id and job.project_id != "__voice_library__":
+            syncer.prestage_project_for_aws(
+                self.ws,
+                job.project_id,
+                source_dataset_id=job.source_dataset_id,
+                extra_workspace_rel_paths=extra_files,
+                voice_ids=voice_ids,
+                dfl_pretrained_keys=dfl_pt_keys,
+            )
+        elif voice_ids:
+            for vid in voice_ids:
+                vdir = self.ws.voice_model_dir(vid)
+                if vdir.is_dir():
+                    syncer.sync_dir_to_s3(vdir, f"models_cache/voice_library/{vid}")
         pending_f = self.ws.jobs_dir / "pending" / f"{job.job_id}.json"
         if pending_f.is_file():
             syncer.upload_file(pending_f, f"jobs/pending/{job.job_id}.json")
@@ -401,13 +494,19 @@ class AppState:
             # Pull lightweight run progress / Stage 1 & 2 outputs for active AND newly completed AWS jobs
             newly_done_ids = done_ids - prev_done_ids
             touched_projects: set[tuple[str, str | None]] = {
-                (j.project_id, j.training_run_id) for j in aws_jobs
+                (j.project_id, j.training_run_id)
+                for j in aws_jobs
+                if j.project_id and j.project_id != "__voice_library__"
             }
+            touched_voices: set[str] = {j.voice_id for j in aws_jobs if j.voice_id}
             stage2_completed_projects: set[str] = set()
             if newly_done_ids:
                 for j in self.queue.list_jobs():
                     if j.job_id in newly_done_ids:
-                        touched_projects.add((j.project_id, j.training_run_id))
+                        if j.project_id and j.project_id != "__voice_library__":
+                            touched_projects.add((j.project_id, j.training_run_id))
+                        if j.voice_id:
+                            touched_voices.add(j.voice_id)
                         if j.job_type.value == "stage2_swap":
                             stage2_completed_projects.add(j.project_id)
             for pid, rid in touched_projects:
@@ -416,6 +515,12 @@ class AppState:
                     pid,
                     training_run_id=rid,
                     include_final_videos=(pid in stage2_completed_projects),
+                )
+            for vid in touched_voices:
+                syncer.sync_s3_to_dir(
+                    f"models_cache/voice_library/{vid}",
+                    self.ws.voice_model_dir(vid),
+                    exclude_segments=frozenset({"dataset_raw", "dataset_clean"}),
                 )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Throttled S3 queue/run sync skipped: %s", exc)
@@ -563,6 +668,7 @@ class AppState:
             det = self._detector_factory(self.registry) if self._detector_factory else None
             custom_sw = self._swapper_factory() if self._swapper_factory else None
             custom_dfl = self._dfl_trainer_factory(self.ws) if self._dfl_trainer_factory else None
+            custom_vr = self._voice_runner_factory(self.ws) if self._voice_runner_factory else None
             return execute_pipeline_job(
                 self.ws,
                 self.queue,
@@ -572,6 +678,7 @@ class AppState:
                 custom_detector=det,
                 custom_swapper=custom_sw,
                 custom_dfl_trainer=custom_dfl,
+                custom_voice_runner=custom_vr,
             )
         except Exception as exc:  # noqa: BLE001 — Background worker isolation
             return self.queue.fail_job(job, str(exc))

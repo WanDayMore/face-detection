@@ -6,7 +6,11 @@ import os
 from typing import Any, Literal
 
 from face_pipeline.models.registry import DFL_PRETRAINED_SPECS
-from face_pipeline.storage.schemas import TrainingConfig, TrainingPresetName
+from face_pipeline.storage.schemas import (
+    FinetuneMode,
+    TrainingConfig,
+    TrainingPresetName,
+)
 
 DFL_PRESETS: dict[TrainingPresetName, dict[str, Any]] = {
     key: {
@@ -29,6 +33,30 @@ DFL_PRESETS: dict[TrainingPresetName, dict[str, Any]] = {
     for key, spec in DFL_PRETRAINED_SPECS.items()
 }  # type: ignore[misc]
 
+FINETUNE_PRESETS: dict[str, dict[str, Any]] = {
+    "same_target_new_scene": {
+        "total_steps": 8_000,
+        "stage_a_frac": 0.0,
+        "stage_b_frac": 0.625,  # 5,000 steps Stage B (random_warp=False)
+        "stage_c_frac": 0.375,  # 3,000 steps Stage C (GAN polish)
+        "gan_power": 0.1,
+    },
+    "new_target_person": {
+        "total_steps": 15_000,
+        "stage_a_frac": 0.27,  # ~4,050 steps short Stage A (random_warp=True geometry alignment)
+        "stage_b_frac": 0.46,  # ~6,900 steps Stage B
+        "stage_c_frac": 0.27,  # ~4,050 steps Stage C
+        "gan_power": 0.1,
+    },
+}
+
+
+def apply_finetune_preset(cfg: TrainingConfig, mode: FinetuneMode) -> TrainingConfig:
+    """Apply a V4.4 Fast Cross-Video SAEHD Fine-Tune schedule preset onto `cfg`."""
+    if mode == "none" or mode not in FINETUNE_PRESETS:
+        return cfg
+    return cfg.model_copy(update={"finetune_mode": mode, **FINETUNE_PRESETS[mode]})
+
 
 def auto_scale_dfl_batch_size(
     resolution: int,
@@ -40,11 +68,11 @@ def auto_scale_dfl_batch_size(
     if vram_mb is None or vram_mb <= 0:
         return base_batch_size
     if vram_mb >= 36_000:  # A100 40GB / 80GB
-        target = 32 if resolution <= 224 else (24 if resolution <= 256 else 16)
+        target = 32 if resolution <= 224 else (24 if resolution <= 256 else (16 if resolution <= 320 else 8))
     elif vram_mb >= 20_000:  # L4 24GB / A10G 24GB / RTX 3090 / 4090 (leave headroom for Stage B GAN discriminator)
-        target = 16 if resolution <= 224 else (12 if resolution <= 256 else 8)
+        target = 16 if resolution <= 224 else (12 if resolution <= 256 else (8 if resolution <= 320 else 4))
     elif vram_mb >= 14_000:  # T4 16GB / V100 16GB
-        target = 12 if resolution <= 224 else (8 if resolution <= 256 else 6)
+        target = 12 if resolution <= 224 else (8 if resolution <= 256 else (6 if resolution <= 320 else 4))
     else:
         return base_batch_size
 

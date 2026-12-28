@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -113,12 +114,17 @@ class DFMSwapperPlugin(BaseFaceSwapper):
         self._session = session
 
     def prepare_identity(self, identity_spec: IdentitySpec) -> PreparedIdentity:
+        raw_ft = str(identity_spec.extra.get("face_type") or "wf").strip().lower()
+        face_type: Literal["wf", "f", "head"] = (
+            raw_ft if raw_ft in {"wf", "f", "head"} else "wf"  # type: ignore[assignment]
+        )
         return PreparedIdentity(
             backend_name=self.name,
             latent=None,
             metadata={
                 "model_path": str(identity_spec.model_path) if identity_spec.model_path else "",
                 "resolution": self.input_size,
+                "face_type": face_type,
             },
         )
 
@@ -139,9 +145,13 @@ class DFMSwapperPlugin(BaseFaceSwapper):
             if self._landmarker is not None
             else None
         )
+        raw_ft = str(identity.metadata.get("face_type") or "wf").strip().lower()
+        face_type: Literal["wf", "f", "head"] = (
+            raw_ft if raw_ft in {"wf", "f", "head"} else "wf"  # type: ignore[assignment]
+        )
         if dense is not None:
             target_crop, M, _ = align_face_rigid_skull(
-                frame_bgr, dense.landmarks_px, image_size=self.input_size
+                frame_bgr, dense.landmarks_px, image_size=self.input_size, face_type=face_type
             )
             if track_id is not None:
                 self._last_affine_by_track[track_id] = M.copy()

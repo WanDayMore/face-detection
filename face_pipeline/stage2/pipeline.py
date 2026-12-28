@@ -160,13 +160,54 @@ class Stage2Runner:
         if not model_path_str:
             return None
         candidate = Path(model_path_str)
-        if candidate.is_file():
+        if candidate.is_absolute():
             return candidate
-        if not candidate.is_absolute():
-            rel_candidate = self.ws.resolve_project_path(project_id, model_path_str)
-            if rel_candidate.is_file():
-                return rel_candidate
+        # 1. Project-relative path (e.g., training_runs/run_xxx/model.dfm)
+        try:
+            proj_candidate = self.ws.resolve_project_path(project_id, model_path_str)
+            if proj_candidate.is_file():
+                return proj_candidate
+        except ValueError:
+            pass
+        # 2. Workspace-relative path (V4.4: models_cache/dfm_library/... or projects/<other>/.../model.dfm)
+        try:
+            ws_candidate = self.ws.resolve_workspace_path(model_path_str)
+            if ws_candidate.is_file():
+                return ws_candidate
+        except ValueError:
+            pass
         return candidate
+
+    @staticmethod
+    def _infer_dfm_face_type(
+        assign: TrackSwapAssignment,
+        resolved_model_path: Path | None,
+    ) -> Literal["wf", "f", "head"]:
+        """Resolve whether a `.dfm` swapper model uses Whole-Face (`wf`), Full-Face (`f`), or `head` alignment."""
+        if assign.face_type in ("wf", "f", "head"):
+            return assign.face_type
+        if resolved_model_path is not None and resolved_model_path.parent.is_dir():
+            import json as _json
+
+            run_json = resolved_model_path.parent / "run.json"
+            if run_json.is_file():
+                try:
+                    data = _json.loads(run_json.read_text(encoding="utf-8"))
+                    ft = str(((data.get("config") or {}).get("face_type")) or "").strip().lower()
+                    if ft in ("wf", "f", "head"):
+                        return ft  # type: ignore[return-value]
+                except (OSError, ValueError):
+                    pass
+            meta_json = resolved_model_path.parent / "meta.json"
+            if meta_json.is_file():
+                try:
+                    data = _json.loads(meta_json.read_text(encoding="utf-8"))
+                    ft = str(data.get("face_type") or "").strip().lower()
+                    if ft in ("wf", "f", "head"):
+                        return ft  # type: ignore[return-value]
+                except (OSError, ValueError):
+                    pass
+        return "wf"
 
     def _resolve_swapper_and_identities(
         self,
@@ -242,9 +283,11 @@ class Stage2Runner:
                     centroid_embedding=np.asarray(ref_meta.centroid_embedding, dtype=np.float32),
                 )
             else:
+                inferred_ft = self._infer_dfm_face_type(assign, resolved_model_path)
                 spec = IdentitySpec(
                     mode="trained_model",
                     model_path=resolved_model_path,
+                    extra={"face_type": inferred_ft},
                 )
 
             prepared = swapper.prepare_identity(spec)

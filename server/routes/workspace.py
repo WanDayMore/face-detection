@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+)
 from pydantic import BaseModel, Field
 
 from face_pipeline.models.registry import DFL_PRETRAINED_SPECS, MODEL_SPECS
@@ -17,6 +26,11 @@ router = APIRouter(prefix="/api/workspace", tags=["workspace"])
 
 class SwitchWorkspaceRequest(BaseModel):
     root: str = Field(min_length=1, description="Local folder or Google Drive for Desktop path.")
+
+
+class ImportDFLPretrainedPathRequest(BaseModel):
+    source_path: str = Field(min_length=1, description="Local .zip archive or extracted DFL model folder path.")
+    name: str = Field(default="", description="Optional friendly display name for the imported pretrained base.")
 
 
 def _workspace_payload(state: AppState) -> dict:
@@ -177,3 +191,77 @@ def trigger_dfl_pretrained_download(
         return {"key": key, "status": "downloading"}
     background_tasks.add_task(_run_dfl_pretrained_download, state, key)
     return {"key": key, "status": "queued"}
+
+
+@router.post("/dfl-pretrained/import-upload", status_code=201)
+def import_dfl_pretrained_upload(
+    file: Annotated[UploadFile, File(...)],
+    state: Annotated[AppState, Depends(get_state)],
+    name: Annotated[str, Form()] = "",
+) -> dict:
+    """Stream-upload a `.zip` DeepFaceLab SAEHD pretrained checkpoint (e.g., DeepfakeVFX DF-UDT) into cache."""
+    raw_filename = Path(file.filename or "pretrained.zip").name
+    tmp_zip = state.registry.dfl_pretrained_dir / f".upload_{uuid.uuid4().hex[:8]}.zip"
+    try:
+        with open(tmp_zip, "wb") as out_fh:
+            while True:
+                chunk = file.file.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                out_fh.write(chunk)
+        eff_name = name.strip() or Path(raw_filename).stem
+        imported = state.registry.import_dfl_pretrained_archive(tmp_zip, name=eff_name)
+        return {
+            "model": imported,
+            "models": state.registry.list_dfl_pretrained(),
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to import pretrained archive: {exc}") from exc
+    finally:
+        tmp_zip.unlink(missing_ok=True)
+
+
+@router.post("/dfl-pretrained/import-path", status_code=201)
+def import_dfl_pretrained_path(
+    body: ImportDFLPretrainedPathRequest,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    """Import a local `.zip` archive or unpacked DeepFaceLab SAEHD folder directly from disk (fast for 1-2 GB)."""
+    try:
+        imported = state.registry.import_dfl_pretrained_local_path(
+            body.source_path,
+            name=body.name.strip(),
+        )
+        return {
+            "model": imported,
+            "models": state.registry.list_dfl_pretrained(),
+        }
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to import local pretrained path: {exc}") from exc
+
+
+@router.delete("/dfl-pretrained/{key}")
+def delete_custom_dfl_pretrained(
+    key: str,
+    state: Annotated[AppState, Depends(get_state)],
+) -> dict:
+    """Delete a user-imported custom pretrained DFL base; built-in catalog keys are protected."""
+    try:
+        deleted = state.registry.delete_custom_dfl_pretrained(key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Custom pretrained DFL model not found: {key}")
+    return {
+        "deleted": True,
+        "key": key,
+        "models": state.registry.list_dfl_pretrained(),
+    }

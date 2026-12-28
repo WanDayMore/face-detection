@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { RefreshCw, Sliders, Sparkles, Wrench } from "lucide-react";
+import { RefreshCw, Sliders, Sparkles, Volume2, Wrench } from "lucide-react";
 import { api } from "../api/client";
 import type {
   DFLPretrainedItem,
+  FaceCompatibilityReport,
   FrameRecord,
   JobTarget,
   ProjectManifest,
@@ -22,7 +23,12 @@ import type {
 import type { NewTrackEditPayload } from "../utils/editBuilders";
 import { computeFetchWindow } from "../utils/overlayMath";
 import { clampTrimWindow, MAX_V2_DURATION_SEC } from "../utils/v2Studio";
+import {
+  buildTrainingMitigationPatch,
+  type TrainingMitigationPatch,
+} from "../utils/compatibility";
 import { ClassificationsPanel } from "./ClassificationsPanel";
+import { FaceCompatibilityPanel } from "./FaceCompatibilityPanel";
 import { MergeTunerPanel } from "./MergeTunerPanel";
 import { MultiTrackTimeline } from "./MultiTrackTimeline";
 import { SourceDatasetPanel } from "./SourceDatasetPanel";
@@ -34,6 +40,7 @@ import {
   TrainingStudioPanel,
 } from "./TrainingStudioPanel";
 import { VideoCanvasPlayer } from "./VideoCanvasPlayer";
+import { VoiceStudioPanel } from "./VoiceStudioPanel";
 
 interface ReviewStudioProps {
   project: ProjectManifest;
@@ -54,7 +61,7 @@ export function ReviewStudio({
   onProjectMutated,
   onOpenJobs,
 }: ReviewStudioProps) {
-  const [rightTab, setRightTab] = useState<"repair" | "train" | "merge">("repair");
+  const [rightTab, setRightTab] = useState<"repair" | "train" | "merge" | "voice">("repair");
   const [mergeMode, setMergeMode] = useState<"v2_cinema" | "v1_draft">("v2_cinema");
   const [tracksIndex, setTracksIndex] = useState<TracksIndex | null>(null);
   const [observations, setObservations] = useState<ProjectObservationsReport | null>(null);
@@ -65,6 +72,11 @@ export function ReviewStudio({
   const [selectedDatasetId, setSelectedDatasetId] = useState<string | null>(null);
   const [trainingRuns, setTrainingRuns] = useState<TrainingRunMeta[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [compatibilityReports, setCompatibilityReports] = useState<FaceCompatibilityReport[]>([]);
+  const [appliedMitigation, setAppliedMitigation] = useState<{
+    patch: TrainingMitigationPatch;
+    nonce: number;
+  } | null>(null);
   const [trimWindow, setTrimWindow] = useState<TrimWindow | null>(() =>
     project.video.duration_sec > MAX_V2_DURATION_SEC
       ? clampTrimWindow(project.video.duration_sec, 0, MAX_V2_DURATION_SEC)
@@ -122,12 +134,13 @@ export function ReviewStudio({
     setLoading(true);
     setError(null);
     try {
-      const [tracksRes, obsRes, refsRes, srcDsRes, runsRes] = await Promise.all([
+      const [tracksRes, obsRes, refsRes, srcDsRes, runsRes, compatRes] = await Promise.all([
         api.getTracks(project.project_id),
         api.getObservations(project.project_id).catch(() => ({ observations: null })),
         api.listReferenceSets(project.project_id),
         api.listSourceDatasets(project.project_id),
         api.listTrainingRuns(project.project_id),
+        api.listCompatibilityReports(project.project_id).catch(() => ({ reports: [] })),
       ]);
       setTracksIndex(tracksRes.index);
       setObservations(obsRes.observations);
@@ -135,6 +148,7 @@ export function ReviewStudio({
       setReferenceSets(refsRes.reference_sets);
       setSourceDatasets(srcDsRes.datasets);
       setTrainingRuns(runsRes.runs);
+      setCompatibilityReports(compatRes.reports);
       if (srcDsRes.datasets.length > 0) {
         setSelectedDatasetId((prev) => prev ?? srcDsRes.datasets[0].dataset_id);
       }
@@ -174,6 +188,21 @@ export function ReviewStudio({
     }
   }, [project.project_id]);
 
+  const reconcileSelectedTrack = useCallback(
+    (nextIndex: TracksIndex, preferredId?: number | null) => {
+      const validIds = new Set(nextIndex.tracks.map((t) => t.track_id));
+      if (preferredId != null && validIds.has(preferredId)) {
+        setSelectedTrackId(preferredId);
+        return;
+      }
+      setSelectedTrackId((prev) => {
+        if (prev != null && validIds.has(prev)) return prev;
+        return nextIndex.tracks[0]?.track_id ?? null;
+      });
+    },
+    [],
+  );
+
   const handleApplyEdit = async (op: NewTrackEditPayload) => {
     setEditBusy(true);
     try {
@@ -181,6 +210,10 @@ export function ReviewStudio({
       setTracksIndex(res.index);
       setEdits(res.edits);
       setRedoStack([]);
+      reconcileSelectedTrack(
+        res.index,
+        op.op === "merge" ? op.target_track_id : op.op === "split" ? op.new_track_id : null,
+      );
       await Promise.all([invalidateAndRefetchOverlay(currentFrame), refreshObservations()]);
     } finally {
       setEditBusy(false);
@@ -193,6 +226,7 @@ export function ReviewStudio({
       const res = await api.undoTrackEdit(project.project_id);
       setTracksIndex(res.index);
       setEdits(res.edits);
+      reconcileSelectedTrack(res.index);
       if (res.removed) {
         setRedoStack((prev) => [...prev, res.removed!]);
       }
@@ -211,6 +245,7 @@ export function ReviewStudio({
       const res = await api.replaceTrackEdits(project.project_id, nextOps);
       setTracksIndex(res.index);
       setEdits(res.edits);
+      reconcileSelectedTrack(res.index);
       setRedoStack((prev) => prev.slice(0, -1));
       await Promise.all([invalidateAndRefetchOverlay(currentFrame), refreshObservations()]);
     } finally {
@@ -244,6 +279,25 @@ export function ReviewStudio({
   const handleRefreshRuns = async () => {
     const res = await api.listTrainingRuns(project.project_id);
     setTrainingRuns(res.runs);
+  };
+
+  const handleRefreshCompatibility = async () => {
+    const res = await api.listCompatibilityReports(project.project_id);
+    setCompatibilityReports(res.reports);
+  };
+
+  const handleApplyCompatibilityMitigation = async (
+    patch: TrainingMitigationPatch,
+    report: FaceCompatibilityReport,
+  ) => {
+    setAppliedMitigation({ patch, nonce: Date.now() });
+    await api.applyCompatibilityVfxMitigation(project.project_id, report.report_id);
+    onProjectMutated();
+  };
+
+  const handleApplyCompatibilityReportFromBanner = async (report: FaceCompatibilityReport) => {
+    const patch = buildTrainingMitigationPatch(report.mitigation, dflPretrained, "dfl_wf_256_rtm");
+    await handleApplyCompatibilityMitigation(patch, report);
   };
 
   const handleStartTraining = async (payload: StartDFLTrainingPayload) => {
@@ -423,6 +477,18 @@ export function ReviewStudio({
                 <Sliders className="w-3 h-3" />
                 3. Merge
               </button>
+              <button
+                type="button"
+                onClick={() => setRightTab("voice")}
+                className={`flex-1 py-1.5 px-1.5 rounded-md font-medium inline-flex items-center justify-center gap-1 transition ${
+                  rightTab === "voice"
+                    ? "bg-violet-400 text-slate-950"
+                    : "text-slate-300 hover:text-white"
+                }`}
+              >
+                <Volume2 className="w-3 h-3" />
+                4. Voice
+              </button>
             </div>
             <button
               type="button"
@@ -463,6 +529,17 @@ export function ReviewStudio({
                 onUploadSourceDataset={handleUploadSourceDataset}
                 onAppendSourceDatasetMedia={handleAppendSourceDatasetMedia}
               />
+              <FaceCompatibilityPanel
+                projectId={project.project_id}
+                index={tracksIndex}
+                datasets={sourceDatasets}
+                selectedDatasetId={selectedDatasetId}
+                selectedTrackId={selectedTrackId ?? 1}
+                dflPretrained={dflPretrained}
+                reports={compatibilityReports}
+                onReportsChanged={handleRefreshCompatibility}
+                onApplyTrainingMitigation={handleApplyCompatibilityMitigation}
+              />
               <TrainingStudioPanel
                 project={project}
                 index={tracksIndex}
@@ -473,11 +550,16 @@ export function ReviewStudio({
                 dflPretrained={dflPretrained}
                 trimWindow={trimWindow}
                 awsOnline={awsOnline}
+                compatibilityReports={compatibilityReports}
+                appliedMitigation={appliedMitigation}
+                onApplyCompatibilityReport={handleApplyCompatibilityReportFromBanner}
+                onSelectTrackId={setSelectedTrackId}
                 onSelectRun={setSelectedRunId}
                 onChangeTrimWindow={setTrimWindow}
                 onStartTraining={handleStartTraining}
                 onExtendTraining={handleExtendTraining}
                 onRefreshRuns={handleRefreshRuns}
+                onWorkspaceMutated={onProjectMutated}
               />
             </div>
           )}
@@ -536,6 +618,16 @@ export function ReviewStudio({
                 />
               )}
             </div>
+          )}
+
+          {rightTab === "voice" && (
+            <VoiceStudioPanel
+              project={project}
+              sourceDatasets={sourceDatasets}
+              awsOnline={awsOnline}
+              onProjectMutated={onProjectMutated}
+              onOpenJobs={onOpenJobs}
+            />
           )}
         </div>
       </aside>

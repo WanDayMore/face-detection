@@ -57,11 +57,12 @@ face-detection/
 │   │   ├── tracker.py                # Kalman/IoU + ArcFace gallery Re-ID tracker
 │   │   ├── edits.py                  # Non-destructive TrackResolver (propagating edits across faces, body, clothes, attire)
 │   │   └── pipeline.py               # Parallelized Stage1Runner + background QA annotation & NVENC encoding
-│   ├── dense/                        # 478-pt MediaPipe FaceLandmarker, BiSeNet 19-class parser, multi-video Diversity Audit
+│   ├── dense/                        # 478-pt MediaPipe FaceLandmarker, BiSeNet 19-class parser, Diversity Audit & V5.1 Face Compatibility Analyzer
 │   ├── dfl/                          # Real DeepFaceLab WF presets, multi-video exporter, TF 2.15 headless driver, DFLTrainerRunner
-│   └── stage2/                       # DFMSwapperPlugin (.dfm), InSwapper128, LaMa jaw inpaint, VFXCompositor, DIS Optical-Flow Stabilizer
+│   ├── stage2/                       # DFMSwapperPlugin (.dfm), InSwapper128, LaMa jaw inpaint, VFXCompositor, DIS Optical-Flow Stabilizer
+│   └── voice/                        # [V5] Applio RVC v2 + Seed-VC v2 voice cloning, BS-RoFormer stems, ECAPA-TDNN diarizer, local PyAV/NumPy DSP
 ├── infra/
-│   └── aws/                          # [V4] Provisioning & Golden AMI scripts
+│   └── aws/                          # [V4/V5] Provisioning & Golden AMI scripts (main venv + isolated dfl & voice Micromamba envs)
 │       ├── build_golden_ami.sh       # Builds AL2023 OSS Driver (+ Ubuntu 22.04 fallback) Golden AMI with NVENC FFmpeg + DFL env
 │       ├── iam_worker_policy.json    # Least-privilege IAM policy (single S3 bucket + self-tagged EC2 terminate + CloudWatch)
 │       ├── s3_lifecycle.json         # S3 V2 lifecycle policy (14-day expiry on raw/chunk scratch; retain models & final outputs)
@@ -69,8 +70,8 @@ face-detection/
 ├── server/
 │   ├── app.py                        # FastAPI app factory + compiled web/dist SPA mount
 │   ├── state.py                      # AppState (local workspace, AWS EC2 manager, Tailscale client)
-│   └── routes/                       # workspace.py, projects.py, media.py (HTTP 206), tracks.py (+ /observations), training.py, jobs.py (SSE), aws.py
-├── web/                              # React 18 + Vite + TypeScript + Tailwind Studio UI (ClassificationsPanel + AWSComputeDrawer)
+│   └── routes/                       # workspace.py, models_library.py, projects.py, media.py (HTTP 206), tracks.py (+ /observations), compatibility.py, training.py, voice.py, jobs.py (SSE), aws.py
+├── web/                              # React 18 + Vite + TypeScript + Tailwind Studio UI (ClassificationsPanel, AWSComputeDrawer, FaceCompatibilityPanel, VoiceStudioPanel)
 ├── tests/                            # Automated unit, smoke, integration & mocked AWS E2E test suites
 └── docs/                             # PRD.MD, Architecture.MD, Progress.MD
 ```
@@ -93,6 +94,8 @@ s3://<bucket>/
 │   ├── xseg_3.onnx                   # XSeg v3 face occluder (default)
 │   ├── lama_fp32.onnx                # Big-LaMa jaw/neck inpainter
 │   ├── inswapper_128.onnx            # Fast Draft swapper
+│   ├── dfm_library/<lib_id>/         # [V4.4] Shared Model Library (meta.json, model.dfm, preview.png)
+│   ├── voice_library/<voice_id>/     # [V5] Shared Voice Library (meta.json, reference_media/, rvc/model.pth + .index, seed_vc/ref_clip.wav)
 │   └── dfl_pretrained/               # Pretrained WF base weights (224 / 256 / 320 / custom)
 ├── jobs/                             # Pending/running/completed/failed atomic JobSpec JSONs
 └── projects/<project_id>/
@@ -102,7 +105,8 @@ s3://<bucket>/
     ├── edits/track_edits.json        # Non-destructive track repair operations
     ├── source_datasets/<ds_id>/      # Multi-video + photo source reference media & diversity report
     ├── training_runs/<run_id>/       # run.json, metrics.jsonl, previews/, dfl_workspace/model/ (14d raw expiry), model.dfm (retained)
-    └── stage2/                       # merge_previews/, chunks/ (14d expiry), output_swapped.mp4 (retained)
+    ├── voice/                        # [V5] stems/ (vocals/instrumental/dry), diarization (analysis.json + speaker clips), recordings/, takes/<take_id>/
+    └── stage2/                       # merge_previews/, chunks/ (14d expiry), output_swapped.mp4, output_dubbed.mp4 (retained)
 ```
 
 ---
@@ -138,3 +142,54 @@ s3://<bucket>/
    - **Occluder-Excluded VFX & Hard Post-Pyramid / Post-Deflicker Clamp:** `stats_mask = outer_mask * occ_keep_crop` excludes hands/props from LCT/SOT color transfer, directional relighting, sensor grain, and LaMa jaw inpainting. After 5-level Laplacian/Poisson blending and after `OpticalFlowTemporalStabilizer` (`clamp_frame_with_occ_keep`), original frame pixels are hard-clamped onto `warped_occ_keep_roi == 0` so zero pyramid halo or deflicker drift ever touches hands/skin interactions.
    - **Mask Debug Verification (`render_mask_debug_overlay`):** `Stage2Runner.render_sample_merge_previews()` writes `mask_fXXXXXX.png` alongside `compare_fXXXXXX.png`, surfaced via a **Compare | Mask Debug** toggle in `MergeTunerPanel.tsx`.
    - *(The experimental V4.2 Stage 1 SAM 2 foreground-occluder tracker/routes/UI were cleanly retired in V4.3 while preserving 16-thread parallel S3 sync, Windows `os.replace()` retry, and Tailscale resilience.)*
+3. **Cross-Video Model Reuse, Shared Model Library & Fast SAEHD Fine-Tuning (V4.4 — Phase 32):**
+   - **Shared Library & Cross-Project Discovery (`workspace.py`, `server/routes/models_library.py`):** `WorkspaceManager.discover_reusable_models()` unifies `models_cache/dfm_library/` (saved/uploaded `.dfm` models) with auto-discovered runs across all projects, checking local & S3 availability for `.dfm`, SAEHD checkpoints (`*_data.dat`), and `aligned_cache.tar`.
+   - **Instant Cross-Video `.dfm` Staging (`stage2/pipeline.py`, `s3_sync.py`, `worker.py`, `server/state.py`):** `Stage2Runner._resolve_model_path()` safely resolves workspace-relative paths (`models_cache/dfm_library/...` or `projects/<other>/.../model.dfm`), and `S3WorkspaceSyncer.prestage_project_for_aws(extra_workspace_rel_paths=...)` + `AWSBatchWorker.sync_job_external_models_from_s3()` stage and fetch cross-project `.dfm`s transparently.
+   - **Fast Cross-Video SAEHD Fine-Tuning (`dfl/presets.py`, `exporter.py`, `runner.py`, `server/routes/training.py`):** `DFLTrainerRunner.train()` warm-starts from a base run's SAEHD weights (local or same-region S3 `$0/GB`, stripping `checkpoint_saved.json` so steps start cleanly at `0 / target_steps`), extracts **only** `data_src/aligned/` via `unpack_src_aligned_from_tar()` (zero old `data_dst` leakage), locks base `resolution`/`archi`/`face_type`, skips `data_src` extraction when inherited, and executes `FINETUNE_PRESETS` (`same_target_new_scene` 8k B→C or `new_target_person` 15k A→B→C).
+
+---
+
+## V5 Architecture — Voice Studio: Frontier Open-Source Cloning, Video Mimicry & Mandatory Approval Gate (Phases 33–38)
+
+1. **Isolated 3-Environment Compute Strategy (`face_pipeline/voice/runtime.py`, `infra/aws/build_golden_ami.sh`):**
+   - Keeps local Windows CPU lightweight (PyAV + NumPy DSP only, zero local PyTorch).
+   - EC2 Golden AMI Step `[5b/7]` (plus lazy on-demand bootstrap on older AMIs via `ensure_voice_runtime()`) provisions a dedicated Micromamba environment `/opt/face-pipeline/micromamba/envs/voice` (`python=3.10`, `torch==2.3.1+cu121`, `audio-separator[gpu]`, `speechbrain`, `faiss-cpu`, `IAHispano/Applio`, `Plachtaa/seed-vc`), isolated from DFL (`TF 2.15`, `numpy<2.0`) and the main ONNX-GPU venv.
+2. **Audio DSP, Stem Separation & Zero-Token Diarization (`face_pipeline/voice/audio_io.py`, `separator.py`, `diarizer.py`):**
+   - `audio_io.py` handles pure PyAV + NumPy audio extraction (`extract_audio_to_wav`), peak waveform downsampling, cosine-crossfaded speaker segment isolation (`build_speaker_mask_audio`), RMS loudness-matched mixing with `-1 dBFS` soft-clip protection (`mix_converted_audio`), and lossless H.264 stream-copy + 256k AAC muxing (`video/writer.py:mux_audio_into_video`).
+   - `separator.py` runs BS-RoFormer (`model_bs_roformer_ep_317_sdr_12.9755.ckpt`) + optional UVR de-reverb in the `voice` env; `diarizer.py` runs Silero VAD + SpeechBrain `speechbrain/spkrec-ecapa-voxceleb` (Apache 2.0, zero HuggingFace token required) + agglomerative speaker clustering with 6s audition clips per detected speaker.
+3. **Pluggable Voice Engine Contract & Pipeline Runner (`face_pipeline/voice/base.py`, `rvc_engine.py`, `seed_vc_engine.py`, `pipeline.py`):**
+   - `BaseVoiceEngine` + `VoiceEngineRegistry` unify `ApplioRVCEngine` (`applio_rvc_v2`: `preprocess` → `extract rmvpe` → `train` → `index` & `infer`) and `SeedVCv2Engine` (`seed_vc_v2`: 5–30s reference clip prep & zero-shot conversion), ready for future V5.1 Expressive TTS plugins without API breakage.
+   - `VoicePipelineRunner` orchestrates `VOICE_PREPARE_STEMS`, `VOICE_TRAIN_MODEL` (using sentinel `project_id="__voice_library__"` synced cleanly via `models_cache/voice_library/{voice_id}` in `s3_sync.py` & `AWSBatchWorker`), `VOICE_CONVERT_AUDIO` (`mimic_video` and `imitate_recording` modes), and instant local ₱0 `remix_take_local()`.
+4. **Mandatory Approval Gate & Synced A/B Waveform Studio (`server/routes/voice.py`, `media.py`, `VoiceStudioPanel.tsx`, `AudioWaveformDeck.tsx`):**
+   - Every generated `VoiceTakeMeta` begins at `approval_status="pending_review"`. `POST /api/projects/{id}/voice/takes/{take_id}/mux` enforces `approval_status == "approved"` (`HTTP 400` otherwise) before running lossless local H.264 stream-copy muxing into `stage2/output_dubbed.mp4` (`GET /api/projects/{id}/media/video?kind=dubbed`, HTTP 206 Byte-Range).
+   - `VoiceStudioPanel.tsx` (`4. Voice` tab in `ReviewStudio.tsx`) provides Shared Voice Library management (including 1-click import from project `source_dataset` videos), RVC v2 training, BS-RoFormer speaker picker, in-browser `MediaRecorder` microphone recording, `AudioWaveformDeck.tsx` (instant playhead-preserving A/B flipping across `Final Mix` / `Converted Dry` / `Isolated Vocals` / `Original`), local ₱0 dB remixing, Approve/Reject controls, and **Dubbed MP4** playback in `VideoCanvasPlayer.tsx`.
+
+---
+
+## V5.1 Architecture — ₱0 Local CPU Face Compatibility Analyzer & Candidate Screener (Phases 39–41)
+
+1. **Pure-CPU 478-pt Anthropometric Scorer & Wireframe Renderer (`face_pipeline/dense/compatibility.py`):**
+   - `extract_facial_profile()` computes 16 scale-invariant ratios normalized by bizygomatic width (`234–454`) and face height (`10–152`), samples cheek/forehead CIELAB skin patches, and normalizes landmarks into a skull-width-anchored `512×512` similarity space (`234, 454, 168`) so relative eye, nose, lip, and jaw proportions render faithfully without distortion.
+   - `score_compatibility_profiles()` filters strictly neutral frontal frames (`|yaw| ≤ 15°`, `|pitch| ≤ 12°`, `eye_blink < 0.22`, `mouth_open < 0.14`, `smile_score < 0.30`) with graceful relaxed fallback, computes 8 weighted criteria with asymmetric jaw risk (`LaMa`-fixable narrower reference jaw vs. clipped wider reference jaw) and critical-bottleneck damping on `eye_ratio` / `face_aspect`, and emits a `CompatibilityMitigation` (`LIAE-UDT` vs. `DF-UDT` + `true_face_power`, `SOT` color transfer, `LaMa` jaw dilate px).
+   - `render_compatibility_wireframe_png()` renders a `512×512` dark-theme canonical contour overlay (Target cyan vs. Reference emerald) with inset neutral thumbnails and top-mismatch callouts.
+2. **FastAPI Compatibility Routes & `DF-UDT` Safety Guard (`server/routes/compatibility.py`, `training.py`, `workspace.py`):**
+   - Persists reports under `projects/<project_id>/compatibility/<report_id>/` ranked highest-score-first (`GET /api/projects/{id}/compatibility`), exposes `/evaluate-dataset`, `/screen-candidate` (`1–5` candidate photos + `track_id` OR `1–3` target override photos), `/overlay` (`image/png`), `/apply-vfx-mitigation` (persisting `ProjectManifest.recommended_vfx_config`), and `DELETE /{report_id}`.
+   - Enforces an `HTTP 400` safety guard in `POST /api/projects/{id}/training/runs` blocking built-in LIAE pretrained bases from being paired with `df-ud` / `df-udt`.
+3. **Studio UI Integration (`FaceCompatibilityPanel.tsx`, `TrainingStudioPanel.tsx`, `MergeTunerPanel.tsx`, `ReviewStudio.tsx`):**
+   - Embeds `FaceCompatibilityPanel` in `2. Train (DFL)` with Active Dataset + Quick Candidate Screener tabs, ranked leaderboard, wireframe overlay viewer, 8-criterion bars, and **1-Click Apply Recommended Settings**.
+   - Exposes `LIAE-UDT` vs. `DF-UDT` architecture selection + non-blocking Compatibility Advisory Banner in `TrainingStudioPanel.tsx`, and auto-applies persisted `recommended_vfx_config` mitigations in `MergeTunerPanel.tsx`.
+
+---
+
+## V5.2 Architecture — `DF-UDT` Pretrained Base Manager, Checkpoint Introspection & Full-Face (`f`) Alignment (Phases 42–44)
+
+1. **Real Checkpoint Introspection & Safe Importers (`face_pipeline/models/registry.py`):**
+   - `inspect_dfl_pretrained_dir()` reads pickled `*_SAEHD_data.dat` headers (`options.{resolution, face_type, archi, ae_dims, e_dims, d_dims, d_mask_dims, adabelief}` + `iter`), falling back cleanly to `*_SAEHD_summary.txt` regex parsing and `.npy` tensor naming (`decoder_src`/`decoder_dst` vs `inter_AB`), plus VRAM-safe batch/step defaults (`384px` capped at `batch_size=4` on 24 GB GPUs in `presets.py`).
+   - Registers zero-login HuggingFace **`dfl_df_256_f`** (`256px`, `df-udt`, `f`, 447,515 iters, `ae256/e64/d64/m22`) in `DFL_PRETRAINED_SPECS`, adds zip-slip-guarded `import_dfl_pretrained_archive()`, local `.zip`/folder `import_dfl_pretrained_local_path()` (flattening nested `model/` wrappers), and built-in-protected `delete_custom_dfl_pretrained()`.
+2. **End-to-End Full-Face (`f`) Alignment & S3 Custom Pretrain Sync (`exporter.py`, `landmarker.py`, `dfm_swapper.py`, `stage2/pipeline.py`, `s3_sync.py`, `server/state.py`, `worker.py`):**
+   - `exporter.py` maps `{"wf": "whole_face", "f": "full_face", "head": "head"}`; `landmarker.py` adds `FULL_FACE_TEMPLATE_256` (~1.22× tighter brows-to-chin crop) and `HEAD_TEMPLATE_256`; `Stage2Runner._infer_dfm_face_type()` reads `face_type` from `TrackSwapAssignment` or sibling `run.json`/`meta.json` and threads it into `DFMSwapperPlugin` → `align_face_rigid_skull(..., face_type=...)`.
+   - `S3WorkspaceSyncer.prestage_project_for_aws(..., dfl_pretrained_keys=...)`, `AppState._collect_dfl_pretrained_keys_*()`, and `AWSBatchWorker.sync_job_external_models_from_s3()` automatically sync custom `models_cache/dfl_pretrained/<key>/` weights to S3 at ₱0 before EC2 boots (ETag-skipped) and pull them onto EC2.
+3. **FastAPI Routes, Backend Structural Auto-Lock & Studio UI (`server/routes/workspace.py`, `training.py`, `DFLPretrainedImportModal.tsx`, `WorkspaceHeader.tsx`, `TrainingStudioPanel.tsx`):**
+   - Exposes `POST /api/workspace/dfl-pretrained/import-upload` (4 MB streaming chunks), `POST /api/workspace/dfl-pretrained/import-path`, and `DELETE /api/workspace/dfl-pretrained/{key}` (`HTTP 400` on catalog keys).
+   - `POST /api/projects/{id}/training/runs` looks up both catalog and custom bases, auto-locks `resolution`, `archi`, and `face_type` to the selected checkpoint, and blocks cross-family mismatches (`DF`↔`LIAE`, `HTTP 400`).
+   - `DFLPretrainedImportModal.tsx` powers dual-mode import from both **`2. Train (DFL)`** (inline `+ Import .zip / Folder` + `Locked to Pretrained` badge) and the top-bar **Shared Model Cache** drawer (`WorkspaceHeader.tsx`), while V5.1 `compatibility.py` & `web/src/utils/compatibility.ts` prioritize installed `WF` `DF-UDT` bases over `F` or `scratch`.

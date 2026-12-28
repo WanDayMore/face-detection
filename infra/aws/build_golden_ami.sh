@@ -11,18 +11,24 @@
 #   3. `/usr/local/bin/mount-nvme-scratch.sh` (auto-mounts 225-450 GB ephemeral NVMe at `/mnt/nvme_scratch`)
 #   4. Lean `face_pipeline[colab]` + `boto3` + `onnxruntime-gpu` in `/opt/face-pipeline-venv`
 #   5. Isolated Micromamba `dfl` env (`python=3.10`, `tensorflow[and-cuda]==2.15.1`, `numpy<2.0`, `onnx==1.16.2`) + `iperov/DeepFaceLab`
+#   6. Isolated Micromamba `voice` env (`python=3.10`, `torch==2.3.1+cu121`, `audio-separator[gpu]`, `speechbrain`, `Applio` RVC v2, `seed-vc`)
 
 set -euo pipefail
 
 OS_TARGET="al2023"
 REPO_GIT_URL="${REPO_GIT_URL:-https://github.com/WanDayMore/face-detection.git}"
 DFL_GIT_URL="https://github.com/iperov/DeepFaceLab.git"
+APPLIO_GIT_URL="https://github.com/IAHispano/Applio.git"
+SEED_VC_GIT_URL="https://github.com/Plachtaa/seed-vc.git"
 OPT_DIR="/opt/face-pipeline"
 REPO_DIR="${OPT_DIR}/face-detection"
 DFL_REPO_DIR="${OPT_DIR}/DeepFaceLab"
+APPLIO_REPO_DIR="${OPT_DIR}/Applio"
+SEED_VC_REPO_DIR="${OPT_DIR}/seed-vc"
 MAIN_VENV="${OPT_DIR}/venv"
 MAMBA_ROOT="${OPT_DIR}/micromamba"
 DFL_PYTHON="${MAMBA_ROOT}/envs/dfl/bin/python"
+VOICE_PYTHON="${MAMBA_ROOT}/envs/voice/bin/python"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -141,13 +147,31 @@ if [[ ! -d "${DFL_REPO_DIR}/.git" ]]; then
   git clone --depth 1 "${DFL_GIT_URL}" "${DFL_REPO_DIR}"
 fi
 
-echo "=== [6/7] Running smoke import checks for both isolated environments ==="
+echo "=== [5b/7] Provisioning isolated Micromamba 'voice' env (V5 PyTorch CUDA + BS-RoFormer + Applio RVC v2 + Seed-VC) ==="
+"${MAMBA_ROOT}/bin/micromamba" create -y -r "${MAMBA_ROOT}" -n voice python=3.10 pip -c conda-forge
+"${VOICE_PYTHON}" -m pip install --prefer-binary --index-url https://download.pytorch.org/whl/cu121 \
+  "torch==2.3.1" "torchaudio==2.3.1"
+"${VOICE_PYTHON}" -m pip install --prefer-binary \
+  "numpy>=1.24,<2.0" "scipy>=1.11,<1.14" soundfile librosa faiss-cpu \
+  "audio-separator[gpu]" "speechbrain>=1.0" scikit-learn huggingface_hub einops pyyaml tqdm
+if [[ ! -d "${APPLIO_REPO_DIR}/.git" ]]; then
+  git clone --depth 1 "${APPLIO_GIT_URL}" "${APPLIO_REPO_DIR}"
+  [[ -f "${APPLIO_REPO_DIR}/requirements.txt" ]] && "${VOICE_PYTHON}" -m pip install --prefer-binary -r "${APPLIO_REPO_DIR}/requirements.txt" || true
+fi
+if [[ ! -d "${SEED_VC_REPO_DIR}/.git" ]]; then
+  git clone --depth 1 "${SEED_VC_GIT_URL}" "${SEED_VC_REPO_DIR}"
+  [[ -f "${SEED_VC_REPO_DIR}/requirements.txt" ]] && "${VOICE_PYTHON}" -m pip install --prefer-binary -r "${SEED_VC_REPO_DIR}/requirements.txt" || true
+fi
+
+echo "=== [6/7] Running smoke import checks for all isolated environments ==="
 "${MAIN_VENV}/bin/python" -c "import boto3, mediapipe, ml_dtypes, onnxruntime as ort, face_pipeline; assert hasattr(ml_dtypes, 'float4_e2m1fn'); print('Main venv OK | ORT:', ort.get_available_providers())"
 "${DFL_PYTHON}" -c "import numpy, numexpr, onnx, tf2onnx, tensorflow as tf; print('DFL env OK | TF:', tf.__version__, '| GPUs:', tf.config.list_physical_devices('GPU'), '| onnx:', onnx.__version__, '| numpy:', numpy.__version__)"
+"${VOICE_PYTHON}" -c "import torch, torchaudio, faiss, speechbrain; print('Voice env OK | Torch:', torch.__version__, '| CUDA:', torch.cuda.is_available())"
 
 echo "=== [7/7] Cleaning caches before AMI snapshot ==="
 "${MAIN_VENV}/bin/pip" cache purge || true
 "${DFL_PYTHON}" -m pip cache purge || true
+"${VOICE_PYTHON}" -m pip cache purge || true
 rm -rf /tmp/* ~/.cache/pip
 
 echo "Golden AMI provisioning complete. Ready for ec2:CreateImage!"

@@ -5,7 +5,10 @@ export type JobType =
   | "export_faceset"
   | "extract_dense_faceset"
   | "train_dfl_model"
-  | "render_merge_preview";
+  | "render_merge_preview"
+  | "voice_prepare_stems"
+  | "voice_train_model"
+  | "voice_convert_audio";
 export type JobTarget = "any" | "local" | "aws";
 export type JobStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
 export type StageStatus = "not_started" | "queued" | "running" | "completed" | "failed";
@@ -85,6 +88,7 @@ export interface TrackSwapAssignment {
   ref_set_id: string | null;
   trained_backend: string | null;
   trained_model_path: string | null;
+  face_type?: "wf" | "f" | "head" | null;
 }
 
 export interface ProjectManifest {
@@ -99,7 +103,10 @@ export interface ProjectManifest {
   stage2_status: StageStatus;
   annotated_qa_rel_path: string | null;
   swapped_output_rel_path: string | null;
+  dubbed_output_rel_path?: string | null;
+  approved_voice_take_id?: string | null;
   swap_assignments: TrackSwapAssignment[];
+  recommended_vfx_config?: VFXBlendConfig | null;
   notes: string;
 }
 
@@ -409,6 +416,13 @@ export interface DFLPretrainedItem {
   archi: string;
   resolution: number;
   face_type: string;
+  ae_dims?: number | null;
+  e_dims?: number | null;
+  d_dims?: number | null;
+  d_mask_dims?: number | null;
+  iterations?: number | null;
+  adabelief?: boolean | null;
+  recommended_vram_gb?: number;
   default_steps: number;
   default_batch_size: number;
   size_mb_approx: number;
@@ -475,12 +489,17 @@ export interface VFXBlendConfig {
   codeformer_strength: number;
 }
 
-export type TrainingPresetName = "dfl_wf_224_fast" | "dfl_wf_256_rtm" | "dfl_wf_320_cinema";
+export type TrainingPresetName =
+  | "dfl_wf_224_fast"
+  | "dfl_wf_256_rtm"
+  | "dfl_wf_320_cinema"
+  | "dfl_df_256_f";
+export type FinetuneMode = "none" | "same_target_new_scene" | "new_target_person";
 
 export interface TrainingConfig {
   preset: TrainingPresetName;
   pretrained_model: string;
-  face_type: "wf" | "head";
+  face_type: "wf" | "f" | "head";
   archi: "liae-ud" | "liae-udt" | "df-ud" | "df-udt";
   resolution: number;
   total_steps: number;
@@ -498,6 +517,10 @@ export interface TrainingConfig {
   use_xseg: boolean;
   extend_steps: number;
   force_stage: "auto" | "A" | "B" | "C";
+  base_run_project_id?: string | null;
+  base_run_id?: string | null;
+  inherit_base_src_aligned?: boolean;
+  finetune_mode?: FinetuneMode;
 }
 
 export interface SourceSampleReport {
@@ -570,6 +593,29 @@ export interface TrainingRunMeta {
   checkpoint_rel_path: string | null;
   dfm_rel_path: string | null;
   inference_rel_path?: string | null;
+  base_run_project_id?: string | null;
+  base_run_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LibraryModelEntry {
+  model_id: string;
+  name: string;
+  notes: string;
+  source_kind: "library_saved" | "library_uploaded" | "project_run";
+  dfm_workspace_rel_path: string | null;
+  has_dfm: boolean;
+  can_finetune: boolean;
+  has_inherited_src_aligned: boolean;
+  base_project_id: string | null;
+  base_project_name: string | null;
+  base_run_id: string | null;
+  resolution: number | null;
+  archi: string | null;
+  face_type: string | null;
+  steps_trained: number;
+  preview_workspace_rel_path: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -733,4 +779,183 @@ export interface AWSConfigResponse {
   config: AWSConfig;
   regions: Record<string, { region: string; label: string; est_ph_latency_ms: string; notes: string }>;
   instance_specs: Record<string, { instance_type: string; gpu_name: string; vcpus: number; vram_gb: number }>;
+}
+
+// --- V5 Frontier Open-Source Voice Studio Types ---
+
+export type VoiceEngineName = "rvc_v2" | "seed_vc_v2";
+export type VoiceConvertMode = "video_mimic" | "custom_recording";
+export type VoiceApprovalStatus = "pending_review" | "approved" | "rejected";
+
+export interface VoiceTrainConfig {
+  engine: VoiceEngineName;
+  sample_rate: 32000 | 40000 | 48000;
+  total_epochs: number;
+  save_every_epoch: number;
+  batch_size: number;
+  f0_method: "rmvpe" | "fcpe" | "crepe";
+  separate_vocals_first: boolean;
+  dereverb_dataset: boolean;
+}
+
+export interface VoiceConvertConfig {
+  engine: VoiceEngineName;
+  mode: VoiceConvertMode;
+  voice_id: string;
+  recording_id: string | null;
+  recording_offset_sec: number;
+  selected_speaker_ids: string[];
+  time_ranges: [number, number][];
+  f0_up_key: number;
+  f0_method: "rmvpe" | "fcpe" | "crepe";
+  index_rate: number;
+  protect: number;
+  rms_mix_rate: number;
+  seed_vc_diffusion_steps: number;
+  vocal_gain_db: number;
+  bgm_gain_db: number;
+  preserve_bgm: boolean;
+  loudness_match: boolean;
+}
+
+export interface VoiceModelMeta {
+  voice_id: string;
+  name: string;
+  notes: string;
+  engine: VoiceEngineName;
+  status: "draft" | "queued" | "training" | "ready" | "failed";
+  sample_rate: number;
+  current_epoch: number;
+  total_epochs: number;
+  dataset_clip_count: number;
+  dataset_duration_sec: number;
+  pth_rel_path: string | null;
+  index_rel_path: string | null;
+  reference_clip_rel_path: string | null;
+  sample_preview_rel_path: string | null;
+  train_config: VoiceTrainConfig;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SpeakerSegment {
+  speaker_id: string;
+  start_sec: number;
+  end_sec: number;
+}
+
+export interface SpeakerClusterSummary {
+  speaker_id: string;
+  label: string;
+  total_sec: number;
+  segment_count: number;
+  sample_rel_path: string | null;
+  segments: SpeakerSegment[];
+}
+
+export interface VideoAudioAnalysis {
+  project_id: string;
+  duration_sec: number;
+  sample_rate: number;
+  original_audio_rel_path: string | null;
+  vocals_rel_path: string | null;
+  instrumental_rel_path: string | null;
+  speakers: SpeakerClusterSummary[];
+  waveform_peaks: number[];
+  updated_at: string;
+}
+
+export interface VoiceRecordingMeta {
+  recording_id: string;
+  project_id: string;
+  name: string;
+  source_kind: "upload" | "mic";
+  wav_rel_path: string;
+  duration_sec: number;
+  waveform_peaks: number[];
+  created_at: string;
+}
+
+export interface VoiceTakeMeta {
+  take_id: string;
+  project_id: string;
+  voice_id: string;
+  voice_name: string;
+  mode: VoiceConvertMode;
+  engine: VoiceEngineName;
+  config: VoiceConvertConfig;
+  status: "queued" | "running" | "completed" | "failed";
+  approval_status: VoiceApprovalStatus;
+  approved_at: string | null;
+  dry_vocal_rel_path: string | null;
+  mixed_audio_rel_path: string | null;
+  duration_sec: number;
+  waveform_peaks: number[];
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+// --- V5.1 Local CPU Face Compatibility Analyzer & Candidate Screener ---
+
+export type CompatibilityGrade = "excellent" | "good" | "moderate" | "high_risk";
+export type CompatibilityDirection =
+  | "match"
+  | "ref_smaller"
+  | "ref_larger"
+  | "ref_narrower"
+  | "ref_wider"
+  | "ref_shorter"
+  | "ref_longer"
+  | "tone_shift";
+
+export interface CompatibilityCriterionScore {
+  key: string;
+  label: string;
+  weight: number;
+  score: number;
+  status: "good" | "warn" | "risk";
+  ref_value_summary: string;
+  target_value_summary: string;
+  delta_pct: number;
+  direction: CompatibilityDirection;
+  explanation: string;
+}
+
+export interface CompatibilityMitigation {
+  recommended_archi: "liae-udt" | "df-udt";
+  recommended_pretrained_model: string;
+  recommended_true_face_power: number;
+  recommended_total_steps: number;
+  recommended_ct_mode: "lct" | "rct" | "sot" | "mkl" | "none";
+  recommended_jaw_inpaint_dilate_px: number;
+  recommended_relight_strength: number;
+  uses_scratch_df: boolean;
+  summary: string;
+  rationale: string[];
+}
+
+export interface FaceCompatibilityReport {
+  report_id: string;
+  project_id: string;
+  mode: "source_dataset" | "quick_candidate";
+  candidate_name: string;
+  source_dataset_id: string | null;
+  target_source: "track" | "target_photos";
+  track_id: number | null;
+  ref_samples_used: number;
+  ref_neutral_used: number;
+  target_samples_used: number;
+  target_neutral_used: number;
+  overall_score: number;
+  grade: CompatibilityGrade;
+  third_person_risk_summary: string;
+  criteria: CompatibilityCriterionScore[];
+  warnings: string[];
+  mitigation: CompatibilityMitigation;
+  overlay_rel_path: string | null;
+  ref_thumb_rel_path: string | null;
+  target_thumb_rel_path: string | null;
+  created_at: string;
 }

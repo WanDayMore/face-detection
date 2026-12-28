@@ -41,11 +41,12 @@ def test_lama_registry_and_dfl_pretrained_catalog_and_custom_discovery(tmp_path:
         "dfl_wf_224_fast",
         "dfl_wf_256_rtm",
         "dfl_wf_320_cinema",
+        "dfl_df_256_f",
     }
 
     reg = ModelRegistry(tmp_path / "models_cache")
     items = reg.list_dfl_pretrained()
-    assert len(items) == 3
+    assert len(items) == 4
     assert all(item["source"] == "catalog" and item["installed"] is False for item in items)
 
     # Drop a custom pretrained DFL model folder into models_cache/dfl_pretrained/
@@ -55,7 +56,7 @@ def test_lama_registry_and_dfl_pretrained_catalog_and_custom_discovery(tmp_path:
     (custom_dir / "SAEHD_encoder.npy").write_bytes(b"weights")
 
     items2 = reg.list_dfl_pretrained()
-    assert len(items2) == 4
+    assert len(items2) == 5
     custom = next(i for i in items2 if i["key"] == "my_custom_wf_384")
     assert custom["source"] == "custom" and custom["installed"] is True
 
