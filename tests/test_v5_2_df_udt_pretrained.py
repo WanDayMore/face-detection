@@ -518,3 +518,46 @@ def test_v5_2_fastapi_import_autolock_guard_compatibility_and_delete(tmp_path: P
     assert r_del_custom.status_code == 200
     assert r_del_custom.json()["deleted"] is True
     assert not any(m["key"] == "df_udt_wf_320" for m in r_del_custom.json()["models"])
+
+
+def test_dfl_headless_driver_save_preview_uses_get_previews_and_stitches_320px_pred(tmp_path: Path) -> None:
+    """Upstream DFL SAEHDModel exposes `get_previews()` (not `get_preview_images()`) and splits >256px previews."""
+    from face_pipeline.dfl.dfl_headless_driver import _save_preview_png
+
+    class _StubSAEHD320:
+        def __init__(self) -> None:
+            self.sample_for_preview: Any = None
+            self.last_sample: Any = None
+            self.updated_calls = 0
+
+        def update_sample_for_preview(self, choose_preview_history: bool = False, force_new: bool = False) -> None:
+            assert choose_preview_history is False
+            self.updated_calls += 1
+            self.sample_for_preview = "batch"
+            self.last_sample = "batch"
+
+        def get_previews(self) -> list[tuple[str, np.ndarray]]:
+            assert self.last_sample is not None
+            src_src = np.full((64, 64, 3), 0.25, dtype=np.float32)
+            dst_dst = np.full((64, 64, 3), 0.50, dtype=np.float32)
+            pred = np.full((64, 64, 3), 0.75, dtype=np.float32)
+            return [
+                ("SAEHD src-src", src_src),
+                ("SAEHD dst-dst", dst_dst),
+                ("SAEHD pred", pred),
+            ]
+
+    stub = _StubSAEHD320()
+    assert not hasattr(stub, "get_preview_images")
+    out_png = tmp_path / "step_000500.png"
+    ok = _save_preview_png(stub, out_png, step=500, target_steps=65000, stage="B", loss_val=0.9123)
+    assert ok is True
+    assert stub.updated_calls == 1
+    assert out_png.is_file() and out_png.stat().st_size > 200
+    decoded = cv2.imread(str(out_png), cv2.IMREAD_COLOR)
+    assert decoded is not None
+    # Header (28px) + 64px height; src-src (64px) + 4px divider + pred (64px) = 132px width
+    assert decoded.shape == (92, 132, 3)
+    # Right panel ("SAEHD pred") should be brighter than left panel ("SAEHD src-src")
+    assert float(decoded[40:, 72:].mean()) > float(decoded[40:, :60].mean()) + 80.0
+

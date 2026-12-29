@@ -325,23 +325,53 @@ def _install_generator_liveness_guard() -> None:
 
 
 def _extract_preview_ndarray(previews: Any) -> np.ndarray | None:
-    """Extract the first valid HxWxC image array from DFL `get_preview_images()` tuples.
+    """Extract a composite HxWxC preview array from DFL `get_previews()` tuples.
 
-    Upstream DFL `SAEHD.get_preview_images()` returns `[(name_str, img_ndarray), ...]`,
-    whereas some mocks/wrappers return `[(img_ndarray, name_str)]` or `[img_ndarray]`.
+    Upstream DFL `SAEHD.get_previews()` returns:
+      - For `resolution <= 256`: `[('SAEHD', S|SS|D|DD|SD), ('SAEHD masked', ...)]`
+      - For `resolution > 256` (e.g. 320px DF-UDT): `[('SAEHD src-src', S|SS),
+        ('SAEHD dst-dst', D|DD), ('SAEHD pred', D|SD), ('SAEHD masked ...', ...)]`
+    For >256px models we stitch `SAEHD src-src` + `SAEHD pred` side-by-side (so the
+    actual `dst -> swapped` prediction is always prominently visible alongside source
+    reconstruction). Also accepts mock/wrapper shapes like `[(img, name)]` or `[img]`.
     """
     if not previews:
         return None
+    named: dict[str, np.ndarray] = {}
+    first_arr: np.ndarray | None = None
     for item in previews:
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            a, b = item[0], item[1]
+            if isinstance(a, str) and isinstance(b, np.ndarray) and b.ndim >= 2 and b.size > 0:
+                named[a.strip().lower()] = b
+                if first_arr is None:
+                    first_arr = b
+                continue
+            if isinstance(b, str) and isinstance(a, np.ndarray) and a.ndim >= 2 and a.size > 0:
+                named[b.strip().lower()] = a
+                if first_arr is None:
+                    first_arr = a
+                continue
         candidates = item if isinstance(item, (tuple, list)) else (item,)
         for el in candidates:
             if isinstance(el, np.ndarray) and el.ndim >= 2 and el.size > 0:
-                return el
-    return None
+                if first_arr is None:
+                    first_arr = el
+                break
+
+    pred = named.get("saehd pred")
+    if pred is not None:
+        src_src = named.get("saehd src-src")
+        if src_src is not None and src_src.shape[0] == pred.shape[0] and src_src.ndim == pred.ndim:
+            divider_shape = (pred.shape[0], 4, pred.shape[2]) if pred.ndim == 3 else (pred.shape[0], 4)
+            divider = np.zeros(divider_shape, dtype=pred.dtype)
+            return np.concatenate([src_src, divider, pred], axis=1)
+        return pred
+    return first_arr
 
 
 def _find_history_preview_fallback(model_dir: Path | None) -> np.ndarray | None:
-    """Fallback to DFL's built-in `*_history/SAEHD/_last.jpg` preview image if `get_preview_images()` is empty."""
+    """Fallback to DFL's built-in `*_history/SAEHD/_last.jpg` preview image if `get_previews()` is empty."""
     if model_dir is None or not model_dir.is_dir():
         return None
     candidates = sorted(
@@ -375,15 +405,22 @@ def _save_preview_png(
     try:
         img: np.ndarray | None = None
         try:
-            if getattr(model, "sample_for_preview", None) is None and hasattr(model, "update_sample_for_preview"):
+            has_last = getattr(model, "last_sample", None) is not None
+            has_hist = getattr(model, "sample_for_preview", None) is not None
+            if (not has_last or not has_hist) and hasattr(model, "update_sample_for_preview"):
                 try:
-                    model.update_sample_for_preview(choose_preview_history=False, force_new=True)
+                    model.update_sample_for_preview(choose_preview_history=False, force_new=not has_hist)
                 except TypeError:
-                    model.update_sample_for_preview(force_new=True)
-            previews = model.get_preview_images()
+                    model.update_sample_for_preview(force_new=not has_hist)
+            if hasattr(model, "get_previews"):
+                previews = model.get_previews()
+            elif hasattr(model, "get_preview_images"):
+                previews = model.get_preview_images()
+            else:
+                previews = None
             img = _extract_preview_ndarray(previews)
         except Exception as exc:  # noqa: BLE001
-            print(f"[dfl_headless_driver] get_preview_images failed at step {step}: {exc}", flush=True)
+            print(f"[dfl_headless_driver] preview capture failed at step {step}: {exc}", flush=True)
             img = None
         if img is None:
             img = _find_history_preview_fallback(model_dir)

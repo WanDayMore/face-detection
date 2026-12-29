@@ -406,7 +406,7 @@ export function TrainingStudioPanel({
 
   const handleSaveRunToLibrary = async () => {
     if (!runDetail) return;
-    const defaultName = `${project.name} · ${runDetail.config.preset}`;
+    const defaultName = `${project.name} · ${runDetail.config.archi.toUpperCase()} ${runDetail.config.resolution}px ${runDetail.config.face_type.toUpperCase()}`;
     const chosen = window.prompt("Save this trained model to the Shared Model Library as:", defaultName);
     if (!chosen || !chosen.trim()) return;
     setSavingToLib(true);
@@ -1085,7 +1085,7 @@ export function TrainingStudioPanel({
             >
               {runs.map((r) => (
                 <option key={r.run_id} value={r.run_id}>
-                  {r.run_id} (T#{r.track_id} · {r.config.preset} · {r.status})
+                  {r.run_id} (T#{r.track_id} · {r.config.archi.toUpperCase()} {r.config.resolution}px {r.config.face_type.toUpperCase()} · {r.status})
                 </option>
               ))}
             </select>
