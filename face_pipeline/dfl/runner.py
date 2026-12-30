@@ -490,7 +490,7 @@ class DFLTrainerRunner:
                     try:
                         ck_data = json.loads(ckpt_marker.read_text(encoding="utf-8"))
                         ck_step = int(ck_data.get("step", 0))
-                        if ck_step > start_step and ck_step < target_steps:
+                        if ck_step > start_step and ck_step <= target_steps:
                             start_step = ck_step
                             meta.current_step = start_step
                     except (OSError, ValueError, json.JSONDecodeError):

@@ -459,13 +459,27 @@ def _save_preview_png(
 def _export_dfm_atomic(model: Any, model_dir: Path, dfm_output_path: Path) -> bool:
     """Invoke DFL's `export_dfm()` at end-of-segment and atomically copy the newest `.dfm` to `dfm_output_path`."""
     try:
+        t0 = time.perf_counter()
         if hasattr(model, "export_dfm"):
             model.export_dfm()
         dfm_candidates = sorted(model_dir.glob("*.dfm"), key=lambda p: p.stat().st_mtime, reverse=True)
         if not dfm_candidates:
+            print("[dfl_headless_driver] Warning: export_dfm produced no .dfm artifact.", flush=True)
             return False
-        raw = dfm_candidates[0].read_bytes()
-        _atomic_write_bytes(dfm_output_path, raw)
+        src = dfm_candidates[0]
+        dfm_output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dfm_output_path.parent / f".{dfm_output_path.name}.tmp.{os.getpid()}"
+        try:
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dfm_output_path)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        mb = dfm_output_path.stat().st_size / (1024 * 1024)
+        print(
+            f"[dfl_headless_driver] Exported {dfm_output_path.name} ({mb:.1f} MB) in {time.perf_counter() - t0:.1f}s.",
+            flush=True,
+        )
         return True
     except (RuntimeError, OSError, AttributeError) as exc:
         print(f"[dfl_headless_driver] Warning: export_dfm failed: {exc}", flush=True)
@@ -523,7 +537,7 @@ class _BackgroundDriveSync:
             self._thread = None
 
 
-def _export_dfm_in_clean_subprocess(cfg: dict[str, Any], *, timeout_sec: int = 240) -> bool:
+def _export_dfm_in_clean_subprocess(cfg: dict[str, Any], *, timeout_sec: int = 900) -> bool:
     """Run `export_dfm()` in a fresh `is_training=False` subprocess with GPU + multi-core CPU & hard timeout."""
     model_dir = Path(cfg["model_dir"])
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -815,16 +829,26 @@ def run_driver(cfg: dict[str, Any]) -> None:
     signal.signal(signal.SIGINT, _handle_graceful_stop_signal)
 
     stage_segments: list[dict[str, Any]] = cfg["stage_segments"]
-    if not stage_segments:
-        return
     if cfg.get("_is_segment_child", False):
-        _run_single_segment(cfg, stage_segments[0])
+        if stage_segments:
+            _run_single_segment(cfg, stage_segments[0])
         return
 
     # Run each stage segment in its own fresh subprocess so TensorFlow 1 graph variable scopes,
     # SubprocessGenerator RAM, and CUDA VRAM release 100% cleanly before the next stage or `.dfm` export.
     model_dir = Path(cfg["model_dir"])
     model_dir.mkdir(parents=True, exist_ok=True)
+    if not stage_segments:
+        dfm_output_path = Path(cfg["dfm_output_path"])
+        if not dfm_output_path.is_file() and any(model_dir.glob("*_data.dat")):
+            print(
+                "[dfl_headless_driver] All target steps already completed; running isolated .dfm export only...",
+                flush=True,
+            )
+            ok = _export_dfm_in_clean_subprocess(cfg)
+            if not ok:
+                raise RuntimeError("Isolated .dfm export failed or timed out for completed SAEHD checkpoint.")
+        return
     for idx, seg in enumerate(stage_segments):
         if _STOP_REQUESTED.is_set():
             break

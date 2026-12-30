@@ -561,3 +561,37 @@ def test_dfl_headless_driver_save_preview_uses_get_previews_and_stitches_320px_p
     # Right panel ("SAEHD pred") should be brighter than left panel ("SAEHD src-src")
     assert float(decoded[40:, 72:].mean()) > float(decoded[40:, :60].mean()) + 80.0
 
+
+def test_dfl_headless_driver_zero_step_dfm_export_and_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When all target steps are already trained (`stage_segments=[]`) and `model.dfm` is missing, export `.dfm` only."""
+    import inspect
+
+    from face_pipeline.dfl import dfl_headless_driver as drv
+
+    sig = inspect.signature(drv._export_dfm_in_clean_subprocess)
+    assert sig.parameters["timeout_sec"].default >= 900
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "DF-UDT-320_SAEHD_data.dat").write_bytes(b"ckpt")
+    dfm_out = tmp_path / "model.dfm"
+
+    called: list[dict[str, Any]] = []
+
+    def _fake_export(cfg: dict[str, Any], *, timeout_sec: int = 900) -> bool:
+        called.append(cfg)
+        dfm_out.write_bytes(b"ONNX_DFM")
+        return True
+
+    monkeypatch.setattr(drv, "_export_dfm_in_clean_subprocess", _fake_export)
+    drv.run_driver(
+        {
+            "model_dir": str(model_dir),
+            "dfm_output_path": str(dfm_out),
+            "stage_segments": [],
+        }
+    )
+    assert len(called) == 1
+    assert dfm_out.read_bytes() == b"ONNX_DFM"
+
+
